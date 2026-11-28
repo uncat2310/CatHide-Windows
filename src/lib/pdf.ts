@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 // picture. Pages render on demand: a 100-page scan would otherwise need gigabytes of textures.
 
 /** Render resolution for pages: sharp text, still a modest file when exported. */
-export const PDF_DPI = 200;
+const PDF_DPI = 200;
 /** Longest page side we render (posters and huge scans), in pixels. */
 const MAX_SIDE = 6000;
 

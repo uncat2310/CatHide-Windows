@@ -121,6 +121,14 @@ Word、Excel、PPT 请先在 Office 里"另存为 PDF"再打开。
 
 <img src="docs/screenshots/home.png" alt="主界面空状态：猫猫图标、拖放提示和打开文件、粘贴剪贴板两个按钮">
 
+## 隐私与联网
+
+- **没有任何遥测、统计或崩溃上报**，也没有账号和更新检查。图片、PDF 和识别结果都只在本机处理，不会上传。
+- 软件唯一会联网的地方，是你在设置里**主动打开"增强识别"**时下载组件：只访问本仓库 [ocr-v1](https://github.com/uncat2310/CatHide-Windows/releases/tag/ocr-v1) 里的 3 个固定文件，并逐个校验 SHA-256。组件里 ONNX Runtime 自带的遥测在代码里已关闭。
+- 界面层设置了严格的内容安全策略（CSP）：除了与本机 Rust 端通信，不能访问任何网址。
+- 设置（主题、快捷键、EXIF 选项）保存在 `%LOCALAPPDATA%\com.local.cathide`，增强识别组件在其中的 `ocr` 文件夹。
+- 界面由系统自带的 Microsoft Edge WebView2 显示；WebView2 本身按 Windows 的隐私设置处理诊断数据，与本软件无关。
+
 ## 液态玻璃是怎么做的
 
 Windows 没有系统级的液态玻璃，所以这里用 **WebGL2 着色器**自己画：每块玻璃是一个圆角矩形距离场，在边缘做折射、色散和高光，背后再叠一层模糊和磨砂。拖动滑块或分段控件时，手指下方会出现一个会放大内容的透镜。
