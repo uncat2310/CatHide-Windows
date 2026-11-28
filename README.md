@@ -1,34 +1,111 @@
+<div align="center">
+
+<img src="assets-src/app-icon.png" width="96" alt="猫猫藏藏图标">
+
 # 猫猫藏藏 CatHide · Windows 版
 
-[macOS 版](https://github.com/uncat2310/CatHide)（Swift + SwiftUI，系统 Liquid Glass）的 Windows 移植，基于 **Tauri 2 + React + TypeScript**。
+**给截图和照片快速打码的小工具：涂一涂、框一框，手机号、地址、二维码就藏好了。**
 
-Windows 没有系统级的液态玻璃，所以玻璃效果是用 **WebGL2 着色器**自己画的：圆角矩形距离场、边缘折射、色散、边缘高光，控件拖动时还有放大镜透镜。动画用的弹簧参数和 Mac 版的 `.spring(response:dampingFraction:)` 一一对应。打码同样在 GPU 上完成。
+带液态玻璃界面的 Windows 应用，完全离线运行，图片不会离开你的电脑。
+
+[macOS 版](https://github.com/uncat2310/CatHide) · Windows 10 / 11 · Tauri 2 + WebGL2 · MIT
+
+<img src="docs/screenshots/light.png" alt="猫猫藏藏主界面：聊天截图里的地址和电话被涂抹打码，二维码被模糊，订单号被黑框遮住">
+
+</div>
+
+## 打码前后
+
+| 打码前 | 打码后 |
+| :---: | :---: |
+| <img src="docs/screenshots/before.png" alt="原始聊天截图"> | <img src="docs/screenshots/after.png" alt="打码后的聊天截图"> |
+
+上面这张图用了三种效果：地址和电话用**马赛克**涂抹，付款码用**高斯模糊**框选，订单号用**纯色**黑框。每一笔都保留自己的样式，同一张图里可以随意混用。按住标题栏的眼睛按钮或 `\` 键，可以随时对比原图。
 
 ## 功能
 
-- **打码**：涂抹画笔、框选、橡皮擦；马赛克 / 高斯模糊 / 纯色遮挡（黑 · 灰 · 白），小 / 中 / 大三档强度。每一笔保留自己的样式，同一张图可以混用。
-- **编辑**：撤销 / 重做 / 清空，按住眼睛按钮或 `\` 键对比原图。
-- **裁剪与旋转**：顺时针 90° 旋转，自由 / 原图 / 1:1 / 4:3 / 16:9 比例框，拖动边角调整，Enter 完成、Esc 取消。裁剪不破坏原图，打码笔触仍按原图坐标保存，可随时重新调整。
-- **导出**：PNG 或 JPEG，默认清除 EXIF / GPS 等元数据，可在设置里关掉以保留原图的相机、时间和位置信息（方向会自动校正）；导出后自动切到下一张未导出的图；批量导出所有已打码的图片，同名文件不会被覆盖。
-- **多图**：打开 / 拖入 / 粘贴图片或整个文件夹，也支持"打开方式"。底部玻璃 Dock 悬停时拱形放大，按住左右划可以快速切图，右键可从列表移除；放大图片后 Dock 收成"1/5"胶囊。
-- **界面**：Windows 11 风格标题栏，浅色 / 深色 / 跟随系统。
+### 打码
 
-快捷键沿用 Mac 版（⌘ 换成 Ctrl）：Ctrl+O 打开，Ctrl+V 粘贴，Ctrl+C 复制结果，Ctrl+S 导出，Ctrl+Shift+S 批量导出，Ctrl+Z / Ctrl+Y 撤销重做，Ctrl+Shift+K 清空，Ctrl+← / → 切图，Ctrl+= / − / 0 / 1 缩放；B / R / E 切换工具，C 裁剪，[ / ] 调笔刷，右键拖或按住空格拖动平移。全部 22 个快捷键都能在**设置**（Ctrl+, 或标题栏齿轮）里改，冲突时原来的动作自动退回默认键。
+- **三种工具**：涂抹画笔（B）、框选（R）、橡皮擦（E），笔刷大小可以无级调节（`[` / `]`）。
+- **三种效果**：马赛克、高斯模糊、纯色遮挡；强度分小 / 中 / 大三档，纯色可选黑 / 灰 / 白。
+- **全部在 GPU 上合成**：大图涂抹也是实时预览，不卡顿。
+- 撤销 / 重做 / 清空，每张图有独立的历史记录。
 
-## 构建（在 Windows 上）
+<img src="docs/screenshots/dark.png" alt="深色模式：快递面单上的收件人、寄件人被黑框遮住，地址被马赛克，条形码被模糊">
 
-需要 Node.js 20+、[Rust](https://www.rust-lang.org/tools/install)（MSVC 工具链，带 Visual Studio C++ Build Tools）。Windows 10/11 自带 WebView2。
+### 裁剪与旋转
+
+按 C 或标题栏的裁剪按钮进入。可以顺时针旋转 90°，比例有自由、原比例、1:1、4:3、16:9 五种。拖动边角调整大小，拖动框内移动，Enter 完成，Esc 取消。
+
+裁剪**不会破坏原图**：已经画好的打码仍按原图坐标保存，随时可以回来重新调整裁剪范围，打码位置不会跑偏。
+
+<img src="docs/screenshots/crop.png" alt="裁剪模式：4:3 比例裁剪框框住快递面单，底部是比例选择和旋转按钮">
+
+### 多张图片
+
+- 打开、拖入或粘贴图片，也可以直接拖入整个文件夹；支持右键"打开方式"。
+- 底部的玻璃 Dock 鼠标悬停时会拱起放大，按住左右划能快速切图，右键可以把图片移出列表。
+- 放大图片后 Dock 会收成一个"1/5"小胶囊，不挡视线。
+
+### 导出
+
+- PNG 或 JPEG。导出后自动跳到下一张还没导出的图。
+- **批量导出**所有已打码的图片，同名文件自动改名，不会覆盖原图。
+- `Ctrl+C` 可以直接复制打码结果，粘贴到聊天软件里。
+- **默认清除 EXIF / GPS 等元数据**，防止照片泄露拍摄位置。如果需要保留相机和拍摄时间，可以在设置里关掉（方向信息会自动校正）。
+
+### 设置与快捷键
+
+`Ctrl+,` 或标题栏的齿轮按钮打开设置。全部 22 个快捷键都能改：点一下按键，再按下新的组合键就行。如果新按键已经被别的功能占用，那个功能会自动退回默认按键，设置里会提示具体变化。
+
+<img src="docs/screenshots/settings.png" alt="设置窗口：导出元数据开关和按工具、文件、编辑、视图分组的快捷键列表">
+
+<details>
+<summary><b>默认快捷键</b></summary>
+
+| 功能 | 按键 | 功能 | 按键 |
+| --- | --- | --- | --- |
+| 涂抹打码 | `B` | 打开图片或文件夹 | `Ctrl+O` |
+| 框选打码 | `R` | 粘贴图片 | `Ctrl+V` |
+| 橡皮擦 | `E` | 复制结果 | `Ctrl+C` |
+| 裁剪图片 | `C` | 导出当前图片 | `Ctrl+S` |
+| 减小 / 增大笔刷 | `[` / `]` | 批量导出 | `Ctrl+Shift+S` |
+| 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Y` | 从列表移除当前图片 | `Ctrl+Delete` |
+| 清空打码 | `Ctrl+Shift+K` | 关闭图片并返回主界面 | `Ctrl+Shift+W` |
+| 上一张 / 下一张 | `Ctrl+←` / `Ctrl+→` | 放大 / 缩小 | `Ctrl+=` / `Ctrl+-` |
+| 适应窗口 | `Ctrl+0` | 实际大小 | `Ctrl+1` |
+| 对比原图 | 按住 `\` | 平移 | 右键拖动，或按住空格拖动 |
+
+</details>
+
+### 界面
+
+- Windows 11 风格的标题栏，三组玻璃工具栏居中排布。
+- 浅色 / 深色 / 跟随系统；Windows 11 下窗口带 Mica 半透明背景，能透出一点桌面的颜色。
+
+<img src="docs/screenshots/home.png" alt="主界面空状态：猫猫图标、拖放提示和打开图片、粘贴剪贴板两个按钮">
+
+## 液态玻璃是怎么做的
+
+Windows 没有系统级的液态玻璃，所以这里用 **WebGL2 着色器**自己画：每块玻璃是一个圆角矩形距离场，在边缘做折射、色散和高光，背后再叠一层模糊和磨砂。拖动滑块或分段控件时，手指下方会出现一个会放大内容的透镜。
+
+页面里的工具栏、按钮其实都是透明的 DOM 元素，WebGL 画布在它们背后实时画出对应形状的玻璃。动画用的弹簧参数和 Mac 版 SwiftUI 的 `.spring(response:dampingFraction:)` 一一对应，所以两个版本的手感一致。
+
+## 从源码构建
+
+需要 Node.js 20+ 和 [Rust](https://www.rust-lang.org/tools/install)（MSVC 工具链，需要 Visual Studio C++ Build Tools）。Windows 10 / 11 自带 WebView2。
 
 ```bash
 npm install
-npm run tauri dev                    # 开发：启动窗口，前端热更新
+npm run tauri dev                    # 开发：打开窗口，前端热更新
 npx tauri build --no-bundle          # 只生成 src-tauri/target/release/cathide.exe
 npm run tauri build                  # 生成安装包：src-tauri/target/release/bundle/
 ```
 
-只调界面时可以单独跑 `npm run dev`，用浏览器打开 <http://localhost:1420>；加 `?platform=win` 或 `?platform=mac` 可以强制预览某个平台的标题栏。
+只调界面时可以单独运行 `npm run dev`，然后用浏览器打开 <http://localhost:1420>。加上 `?platform=win` 或 `?platform=mac` 可以强制预览对应平台的标题栏。
 
-## 目录结构
+<details>
+<summary><b>目录结构</b></summary>
 
 ```
 src/
@@ -40,12 +117,18 @@ src/
     engine.ts      帧循环、玻璃面板注册、平移缩放、画布输入分发
     spring.ts      SwiftUI 风格的弹簧动画
   controls/        每帧更新的命令式控件：分段控件、滑块、缩放条、Dock、透镜放大层
-  components/      React 组件（标题栏、控制条、Dock、弹窗、提示）
+  components/      React 组件（标题栏、控制条、Dock、裁剪、设置、弹窗、提示）
   lib/             数据与 IO：图片读取、笔触模型、裁剪几何、EXIF、快捷键、导出
 src-tauri/
   src/lib.rs       Rust 命令：读图片、展开文件夹、写文件、避免重名、启动参数
 assets-src/        图标原图与生成脚本（make_win_icon.swift → app-icon.png → npx tauri icon）
-docs/              液态玻璃网页原型
+docs/              液态玻璃网页原型、README 截图
 ```
 
 **加一块玻璃**：用 `<Glass radius="capsule" frost={0.2}>` 包住内容（或对元素调用 `useGlassSurface`）。元素本身保持透明，WebGL 层会在它后面画出玻璃。玻璃参数的默认值在 `src/engine/types.ts` 的 `DEFAULT_GLASS`。
+
+</details>
+
+## 许可
+
+[MIT](LICENSE)。截图里的聊天记录和快递面单都是虚构的演示内容。

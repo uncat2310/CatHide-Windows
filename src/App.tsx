@@ -528,7 +528,7 @@ export default function App() {
   return (
     <>
       <canvas ref={canvas} className="stage" aria-hidden="true" />
-      <div ref={overlay} className="ui">
+      <div ref={overlay} className={settingsOpen || confirmHome || pending ? "ui modal" : "ui"}>
         {glError && (
           <div className="fatal" role="alert">
             无法启动显卡渲染（WebGL2）。请更新显卡驱动或 WebView2 运行时后重试。

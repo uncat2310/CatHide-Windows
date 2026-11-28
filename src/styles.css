@@ -123,6 +123,9 @@ button:disabled { cursor: default; }
   font-size: 12.5px; font-weight: 600; background: var(--tip-bg); color: var(--tip-fg);
 }
 .ui { position: fixed; inset: 0; pointer-events: none; }
+/* Glass is drawn on the canvas behind the page, so a dialog can't cover page content under it:
+   hide everything but the title bar while one is open (its glass goes too, see Engine.collectShapes). */
+.ui.modal > :not(.titlebar, .scrim, .busy) { visibility: hidden; }
 /* The overlay lets the canvas get the mouse; only real controls opt back in. */
 .titlebar, .bottom > *, .home > *, .scrim, .fatal, .crop-area { pointer-events: auto; }
 
@@ -143,12 +146,6 @@ button:disabled { cursor: default; }
 /* Each side pins its corner item outward and its toolbar inward, next to the title. */
 .tb-side { display: flex; align-items: center; justify-content: space-between; gap: 14px; height: 100%; min-width: 0; }
 .tb-side.left.at-home { justify-content: flex-start; gap: 14px; }
-.capsule.theme-pill { height: 32px; padding: 0; }
-.theme-pill button {
-  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px 0 11px; border: 0; border-radius: 999px;
-  background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; text-shadow: var(--halo); cursor: default;
-}
-.theme-pill button:hover { background: var(--fg-08); }
 .titlebar.win .app-id { padding-left: 10px; }
 .titlebar.win .tb-center { flex: none; padding: 0; min-width: 0; }
 /* a little extra air between sub-groups inside one toolbar, instead of divider lines */
@@ -517,5 +514,4 @@ button:disabled { cursor: default; }
 .icon-btn:hover:not(:disabled) { background: var(--fg-08); color: var(--fg); }
 .icon-btn:disabled { opacity: 0.3; }
 .btn.small { height: 26px; padding: 0 12px; font-size: 12px; border-radius: 7px; }
-.theme-pill button + button { padding: 0 11px; }
 @media (max-width: 640px) { .sc-list { grid-template-columns: 1fr; } }

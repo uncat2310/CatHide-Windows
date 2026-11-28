@@ -111,14 +111,9 @@ function WinTitleBar(p: Props) {
             <SettingsButton {...p} />
           </Glass>
         ) : (
-          <Glass className="capsule theme-pill" shadow={0.6}>
-            <button onClick={() => p.onTheme(THEME_NEXT[p.theme])} data-tip={themeTitle(p.theme)} aria-label="外观主题">
-              <ThemeIcon theme={p.theme} size={15} />
-              <span>{THEME_SHORT[p.theme]}</span>
-            </button>
-            <button onClick={p.onSettings} data-tip="设置 (Ctrl+,)" aria-label="设置">
-              <Settings size={15} strokeWidth={1.9} />
-            </button>
+          <Glass className="capsule" role="toolbar" aria-label="外观与设置">
+            {themeBtn}
+            <SettingsButton {...p} />
           </Glass>
         )}
       </div>
@@ -231,8 +226,6 @@ function ThemeIcon({ theme, size = 17 }: { theme: ThemeMode; size?: number }) {
   const props = { size, strokeWidth: 1.75 };
   return theme === "light" ? <Sun {...props} /> : theme === "dark" ? <MoonStar {...props} /> : <Contrast {...props} />;
 }
-
-const THEME_SHORT: Record<ThemeMode, string> = { system: "跟随系统", light: "白天", dark: "黑夜" };
 
 function themeTitle(theme: ThemeMode) {
   return `外观：${THEME_TITLE[theme]}（点击切换为${THEME_TITLE[THEME_NEXT[theme]]}）`;
