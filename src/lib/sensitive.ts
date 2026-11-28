@@ -46,6 +46,7 @@ interface Detection {
   lines: { words: { text: string; rect: Rect }[] }[];
   codes: { kind: "qr" | "barcode"; rect: Rect }[];
   language: string | null;
+  enhanced_error: string | null;
 }
 
 declare global {
@@ -57,18 +58,22 @@ declare global {
 
 export const canDetect = inTauri || (import.meta.env.DEV && typeof window !== "undefined");
 
-/** Read the image (unmasked, at texture size) and return what looks sensitive. */
-export async function findSensitive(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }): Promise<Suggestion[]> {
+/**
+ * Read the image (unmasked, at texture size) and return what looks sensitive. `enhanced` also
+ * reads it with PaddleOCR (增强识别); `warning` says when that part failed.
+ */
+export async function findSensitive(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, enhanced = false): Promise<{ list: Suggestion[]; warning: string | null }> {
   const w = item.texWidth;
   const h = item.texHeight;
   let found: Detection;
   if (inTauri) {
     const px = c.renderFull(item, []);
-    found = await invoke<Detection>("detect_image", px, { headers: { "x-width": String(w), "x-height": String(h) } });
+    found = await invoke<Detection>("detect_image", px, { headers: { "x-width": String(w), "x-height": String(h), "x-enhanced": enhanced ? "1" : "0" } });
     if (!found.language && !found.codes.length) throw new Error("这台电脑没有可用的文字识别语言，请在 Windows 设置 → 时间和语言 → 语言中添加中文或英文");
   } else if (window.__cathideDetect) found = await window.__cathideDetect(w, h);
   else throw new Error("自动识别需要在 Windows 版中使用");
-  return dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
+  const list = dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
+  return { list, warning: found.enhanced_error ? `增强识别没有运行：${found.enhanced_error}` : null };
 }
 
 /** Rectangle stroke covering a suggestion, with a little margin, in original pixels. */
@@ -207,7 +212,7 @@ const RULES: Rule[] = [
     check: (t) => (NOT_NAMES.has(t) ? null : t.replace(NAME_STOP, "") || null),
   },
   // Résumés list a referee after the school: …中学 毕业 王老五.
-  { kind: "name", re: new RegExp(`(?:毕业|肄业|结业)[.。，,、\\s]*(${CN_NAME})`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t) },
+  { kind: "name", re: new RegExp(`(?:毕业|肄业|结业|毕)[.。，,、\\s]*(${CN_NAME})`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t) },
   // An 8-digit date right after a name is a date of birth: 张建国 19700101.
   { kind: "birth", re: new RegExp(`(?:${CN_NAME})[:：]?\\s*((?:19|20)\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01]))(?!\\d)`, "g"), group: 1 },
   // 王先生 / 李老师 / 张总: surname + honorific, masked together.

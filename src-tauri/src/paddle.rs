@@ -1,0 +1,570 @@
+//! 增强识别: PaddleOCR PP-OCRv6 (det + rec, ONNX) for handwriting and hard text, run on this
+//! computer through ONNX Runtime. The runtime and models are an optional download (see
+//! `ADDON`), loaded at run time, so the app itself stays small. Pre- and post-processing follow
+//! RapidOCR's defaults (DB detection, CTC recognition).
+
+use crate::detect::{Line, Rect, Word};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The add-on files: name, download URL, size, SHA-256. Hosted on the CatHide-Windows release
+/// "ocr-v1"; the app only downloads these exact bytes.
+pub const ADDON: [(&str, &str, u64, &str); 3] = [
+    (
+        "onnxruntime.dll",
+        "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/onnxruntime.dll",
+        ADDON_DLL_SIZE,
+        ADDON_DLL_SHA,
+    ),
+    (
+        "det.onnx",
+        "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/PP-OCRv6_det_small.onnx",
+        ADDON_DET_SIZE,
+        ADDON_DET_SHA,
+    ),
+    (
+        "rec.onnx",
+        "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/PP-OCRv6_rec_small.onnx",
+        ADDON_REC_SIZE,
+        ADDON_REC_SHA,
+    ),
+];
+// ONNX Runtime 1.32.0 (Microsoft-signed, from the onnxruntime 1.32.0 package) and RapidOCR's
+// ONNX export of PaddleOCR PP-OCRv6 small.
+const ADDON_DLL_SIZE: u64 = 22_668_640;
+const ADDON_DLL_SHA: &str = "443c0065fcdba17618ddef05050308f4b471893c5c7da0337d6957c9073ad8a7";
+const ADDON_DET_SIZE: u64 = 9_929_594;
+const ADDON_DET_SHA: &str = "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f";
+const ADDON_REC_SIZE: u64 = 21_234_383;
+const ADDON_REC_SHA: &str = "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884";
+
+pub fn installed(dir: &Path) -> bool {
+    ADDON.iter().all(|(name, _, size, _)| std::fs::metadata(dir.join(name)).map(|m| m.len() == *size).unwrap_or(false))
+}
+
+pub fn total_size() -> u64 {
+    ADDON.iter().map(|a| a.2).sum()
+}
+
+/// Download the add-on into `dir`, checking every file's size and SHA-256 before it is used.
+/// `progress(done, total)` is called as bytes arrive.
+pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use windows::core::HSTRING;
+    use windows::Foundation::Uri;
+    use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
+    use windows::Web::Http::HttpClient;
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
+    let total = total_size();
+    let mut done = 0u64;
+    // Report about every megabyte: thousands of tiny progress events would swamp the page.
+    let mut reported = 0u64;
+    let mut report = |now: u64| {
+        if now == total || now >= reported + (1 << 20) {
+            reported = now;
+            progress(now, total);
+        }
+    };
+    let net = |e: windows::core::Error| format!("下载失败，请检查网络后重试（{}）", e.message());
+    let client = HttpClient::new().map_err(net)?;
+    for (name, url, size, sha) in ADDON {
+        let target = dir.join(name);
+        if std::fs::metadata(&target).map(|m| m.len() == size).unwrap_or(false) {
+            done += size;
+            report(done);
+            continue;
+        }
+        let part = dir.join(format!("{name}.part"));
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        let mut got_bytes = 0u64;
+        let input = client.GetInputStreamAsync(&Uri::CreateUri(&HSTRING::from(url)).map_err(net)?).map_err(net)?.join().map_err(net)?;
+        loop {
+            let buf = Buffer::Create(1 << 20).map_err(net)?;
+            let got = input.ReadAsync(&buf, 1 << 20, InputStreamOptions::Partial).map_err(net)?.join().map_err(net)?;
+            let n = got.Length().map_err(net)?;
+            if n == 0 {
+                break;
+            }
+            let mut bytes = vec![0u8; n as usize];
+            DataReader::FromBuffer(&got).map_err(net)?.ReadBytes(&mut bytes).map_err(net)?;
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            hash.update(&bytes);
+            got_bytes += n as u64;
+            report(done + got_bytes.min(size));
+        }
+        drop(file);
+        let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if got_bytes != size || digest != sha {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{name} 校验失败（文件不完整或被改动），请重试"));
+        }
+        std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+        done += size;
+    }
+    Ok(())
+}
+
+/// Delete the add-on. The runtime DLL stays loaded once used, so it may only go on next start
+/// (`remove_pending`).
+pub fn remove(dir: &Path) -> Result<bool, String> {
+    unload();
+    let mut pending = false;
+    for (name, ..) in ADDON {
+        let f = dir.join(name);
+        if f.exists() && std::fs::remove_file(&f).is_err() {
+            pending = true;
+        }
+    }
+    if pending {
+        std::fs::write(dir.join("remove-on-start"), b"").map_err(|e| e.to_string())?;
+    }
+    Ok(pending)
+}
+
+/// Finish a removal that had to wait for a restart.
+pub fn remove_pending(dir: &Path) {
+    if dir.join("remove-on-start").exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine
+
+struct Engine {
+    det: ort::session::Session,
+    rec: ort::session::Session,
+    /// CTC classes: blank, the model's characters, space.
+    chars: Vec<String>,
+}
+
+static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+/// The ONNX Runtime environment: the DLL can only be loaded once per process.
+static RUNTIME: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+
+fn load(dir: &Path) -> Result<Engine, String> {
+    let env = {
+        let mut rt = RUNTIME.lock().unwrap();
+        if rt.is_none() {
+            let builder = ort::init_from(dir.join("onnxruntime.dll")).map_err(|e| format!("无法加载识别运行库：{e}"))?;
+            *rt = Some(builder.with_name("cathide").with_telemetry(false).build().map_err(|e| e.to_string())?);
+        }
+        rt.clone().unwrap()
+    };
+    let session = |path: PathBuf| ort::session::Session::builder(&env).and_then(|mut b| b.commit_from_file(path));
+    let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
+    let rec = session(dir.join("rec.onnx")).map_err(|e| format!("加载识别模型失败：{e}"))?;
+    let keys = rec.metadata().ok().and_then(|m| m.custom("character")).ok_or("识别模型缺少字符表")?;
+    let mut chars = vec![String::new()];
+    chars.extend(keys.lines().map(String::from));
+    chars.push(" ".into());
+    Ok(Engine { det, rec, chars })
+}
+
+/// Drop the loaded models (before deleting the add-on).
+pub fn unload() {
+    *ENGINE.lock().unwrap() = None;
+}
+
+/// Text lines in a BGRA image (top row first), in image pixels.
+pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Line>, String> {
+    let mut guard = ENGINE.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(load(dir)?);
+    }
+    let engine = guard.as_mut().unwrap();
+    let img = Image::from_bgra(bgra, width as usize, height as usize);
+    let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
+    recognize_boxes(engine, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image helpers (3-channel BGR, u8)
+
+struct Image {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+
+impl Image {
+    fn from_bgra(bgra: &[u8], w: usize, h: usize) -> Self {
+        let px = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        Image { w, h, px }
+    }
+
+    /// Bilinear sample at (x, y) in pixel-centre coordinates, clamped at the edges.
+    fn sample(&self, x: f32, y: f32) -> [f32; 3] {
+        let x = x.clamp(0.0, (self.w - 1) as f32);
+        let y = y.clamp(0.0, (self.h - 1) as f32);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |xx: usize, yy: usize, c: usize| self.px[(yy * self.w + xx) * 3 + c] as f32;
+        let mut out = [0.0; 3];
+        for (c, o) in out.iter_mut().enumerate() {
+            let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+            let bottom = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+            *o = top * (1.0 - fy) + bottom * fy;
+        }
+        out
+    }
+}
+
+/// Planar, normalised (v / 255 - 0.5) / 0.5 tensor data of a w × h resample of `img` where
+/// `src(u, v)` gives the source point for target pixel (u, v); rows are `stride` wide.
+fn fill(out: &mut [f32], stride: usize, rows: usize, w: usize, h: usize, src: impl Fn(f32, f32) -> (f32, f32), img: &Image) {
+    let plane = stride * rows;
+    for v in 0..h {
+        for u in 0..w {
+            let (sx, sy) = src(u as f32, v as f32);
+            let p = img.sample(sx, sy);
+            for c in 0..3 {
+                out[c * plane + v * stride + u] = p[c] / 127.5 - 1.0;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Detection (DB)
+
+/// A text box: origin corner, unit axes along and across the text (in image pixels) and the
+/// box size along them.
+#[derive(Clone, Copy)]
+struct TextBox {
+    o: (f32, f32),
+    ax: (f32, f32),
+    ay: (f32, f32),
+    len_x: f32,
+    len_y: f32,
+}
+
+const LIMIT_MIN_SIDE: f32 = 736.0;
+const MAX_SIDE: f32 = 2000.0;
+const THRESH: f32 = 0.3;
+const BOX_THRESH: f32 = 0.5;
+const UNCLIP: f32 = 1.6;
+
+fn detect(det: &mut ort::session::Session, img: &Image) -> ort::Result<Vec<TextBox>> {
+    let (w, h) = (img.w as f32, img.h as f32);
+    // RapidOCR: shrink to at most 2000 px, then grow the short side to 736, rounded to 32.
+    let mut ratio = (MAX_SIDE / w.max(h)).min(1.0);
+    if w.min(h) * ratio < LIMIT_MIN_SIDE {
+        ratio = LIMIT_MIN_SIDE / w.min(h);
+    }
+    let dw = (((w * ratio) / 32.0).round() as usize).max(1) * 32;
+    let dh = (((h * ratio) / 32.0).round() as usize).max(1) * 32;
+    let mut data = vec![0f32; 3 * dw * dh];
+    let (kx, ky) = (w / dw as f32, h / dh as f32);
+    fill(&mut data, dw, dh, dw, dh, |u, v| ((u + 0.5) * kx - 0.5, (v + 0.5) * ky - 0.5), img);
+    let input = ort::value::Tensor::from_array(([1usize, 3, dh, dw], data))?;
+    let outputs = det.run(ort::inputs![input])?;
+    let (_, prob) = outputs[0].try_extract_tensor::<f32>()?;
+
+    // Binary map, dilated with a 2×2 kernel (as RapidOCR's use_dilation).
+    let mut mask = vec![false; dw * dh];
+    for y in 0..dh {
+        for x in 0..dw {
+            let on = |xx: usize, yy: usize| prob[yy * dw + xx] > THRESH;
+            mask[y * dw + x] = on(x, y) || (x > 0 && on(x - 1, y)) || (y > 0 && on(x, y - 1)) || (x > 0 && y > 0 && on(x - 1, y - 1));
+        }
+    }
+
+    let mut boxes = Vec::new();
+    for points in components(&mask, dw, dh) {
+        let Some(r) = min_area_rect(&points) else { continue };
+        if r.len_x.min(r.len_y) < 3.0 {
+            continue;
+        }
+        if mean_inside(prob, dw, dh, &r) < BOX_THRESH {
+            continue;
+        }
+        let d = r.len_x * r.len_y * UNCLIP / (2.0 * (r.len_x + r.len_y));
+        let grown = TextBox {
+            o: (r.o.0 - d * r.ax.0 - d * r.ay.0, r.o.1 - d * r.ax.1 - d * r.ay.1),
+            len_x: r.len_x + 2.0 * d,
+            len_y: r.len_y + 2.0 * d,
+            ..r
+        };
+        if grown.len_x.min(grown.len_y) < 5.0 {
+            continue;
+        }
+        // Back to image pixels (the det map is a uniform resample: kx, ky per pixel).
+        let s = |p: (f32, f32)| (p.0 * kx, p.1 * ky);
+        let o = s(grown.o);
+        let ex = s((grown.o.0 + grown.ax.0 * grown.len_x, grown.o.1 + grown.ax.1 * grown.len_x));
+        let ey = s((grown.o.0 + grown.ay.0 * grown.len_y, grown.o.1 + grown.ay.1 * grown.len_y));
+        let (lx, ly) = (dist(o, ex), dist(o, ey));
+        if lx < 1.0 || ly < 1.0 {
+            continue;
+        }
+        boxes.push(TextBox { o, ax: ((ex.0 - o.0) / lx, (ex.1 - o.1) / lx), ay: ((ey.0 - o.0) / ly, (ey.1 - o.1) / ly), len_x: lx, len_y: ly });
+    }
+    Ok(boxes)
+}
+
+fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// 8-connected regions of the mask; each as its outline points (left and right end of every run).
+fn components(mask: &[bool], w: usize, h: usize) -> Vec<Vec<(f32, f32)>> {
+    let mut label = vec![0u32; w * h];
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..w * h {
+        if !mask[start] || label[start] != 0 {
+            continue;
+        }
+        let id = out.len() as u32 + 1;
+        // Per-row min / max x of this region.
+        let mut rows: std::collections::BTreeMap<usize, (usize, usize)> = Default::default();
+        label[start] = id;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            let e = rows.entry(y).or_insert((x, x));
+            e.0 = e.0.min(x);
+            e.1 = e.1.max(x);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let j = ny as usize * w + nx as usize;
+                    if mask[j] && label[j] == 0 {
+                        label[j] = id;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if out.len() >= 1000 {
+            break;
+        }
+        // Pixel squares' corners, so a one-pixel-high run still has an area.
+        let mut pts = Vec::with_capacity(rows.len() * 4);
+        for (y, (x0, x1)) in rows {
+            let (y, x0, x1) = (y as f32, x0 as f32, x1 as f32 + 1.0);
+            pts.extend([(x0, y), (x1, y), (x0, y + 1.0), (x1, y + 1.0)]);
+        }
+        out.push(pts);
+    }
+    out
+}
+
+/// Smallest rotated rectangle around the points (rotating calipers over the convex hull),
+/// with its x axis along the longer side when the box is roughly horizontal.
+fn min_area_rect(points: &[(f32, f32)]) -> Option<TextBox> {
+    let hull = convex_hull(points);
+    if hull.len() < 3 {
+        return None;
+    }
+    let mut best: Option<(f32, TextBox)> = None;
+    for i in 0..hull.len() {
+        let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+        let len = dist(a, b);
+        if len < 1e-6 {
+            continue;
+        }
+        let ux = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+        let uy = (-ux.1, ux.0);
+        let (mut u0, mut u1, mut v0, mut v1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for p in &hull {
+            let u = p.0 * ux.0 + p.1 * ux.1;
+            let v = p.0 * uy.0 + p.1 * uy.1;
+            u0 = u0.min(u);
+            u1 = u1.max(u);
+            v0 = v0.min(v);
+            v1 = v1.max(v);
+        }
+        let area = (u1 - u0) * (v1 - v0);
+        if best.as_ref().is_none_or(|(a, _)| area < *a) {
+            let o = (u0 * ux.0 + v0 * uy.0, u0 * ux.1 + v0 * uy.1);
+            best = Some((area, TextBox { o, ax: ux, ay: uy, len_x: u1 - u0, len_y: v1 - v0 }));
+        }
+    }
+    best.map(|(_, r)| upright(r))
+}
+
+/// Same rectangle, described from its top-left corner with x pointing right (or down the
+/// page for a tall box), so text reads along +x.
+fn upright(r: TextBox) -> TextBox {
+    let corners = [
+        r.o,
+        (r.o.0 + r.ax.0 * r.len_x, r.o.1 + r.ax.1 * r.len_x),
+        (r.o.0 + r.ax.0 * r.len_x + r.ay.0 * r.len_y, r.o.1 + r.ax.1 * r.len_x + r.ay.1 * r.len_y),
+        (r.o.0 + r.ay.0 * r.len_y, r.o.1 + r.ay.1 * r.len_y),
+    ];
+    // Top-left: smallest x + y; its neighbours decide which side runs "right".
+    let tl = (0..4).min_by(|&a, &b| (corners[a].0 + corners[a].1).total_cmp(&(corners[b].0 + corners[b].1))).unwrap();
+    let n1 = corners[(tl + 1) % 4];
+    let n2 = corners[(tl + 3) % 4];
+    let c = corners[tl];
+    // The neighbour further right (larger x - y) is the end of the top edge.
+    let (right, down) = if n1.0 - n1.1 > n2.0 - n2.1 { (n1, n2) } else { (n2, n1) };
+    let (lx, ly) = (dist(c, right), dist(c, down));
+    TextBox { o: c, ax: ((right.0 - c.0) / lx, (right.1 - c.1) / lx), ay: ((down.0 - c.0) / ly, (down.1 - c.1) / ly), len_x: lx, len_y: ly }
+}
+
+fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut p: Vec<(f32, f32)> = points.to_vec();
+    p.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    p.dedup();
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+    let mut hull: Vec<(f32, f32)> = Vec::with_capacity(p.len() * 2);
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &(f32, f32)>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        for &q in iter {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], q) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(q);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+/// Mean probability inside the rotated box ("fast" box score).
+fn mean_inside(prob: &[f32], w: usize, h: usize, r: &TextBox) -> f32 {
+    let xs = [r.o.0, r.o.0 + r.ax.0 * r.len_x, r.o.0 + r.ay.0 * r.len_y, r.o.0 + r.ax.0 * r.len_x + r.ay.0 * r.len_y];
+    let ys = [r.o.1, r.o.1 + r.ax.1 * r.len_x, r.o.1 + r.ay.1 * r.len_y, r.o.1 + r.ax.1 * r.len_x + r.ay.1 * r.len_y];
+    let x0 = xs.iter().cloned().fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+    let x1 = (xs.iter().cloned().fold(f32::MIN, f32::max).ceil() as usize).min(w - 1);
+    let y0 = ys.iter().cloned().fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+    let y1 = (ys.iter().cloned().fold(f32::MIN, f32::max).ceil() as usize).min(h - 1);
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let (px, py) = (x as f32 + 0.5 - r.o.0, y as f32 + 0.5 - r.o.1);
+            let u = px * r.ax.0 + py * r.ax.1;
+            let v = px * r.ay.0 + py * r.ay.1;
+            if u >= 0.0 && u <= r.len_x && v >= 0.0 && v <= r.len_y {
+                sum += prob[y * w + x];
+                n += 1;
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n as f32 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recognition (CTC)
+
+const REC_H: usize = 48;
+const REC_MIN_W: usize = 320;
+const BATCH: usize = 6;
+const TEXT_SCORE: f32 = 0.5;
+
+/// A line as the recogniser sees it: tall boxes (vertical text) are turned to read left to right.
+fn reading_frame(b: &TextBox) -> TextBox {
+    if b.len_y / b.len_x >= 1.5 {
+        // Rotate 90° counter-clockwise (like np.rot90): new x runs down the old box from its
+        // top-right corner, new y runs back along the old x.
+        TextBox {
+            o: (b.o.0 + b.ax.0 * b.len_x, b.o.1 + b.ax.1 * b.len_x),
+            ax: b.ay,
+            ay: (-b.ax.0, -b.ax.1),
+            len_x: b.len_y,
+            len_y: b.len_x,
+        }
+    } else {
+        *b
+    }
+}
+
+fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::Result<Vec<Line>> {
+    let frames: Vec<TextBox> = boxes.iter().map(reading_frame).collect();
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by(|&a, &b| (frames[a].len_x / frames[a].len_y).total_cmp(&(frames[b].len_x / frames[b].len_y)));
+    let mut lines: Vec<(usize, Line)> = Vec::new();
+    for batch in order.chunks(BATCH) {
+        let max_ratio = batch.iter().map(|&i| frames[i].len_x / frames[i].len_y).fold(REC_MIN_W as f32 / REC_H as f32, f32::max);
+        let width = (REC_H as f32 * max_ratio) as usize;
+        let mut data = vec![0f32; batch.len() * 3 * REC_H * width];
+        let mut widths = Vec::with_capacity(batch.len());
+        for (k, &i) in batch.iter().enumerate() {
+            let f = frames[i];
+            let rw = ((REC_H as f32 * f.len_x / f.len_y).ceil() as usize).clamp(1, width);
+            widths.push(rw);
+            let (kx, ky) = (f.len_x / rw as f32, f.len_y / REC_H as f32);
+            let slot = &mut data[k * 3 * REC_H * width..(k + 1) * 3 * REC_H * width];
+            fill(
+                slot,
+                width,
+                REC_H,
+                rw,
+                REC_H,
+                |u, v| {
+                    let (cx, cy) = ((u + 0.5) * kx, (v + 0.5) * ky);
+                    (f.o.0 + cx * f.ax.0 + cy * f.ay.0 - 0.5, f.o.1 + cx * f.ax.1 + cy * f.ay.1 - 0.5)
+                },
+                img,
+            );
+        }
+        let input = ort::value::Tensor::from_array(([batch.len(), 3, REC_H, width], data))?;
+        let outputs = engine.rec.run(ort::inputs![input])?;
+        let (shape, probs) = outputs[0].try_extract_tensor::<f32>()?;
+        let (steps, classes) = (shape[1] as usize, shape[2] as usize);
+        for (k, &i) in batch.iter().enumerate() {
+            let f = frames[i];
+            // Greedy CTC: best class per step, repeats collapsed, blanks dropped.
+            let mut picked: Vec<(usize, usize, f32)> = Vec::new(); // (step, class, prob)
+            let mut prev = 0usize;
+            for t in 0..steps {
+                let row = &probs[(k * steps + t) * classes..(k * steps + t + 1) * classes];
+                let (best, p) = row.iter().enumerate().fold((0, f32::MIN), |acc, (c, &v)| if v > acc.1 { (c, v) } else { acc });
+                if best != 0 && best != prev {
+                    picked.push((t, best, p));
+                }
+                prev = best;
+            }
+            if picked.is_empty() {
+                continue;
+            }
+            let score = picked.iter().map(|p| p.2).sum::<f32>() / picked.len() as f32;
+            if score < TEXT_SCORE {
+                continue;
+            }
+            // Each step covers width / steps input pixels; map to the box's x axis.
+            let step_px = width as f32 / steps as f32 * (f.len_x / widths[k] as f32);
+            let mut words = Vec::new();
+            for (j, &(t, class, _)) in picked.iter().enumerate() {
+                let text = engine.chars.get(class).cloned().unwrap_or_default();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let start = if j == 0 { (t as f32 - 0.5).max(0.0) } else { (picked[j - 1].0 + t) as f32 / 2.0 + 0.5 };
+                let end = picked.get(j + 1).map(|n| (t + n.0) as f32 / 2.0 + 0.5).unwrap_or(t as f32 + 1.5);
+                let (x0, x1) = ((start * step_px).max(0.0), (end * step_px).min(f.len_x));
+                let corner = |cx: f32, cy: f32| (f.o.0 + cx * f.ax.0 + cy * f.ay.0, f.o.1 + cx * f.ax.1 + cy * f.ay.1);
+                let pts = [corner(x0, 0.0), corner(x1, 0.0), corner(x0, f.len_y), corner(x1, f.len_y)];
+                let (mut l, mut t0, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for p in pts {
+                    l = l.min(p.0);
+                    t0 = t0.min(p.1);
+                    r = r.max(p.0);
+                    b = b.max(p.1);
+                }
+                words.push(Word { text, rect: Rect { x: l, y: t0, w: r - l, h: b - t0 } });
+            }
+            if !words.is_empty() {
+                lines.push((i, Line { words }));
+            }
+        }
+    }
+    lines.sort_by_key(|(i, _)| *i);
+    Ok(lines.into_iter().map(|(_, l)| l).collect())
+}

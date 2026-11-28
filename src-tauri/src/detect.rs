@@ -34,12 +34,25 @@ pub struct Detection {
     pub codes: Vec<Code>,
     /// OCR language used ("zh-Hans-CN"…), or None when no OCR engine is available.
     pub language: Option<String>,
+    /// 增强识别 was asked for but failed (the Windows OCR results are still there).
+    pub enhanced_error: Option<String>,
 }
 
-/// `bgra`: top row first, 4 bytes per pixel.
-pub fn detect(bgra: &[u8], width: u32, height: u32) -> Detection {
-    let (lines, language) = ocr::recognize(bgra, width, height);
-    Detection { lines, codes: codes(bgra, width, height), language }
+/// `bgra`: top row first, 4 bytes per pixel. `enhanced`: the 增强识别 add-on folder, to also
+/// read the image with PaddleOCR (handwriting); its lines are added to Windows OCR's.
+pub fn detect(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path::Path>) -> Detection {
+    let (mut lines, language) = ocr::recognize(bgra, width, height);
+    let mut enhanced_error = None;
+    #[cfg(windows)]
+    if let Some(dir) = enhanced {
+        match crate::paddle::recognize(dir, bgra, width, height) {
+            Ok(more) => lines.extend(more),
+            Err(e) => enhanced_error = Some(e),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = enhanced;
+    Detection { lines, codes: codes(bgra, width, height), language, enhanced_error }
 }
 
 fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {

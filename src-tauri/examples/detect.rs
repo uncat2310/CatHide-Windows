@@ -6,7 +6,9 @@ fn main() {
     let mut bgra = img.into_raw();
     bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
     let t = std::time::Instant::now();
-    let found = cathide_lib::detect::detect(&bgra, w, h);
+    // ENHANCED=<add-on folder> also runs PaddleOCR.
+    let enhanced = std::env::var_os("ENHANCED").map(std::path::PathBuf::from);
+    let found = cathide_lib::detect::detect(&bgra, w, h, enhanced.as_deref());
     eprintln!("{w}x{h} in {:?}", t.elapsed());
     println!("{}", serde_json::to_string_pretty(&found).unwrap());
 }

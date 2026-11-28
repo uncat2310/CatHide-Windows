@@ -50,7 +50,9 @@
 
 识别结果只是**建议**：点一下框就能取消这一处，底部可以按类别整组取消、切换效果，确认后再一次打码；按一次撤销即可全部还原。
 
-识别完全在本机进行：文字用 Windows 自带的 OCR（有中文语言包时识别中文，否则用系统语言），二维码和条形码用 [rxing](https://github.com/rxing-core/rxing) 检测，图片不会上传到任何地方。规则覆盖中国大陆和新加坡常见的号码与地址格式，漏掉的地方可以再用画笔补上。
+识别完全在本机进行：文字用 Windows 自带的 OCR（有中文语言包时识别中文，否则用系统语言），二维码和条形码用 [rxing](https://github.com/rxing-core/rxing) 检测，图片不会上传到任何地方。
+
+**增强识别（支持手写）**：Windows 自带的 OCR 主要针对印刷体，手写字基本认不出。在设置里打开"增强识别"后，软件会再用 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv6 模型读一遍，手写的姓名、日期、地址也能找出来。这个组件约 51 MB（微软 ONNX Runtime 运行库 + 模型），第一次开启时才从本仓库的 [ocr-v1](https://github.com/uncat2310/CatHide-Windows/releases/tag/ocr-v1) 下载，并逐个校验 SHA-256；同样只在本机运行。开启后每张图的识别会多花 2 秒左右，不需要时可以在设置里删除组件。规则覆盖中国大陆和新加坡常见的号码与地址格式，漏掉的地方可以再用画笔补上。
 
 <img src="docs/screenshots/dark.png" alt="深色模式：快递面单上的收件人、寄件人被黑框遮住，地址被马赛克，条形码被模糊">
 
@@ -156,6 +158,7 @@ src/
 src-tauri/
   src/lib.rs       Rust 命令：读图片、展开文件夹、写文件、避免重名、启动参数
   src/detect.rs    自动识别：Windows OCR 与二维码 / 条形码检测
+  src/paddle.rs    增强识别：PaddleOCR 文字检测与识别（ONNX Runtime，可选下载）
   src/pdf.rs       PDF：用 Windows 自带的 Windows.Data.Pdf 渲染页面，写出只含图片的 PDF
 assets-src/        图标原图与生成脚本（make_win_icon.swift → app-icon.png → npx tauri icon）
 docs/              液态玻璃网页原型、README 截图

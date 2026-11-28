@@ -1,5 +1,6 @@
 import { RotateCcw, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { ACTIONS, actionTitle, comboFromEvent, formatCombo, GROUPS, type Action, type ShortcutStore } from "../lib/shortcuts";
 import { Glass } from "./Glass";
 
@@ -7,11 +8,12 @@ interface Props {
   shortcuts: ShortcutStore;
   stripExif: boolean;
   onStripExif: (v: boolean) => void;
+  enhanced: EnhancedOcr;
   onClose: () => void;
 }
 
 /** Settings (Ctrl+,): export metadata option and in-app shortcut customisation (ShortcutSettingsView). */
-export function SettingsDialog({ shortcuts, stripExif, onStripExif, onClose }: Props) {
+export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onClose }: Props) {
   const [recording, setRecording] = useState<Action | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
@@ -64,6 +66,46 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, onClose }: P
             <input type="checkbox" role="switch" checked={stripExif} onChange={(e) => onStripExif(e.target.checked)} />
           </label>
         </section>
+
+        {enhanced.available && (
+          <section className="settings-sec">
+            <h3>自动识别</h3>
+            <div className="switch-row stacked">
+              <label className="switch-line">
+                <span>
+                  增强识别（支持手写）
+                  <small>
+                    用 PaddleOCR 模型在本机再读一遍，能认出手写字和较难辨认的文字，图片不会上传。首次开启需下载约 {formatMB(enhanced.size)} 组件，每张图的识别会多花 2 秒左右。
+                  </small>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={enhanced.enabled || !!enhanced.progress}
+                  disabled={!!enhanced.progress}
+                  onChange={(e) => enhanced.setEnabled(e.target.checked)}
+                />
+              </label>
+              {enhanced.progress && (
+                <div className="dl" role="progressbar" aria-valuemin={0} aria-valuemax={enhanced.progress[1]} aria-valuenow={enhanced.progress[0]}>
+                  <i style={{ width: `${(100 * enhanced.progress[0]) / Math.max(1, enhanced.progress[1])}%` }} />
+                  <small>
+                    正在下载 {formatMB(enhanced.progress[0])} / {formatMB(enhanced.progress[1])}
+                  </small>
+                </div>
+              )}
+              {enhanced.installed && !enhanced.progress && (
+                <div className="addon">
+                  <small>组件已安装（{formatMB(enhanced.size)}）</small>
+                  <button className="btn small" onClick={enhanced.remove}>
+                    删除组件
+                  </button>
+                </div>
+              )}
+              {enhanced.message && <small className="warn">{enhanced.message}</small>}
+            </div>
+          </section>
+        )}
 
         <section className="settings-sec">
           <div className="sec-head">
