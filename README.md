@@ -1,63 +1,52 @@
-﻿# 猫猫藏藏 (CatHide) Windows 版
+# 猫猫藏藏 CatHide · Windows 版
 
-轻量、纯净的 Windows 原生图片打码与隐私遮挡工具（C++17 + Direct3D 11 + Direct2D + DirectWrite + WIC），单文件免安装、零运行时依赖，界面与交互对标 macOS 原版 [uncat2310/CatHide](https://github.com/uncat2310/CatHide)。
+[macOS 版](https://github.com/uncat2310/CatHide)（Swift + SwiftUI，系统 Liquid Glass）的 Windows 移植，基于 **Tauri 2 + React + TypeScript**。
 
-## 核心特性
+Windows 没有系统级的液态玻璃，所以玻璃效果是用 **WebGL2 着色器**自己画的：圆角矩形距离场、边缘折射、色散、边缘高光，控件拖动时还有放大镜透镜。动画用的弹簧参数和 Mac 版的 `.spring(response:dampingFraction:)` 一一对应。打码同样在 GPU 上完成。
 
-- **多种遮挡风格与工具（互不干扰混合使用）**：支持**马赛克**、**高斯模糊**、**纯色遮挡**（黑 / 灰 / 白）三种效果与细 / 中 / 粗强度调节，可在同一张图片的不同区域自由混用不同效果与强度，各笔划独立保留各自效果；提供**涂抹画笔**（支持 8–120 滑块调节及点击精确数值输入）、**框选矩形**与**橡皮擦**，并支持撤销 / 重做与清空。
-- **非破坏性裁剪与旋转**：支持自由比例、原图比例、1:1、4:3、16:9 裁剪与顺时针 90° 旋转，随时还原，导出时基于原图全分辨率无损合成。
-- **原生多图工作流与 Dock 预览栏**：支持拖放单图、多图或文件夹以及剪贴板粘贴；右键缩略图可快速导出当前图片或移出列表；底部预览条支持悬停放大与拖动切换，放大视图后自动收起为计数胶囊并可平滑展开为玻璃 Dock。
-- **精准交互体验**：支持鼠标滚轮平滑缩放（锚定光标位置）、空格/右键拖动画布、方向键微调，以及按住 `\` 键或顶部眼睛图标实时对比原图。
-- **隐私元数据清理与灵活命名**：导出 PNG / JPEG 时自动清理 EXIF / GPS 等隐私元数据；手动重命名后的图片按自定义名称直接导出，未重命名的图片自动附加 `_cathide` 后缀；单张导出后自动推进到下一张未处理图片，并支持一键批量导出。
-- **自适应外观与自定义快捷键**：支持浅色 / 深色 / 跟随系统主题一键循环切换；点击重命名可直接原位修改文件名；打开设置（`Ctrl+,`）可自由重设应用内所有快捷键，配置保存在 `%LocalAppData%\CatHide\settings.ini`。
+## 功能
 
-## 下载与使用
+- **打码**：涂抹画笔、框选、橡皮擦；马赛克 / 高斯模糊 / 纯色遮挡（黑 · 灰 · 白），小 / 中 / 大三档强度。每一笔保留自己的样式，同一张图可以混用。
+- **编辑**：撤销 / 重做 / 清空，按住眼睛按钮或 `\` 键对比原图。
+- **导出**：PNG 或 JPEG，重新编码时清除 EXIF / GPS 等元数据；导出后自动切到下一张未导出的图；批量导出所有已打码的图片，同名文件不会被覆盖。
+- **多图**：打开 / 拖入 / 粘贴图片或整个文件夹，也支持"打开方式"。底部玻璃 Dock 悬停时拱形放大，按住左右划可以快速切图，右键可从列表移除；放大图片后 Dock 收成"1/5"胶囊。
+- **界面**：Windows 11 风格标题栏，浅色 / 深色 / 跟随系统。
 
-1. 前往 [Releases](https://github.com/uncat2310/CatHide-Windows/releases) 下载便携压缩包 `CatHide-v1.0.0-Windows-x64.zip` 或独立可执行文件 `CatHide.exe`。
-2. 支持 **Windows 10 (1809+) / Windows 11 x64**，无需安装 .NET、WebView2 或额外运行库，双击 `CatHide.exe` 即可使用。
+快捷键沿用 Mac 版（⌘ 换成 Ctrl）：Ctrl+O 打开，Ctrl+V 粘贴，Ctrl+S 导出，Ctrl+Shift+S 批量导出，Ctrl+Z / Ctrl+Y 撤销重做，Ctrl+Shift+K 清空，Ctrl+← / → 切图，Ctrl+= / − / 0 / 1 缩放；B / R / E 切换工具，[ / ] 调笔刷，右键拖或按住空格拖动平移。
 
-## 默认快捷键
+**还没做**：裁剪与旋转、"保留 EXIF"开关、快捷键自定义。
 
-| 操作 | 默认快捷键 |
-| --- | --- |
-| 打开图片 / 粘贴 | `Ctrl+O` / `Ctrl+V` |
-| 涂抹 / 框选 / 橡皮 | `B` / `R` / `E` |
-| 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Shift+Z` |
-| 清空所有打码 | `Ctrl+Shift+K` |
-| 裁剪 / 确认 / 取消 | `C` / `Enter` / `Esc` |
-| 导出当前 / 批量导出 | `Ctrl+S` / `Ctrl+Shift+S` |
-| 复制结果到剪贴板 | `Ctrl+C` |
-| 上一张 / 下一张 | `Ctrl+←` / `Ctrl+→` |
-| 适应窗口 / 原图大小 | `Ctrl+0` / `Ctrl+1` |
-| 设置 / 帮助 | `Ctrl+,` / `F1` |
+## 构建（在 Windows 上）
 
-## 从源码构建与测试
+需要 Node.js 20+、[Rust](https://www.rust-lang.org/tools/install)（MSVC 工具链，带 Visual Studio C++ Build Tools）。Windows 10/11 自带 WebView2。
 
-需安装 Visual Studio（MSVC C++17）与 Windows SDK。
-
-### 使用 `build.ps1` 构建并运行测试
-
-```powershell
-# 构建发布版并运行核心单元测试（4869 项断言）
-.\build.ps1 -Test
-
-# 构建诊断版并运行端到端 UI / 渲染回归测试
-.\build.ps1 -Test -Diagnostics -Output "$PWD\build\CatHide-diagnostics.exe"
-.\build\CatHide-diagnostics.exe --diagnostics "$PWD\build\qa" "$PWD\tests\fixtures"
+```bash
+npm install
+npm run tauri dev                    # 开发：启动窗口，前端热更新
+npx tauri build --no-bundle          # 只生成 src-tauri/target/release/cathide.exe
+npm run tauri build                  # 生成安装包：src-tauri/target/release/bundle/
 ```
 
-### 使用 CMake + Ninja 构建
+只调界面时可以单独跑 `npm run dev`，用浏览器打开 <http://localhost:1420>；加 `?platform=win` 或 `?platform=mac` 可以强制预览某个平台的标题栏。
 
-```powershell
-cmake -B build\cm -DBUILD_TESTING=ON
-cmake --build build\cm --config Release
-ctest --test-dir build\cm -C Release --output-on-failure
+## 目录结构
+
+```
+src/
+  engine/          GPU 部分，不依赖 React
+    gl.ts          WebGL2 工具：着色器、渲染目标、纹理绑定
+    shaders.ts     玻璃渲染的 GLSL（图片 → 模糊 → 玻璃 → 透镜）
+    renderer.ts    玻璃渲染管线
+    mask.ts        打码合成：笔触遮罩、马赛克 / 模糊 / 纯色、按笔混合
+    engine.ts      帧循环、玻璃面板注册、平移缩放、画布输入分发
+    spring.ts      SwiftUI 风格的弹簧动画
+  controls/        每帧更新的命令式控件：分段控件、滑块、缩放条、Dock、透镜放大层
+  components/      React 组件（标题栏、控制条、Dock、弹窗、提示）
+  lib/             数据与 IO：图片读取、笔触模型、导出
+src-tauri/
+  src/lib.rs       Rust 命令：读图片、展开文件夹、写文件、避免重名、启动参数
+assets-src/        图标原图与生成脚本（make_win_icon.swift → app-icon.png → npx tauri icon）
+docs/              液态玻璃网页原型
 ```
 
-## 关联项目
-
-- macOS 版：[uncat2310/CatHide](https://github.com/uncat2310/CatHide)
-
-## 开源协议
-
-本项目基于 [MIT License](LICENSE) 开源，保留原项目版权声明。
+**加一块玻璃**：用 `<Glass radius="capsule" frost={0.2}>` 包住内容（或对元素调用 `useGlassSurface`）。元素本身保持透明，WebGL 层会在它后面画出玻璃。玻璃参数的默认值在 `src/engine/types.ts` 的 `DEFAULT_GLASS`。

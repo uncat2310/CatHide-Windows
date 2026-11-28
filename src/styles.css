@@ -1,0 +1,445 @@
+/* Full-window WebGL stage (image + glass) with DOM controls floating on top, laid out like the
+   Mac app: 52px title bar, image fitted in the middle, control capsule + filmstrip at the bottom.
+   Glass panels are transparent in CSS; the shader draws them behind the DOM content. */
+:root {
+  --dark: 0;
+  --canvas: #f6f7f9; /* MosaicCanvasView mat (0.965, 0.967, 0.976) */
+  --surface: #fbfbfd; /* home screen (0.985, 0.985, 0.992) */
+  --fg: #1d1d1f;
+  --fg-88: rgba(29, 29, 31, 0.88);
+  --fg-78: rgba(29, 29, 31, 0.78);
+  --fg-65: rgba(29, 29, 31, 0.65);
+  --fg-35: rgba(29, 29, 31, 0.35);
+  --fg-30: rgba(29, 29, 31, 0.3);
+  --fg-16: rgba(29, 29, 31, 0.16);
+  --fg-08: rgba(29, 29, 31, 0.08);
+  --secondary: #6e6e73;
+  --accent: #007aff;
+  --accent-06: rgba(0, 122, 255, 0.06);
+  --danger: #ff3b30;
+  --track: rgba(0, 0, 0, 0.075);
+  --track-line: rgba(0, 0, 0, 0.11);
+  --thumb: #ffffff;
+  --thumb-line: rgba(0, 0, 0, 0.08);
+  --thumb-shadow: rgba(0, 0, 0, 0.12);
+  --tip-bg: rgba(32, 32, 36, 0.82);
+  --tip-fg: #f5f5f7;
+  --caption-hover: rgba(0, 0, 0, 0.06);
+  --halo: 0 0 1px rgba(255, 255, 255, 0.9), 0 0 6px rgba(255, 255, 255, 0.75);
+  --menu-bg: rgba(249, 249, 251, 0.9);
+  --ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --dark: 1;
+    --canvas: #1b1b1d;
+    --surface: #1c1c1f;
+    --fg: #f5f5f7;
+    --fg-88: rgba(245, 245, 247, 0.88);
+    --fg-78: rgba(245, 245, 247, 0.78);
+    --fg-65: rgba(245, 245, 247, 0.65);
+    --fg-35: rgba(245, 245, 247, 0.35);
+    --fg-30: rgba(245, 245, 247, 0.3);
+    --fg-16: rgba(245, 245, 247, 0.16);
+    --fg-08: rgba(245, 245, 247, 0.08);
+    --secondary: #98989d;
+    --accent: #0a84ff;
+    --accent-06: rgba(10, 132, 255, 0.08);
+    --danger: #ff453a;
+    --track: rgba(255, 255, 255, 0.09);
+    --track-line: rgba(255, 255, 255, 0.14);
+    --thumb: rgba(255, 255, 255, 0.22);
+    --thumb-line: rgba(255, 255, 255, 0.24);
+    --thumb-shadow: rgba(0, 0, 0, 0.24);
+    --tip-bg: rgba(245, 245, 247, 0.9);
+    --tip-fg: #1d1d1f;
+    --caption-hover: rgba(255, 255, 255, 0.08);
+    --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
+    --menu-bg: rgba(44, 44, 48, 0.9);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --dark: 1;
+  --canvas: #1b1b1d;
+  --surface: #1c1c1f;
+  --fg: #f5f5f7;
+  --fg-88: rgba(245, 245, 247, 0.88);
+  --fg-78: rgba(245, 245, 247, 0.78);
+  --fg-65: rgba(245, 245, 247, 0.65);
+  --fg-35: rgba(245, 245, 247, 0.35);
+  --fg-30: rgba(245, 245, 247, 0.3);
+  --fg-16: rgba(245, 245, 247, 0.16);
+  --fg-08: rgba(245, 245, 247, 0.08);
+  --secondary: #98989d;
+  --accent: #0a84ff;
+  --accent-06: rgba(10, 132, 255, 0.08);
+  --danger: #ff453a;
+  --track: rgba(255, 255, 255, 0.09);
+  --track-line: rgba(255, 255, 255, 0.14);
+  --thumb: rgba(255, 255, 255, 0.22);
+  --thumb-line: rgba(255, 255, 255, 0.24);
+  --thumb-shadow: rgba(0, 0, 0, 0.24);
+  --tip-bg: rgba(245, 245, 247, 0.9);
+  --tip-fg: #1d1d1f;
+  --caption-hover: rgba(255, 255, 255, 0.08);
+  --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
+  --menu-bg: rgba(44, 44, 48, 0.9);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+/* Windows 11: the window has a Mica backdrop; the WebGL canvas paints the background semi-transparently. */
+html.mica, html.mica body { background: transparent; }
+html, body, #root { height: 100%; margin: 0; }
+body {
+  background: var(--canvas);
+  color: var(--fg);
+  font: 13px/1.35 var(--ui);
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+.stage.panning { cursor: grabbing; }
+.stage.tool-brush { cursor: none; }
+.stage.tool-rect { cursor: crosshair; }
+.stage.pan-ready { cursor: grab; }
+
+/* Brush ring: white line with a dark outline so it reads on any image (MosaicCanvasView). */
+.brush-ring {
+  position: fixed; left: 0; top: 0; z-index: 4; border-radius: 50%; pointer-events: none; opacity: 0;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.75), inset 0 0 0 1px rgba(0, 0, 0, 0.75);
+  border: 1.5px solid rgba(255, 255, 255, 0.95);
+}
+.brush-ring.eraser { border-style: dashed; }
+.busy {
+  position: fixed; left: 50%; top: 64px; transform: translateX(-50%); z-index: 60; padding: 6px 14px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; background: var(--tip-bg); color: var(--tip-fg);
+}
+.ui { position: fixed; inset: 0; pointer-events: none; }
+/* The overlay lets the canvas get the mouse; only real controls opt back in. */
+.titlebar, .bottom > *, .home > *, .scrim, .fatal { pointer-events: auto; }
+
+.divider { width: 1px; height: 16px; background: var(--fg-16); flex: none; }
+
+/* ================= title bar ================= */
+.titlebar {
+  position: absolute; left: 0; right: 0; top: 0; height: 52px;
+  display: flex; align-items: center; gap: 6px; padding: 0 8px 0 92px; /* room for the traffic lights */
+}
+/* Windows 11: 48px bar, document on the left, commands right, caption buttons in the corner */
+/* Side columns share the leftover width equally, so the title sits at the window's centre;
+   when the window is narrow the wider right side keeps its size and the title shifts a little. */
+.titlebar.win {
+  height: 48px; padding: 0 0 0 8px; display: grid; column-gap: 14px;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
+}
+/* Each side pins its corner item outward and its toolbar inward, next to the title. */
+.tb-side { display: flex; align-items: center; justify-content: space-between; gap: 14px; height: 100%; min-width: 0; }
+.tb-side.left.at-home { justify-content: flex-start; gap: 14px; }
+.capsule.theme-pill { height: 32px; padding: 0; }
+.theme-pill button {
+  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px 0 11px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; text-shadow: var(--halo); cursor: default;
+}
+.theme-pill button:hover { background: var(--fg-08); }
+.titlebar.win .app-id { padding-left: 10px; }
+.titlebar.win .tb-center { flex: none; padding: 0; min-width: 0; }
+/* a little extra air between sub-groups inside one toolbar, instead of divider lines */
+.cap-gap { width: 6px; flex: none; }
+.app-id {
+  display: flex; align-items: center; gap: 8px; padding-left: 8px; height: 100%; flex: none;
+  font-size: 12.5px; font-weight: 600; color: var(--fg-88); letter-spacing: 0.02em; white-space: nowrap;
+}
+.app-id img { display: block; filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.12)); }
+.capsule { height: 36px; display: flex; align-items: center; padding: 0 2px; border-radius: 999px; }
+.capsule.round { width: 36px; padding: 0; justify-content: center; }
+.tbtn {
+  position: relative; width: 36px; height: 36px; border: 0; border-radius: 999px; background: transparent; padding: 0;
+  display: grid; place-items: center; color: var(--fg-78); cursor: default; transition: color 0.15s;
+}
+/* Hover: a soft inset glow that stays well inside the capsule, plus a gentle press. */
+.tbtn::before {
+  content: ""; position: absolute; inset: 5px; border-radius: 999px; background: var(--fg-08);
+  opacity: 0; transform: scale(0.85); transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+.tbtn svg { position: relative; filter: drop-shadow(0 0 3px var(--canvas)); transition: transform 0.12s ease; }
+.tbtn.strong { color: var(--fg); }
+.tbtn:hover:not(:disabled) { color: var(--fg); }
+.tbtn:hover:not(:disabled)::before { opacity: 1; transform: scale(1); }
+.tbtn:active:not(:disabled) svg { transform: scale(0.88); }
+.tbtn:disabled { color: var(--fg-30); }
+.tbtn.active { color: var(--accent); }
+.tb-right { margin-left: auto; display: flex; align-items: center; gap: 14px; height: 100%; }
+
+/* Title sits centred in the space between the two groups, so it never touches them
+   (Windows' caption buttons make the right side wider than on the Mac). */
+.tb-center { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; justify-content: center; padding: 0 10px; }
+.tb-title { max-width: 100%; min-width: 0; }
+.title-btn {
+  display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px 0 10px; border: 0; background: transparent;
+  max-width: 100%; min-width: 0; cursor: default; border-radius: 999px;
+}
+.title-btn .badge {
+  font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg-78);
+  padding: 1px 6px; border-radius: 999px; background: var(--fg-08); flex: none;
+}
+.title-btn .fname { font-size: 13px; font-weight: 650; text-shadow: var(--halo); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.title-btn .dot { color: var(--fg-35); flex: none; }
+.title-btn .dims { font-size: 12px; color: var(--fg-65); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.title-btn .pencil { color: var(--fg-65); opacity: 0; transition: opacity 0.14s; flex: none; }
+.title-btn:hover .pencil { opacity: 1; }
+.rename { display: flex; align-items: center; gap: 3px; padding: 0 12px; height: 36px; }
+.rename input {
+  width: 196px; border: 0; background: transparent; outline: none; text-align: center;
+  font: 600 13px var(--ui); color: var(--fg);
+}
+.rename .ext { font-size: 12.5px; font-weight: 500; color: var(--fg-35); }
+
+/* Windows caption buttons, flush with the top-right corner like Windows 11 */
+.caption { display: flex; align-self: stretch; margin-left: auto; }
+.caption button {
+  width: 46px; height: 100%; border: 0; background: transparent; display: grid; place-items: center; color: var(--fg-88); padding: 0;
+}
+.caption button:hover { background: var(--caption-hover); }
+.caption button.close:hover { background: #c42b1c; color: #fff; }
+
+/* ================= menus ================= */
+.menu-anchor { position: relative; display: flex; }
+.menu {
+  position: absolute; z-index: 20; min-width: 150px; padding: 5px; display: grid; gap: 1px;
+  border-radius: 12px;
+}
+.menu.down { top: calc(100% + 14px); }
+.menu.up { bottom: calc(100% + 16px); }
+.menu.left { left: 0; }
+.menu.center { left: 50%; transform: translateX(-50%); }
+.menu.right { right: 0; }
+.menu button {
+  display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px; border: 0; border-radius: 7px;
+  background: transparent; text-align: left; font-size: 13px; white-space: nowrap; cursor: default;
+}
+.menu button:hover { background: var(--accent); color: #fff; }
+.menu button .check { margin-left: auto; color: var(--accent); }
+.menu button:hover .check { color: #fff; }
+.menu button.danger { color: var(--danger); }
+.menu button.danger:hover { background: var(--danger); color: #fff; }
+/* Tooltip: frosted label, fades in under the hovered control */
+.tooltip {
+  position: fixed; z-index: 1100; transform: translateX(-50%); pointer-events: none; white-space: nowrap;
+  padding: 5px 10px; border-radius: 8px; font: 500 12px/1.3 var(--ui); color: var(--tip-fg); background: var(--tip-bg);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4); backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16); animation: tip-in 0.16s ease-out both;
+}
+.tooltip.above { transform: translate(-50%, -100%); animation-name: tip-in-up; }
+@keyframes tip-in { from { opacity: 0; margin-top: -4px; } }
+@keyframes tip-in-up { from { opacity: 0; margin-top: 4px; } }
+
+/* Context menu: Windows 11 style, always on the top layer */
+.ctx-menu {
+  position: fixed; z-index: 1000; min-width: 160px; padding: 4px; border-radius: 8px;
+  background: var(--menu-bg); border: 1px solid var(--fg-08);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.1);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6); backdrop-filter: blur(24px) saturate(1.6);
+  animation: ctx-in 0.12s ease-out; font-family: var(--ui);
+}
+@keyframes ctx-in { from { opacity: 0; transform: translateY(4px); } }
+.ctx-menu button {
+  display: flex; align-items: center; gap: 10px; width: 100%; height: 32px; padding: 0 12px; border: 0; border-radius: 4px;
+  background: transparent; color: var(--fg); font-size: 13px; text-align: left; cursor: default;
+}
+.ctx-menu button:hover { background: var(--fg-08); }
+.ctx-menu button.danger { color: var(--danger); }
+
+/* ================= bottom area ================= */
+.bottom {
+  position: absolute; left: 0; right: 0; bottom: 14px; padding: 0 16px;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+}
+.bottom.with-strip { bottom: 16px; }
+.bottom.empty { bottom: 24px; }
+.toast {
+  padding: 8px 14px; margin-bottom: 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+  animation: toast-in 0.18s ease-out; pointer-events: none;
+}
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
+
+.pill { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 999px; max-width: 100%; }
+
+/* segmented control (LiquidGlassSegmentedControl) */
+.seg {
+  position: relative; height: 28px; flex: none; border-radius: 999px; touch-action: none; cursor: default;
+  background: var(--track); box-shadow: inset 0 0 0 0.5px var(--track-line);
+}
+.seg-thumb {
+  position: absolute; left: 2px; top: 2px; bottom: 2px; border-radius: 999px; background: var(--thumb);
+  box-shadow: 0 1px 3px var(--thumb-shadow), inset 0 0 0 0.6px var(--thumb-line);
+  will-change: transform, opacity;
+}
+.seg-items {
+  position: absolute; inset: 0 2px; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+  align-items: center; text-align: center; white-space: nowrap; font-size: 12.5px; font-weight: 560; color: var(--fg-88); text-shadow: var(--halo);
+}
+.seg-item { transition: color 0.12s; }
+.seg-item:hover { color: var(--fg-88); }
+.seg-item.on { color: var(--fg); font-weight: 680; }
+.seg-item .lbl { display: inline-flex; align-items: center; gap: 3.5px; }
+
+/* brush */
+.brush { display: flex; align-items: center; gap: 6px; transition: opacity 0.15s; }
+.brush.disabled { opacity: 0.42; pointer-events: none; }
+.brush-label { font-size: 12.5px; font-weight: 600; color: var(--fg); text-shadow: var(--halo); }
+.brush-dot-box { width: 18px; height: 18px; display: grid; place-items: center; flex: none; }
+.brush-dot { border-radius: 50%; background: var(--fg-88); }
+.brush-dot.eraser { background: var(--fg-30); box-shadow: inset 0 0 0 1px var(--fg-88); }
+.brush-slider { width: 84px; }
+.brush-value, .brush-input {
+  width: 36px; height: 22px; border: 0; border-radius: 6px; background: transparent; padding: 0;
+  font: 600 12.5px var(--ui); font-variant-numeric: tabular-nums; color: var(--fg); text-align: center; cursor: default; text-shadow: var(--halo);
+}
+.brush-value:hover { background: var(--fg-08); }
+.brush-input { background: var(--track); box-shadow: inset 0 0 0 1px var(--accent); outline: none; }
+
+/* slider (macOS 26 style capsule knob) */
+.sl { position: relative; height: 22px; touch-action: none; cursor: default; flex: none; }
+.sl-track { position: absolute; left: 0; right: 0; top: 50%; height: 4px; margin-top: -2px; border-radius: 2px; background: var(--fg-16); }
+.sl-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--fg-30); }
+.sl-knob {
+  position: absolute; left: 0; top: 50%; width: 22px; height: 15px; margin: -7.5px 0 0 -11px; border-radius: 999px;
+  background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  will-change: transform, opacity;
+}
+
+/* effect menu button + strength */
+.fx { display: flex; align-items: center; gap: 6px; }
+.fx-btn {
+  display: flex; align-items: center; justify-content: center; gap: 4px; height: 24px; min-width: 64px; padding: 0 4px;
+  border: 0; border-radius: 999px; background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: default; text-shadow: var(--halo);
+}
+.fx-btn:hover { background: var(--fg-08); }
+.fx-btn .chev { opacity: 0.8; }
+
+/* zoom capsule (LiquidGlassZoomControl) */
+.zscrub {
+  position: relative; width: 104px; height: 28px; border-radius: 999px; flex: none; touch-action: none; cursor: default;
+  background: var(--track); box-shadow: inset 0 0 0 0.5px var(--track-line);
+}
+.zs-zones { position: absolute; inset: 2px; display: flex; }
+.zs-zone {
+  height: 24px; display: grid; place-items: center; border-radius: 999px; color: var(--fg-88); text-shadow: var(--halo);
+  transition: color 0.12s, background 0.1s, transform 0.1s;
+}
+.zs-zone:first-child, .zs-zone:last-child { width: 28px; }
+.zs-mid { flex: 1; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.zs-zone:hover { color: var(--fg); }
+.zs-zone.pressed { background: var(--fg-08); transform: scale(0.94); color: var(--fg); }
+
+/* lens overlay: magnified copy of a control's content */
+.lens-ov { position: absolute; overflow: hidden; pointer-events: none; opacity: 0; z-index: 15; }
+.lens-clone { position: absolute; margin: 0 !important; right: auto !important; bottom: auto !important; inset: auto; }
+
+/* ================= thumbnail Dock (web prototype) ================= */
+.dock { height: 72px; padding: 0 10px; border-radius: 22px; margin-top: 18px; max-width: 100%; }
+.dock-row { display: flex; align-items: center; gap: 8px; height: 100%; }
+.dock-thumbs { position: relative; display: flex; align-items: center; gap: 8px; padding: 8px 2px; min-width: 0; touch-action: none; }
+.th {
+  width: var(--tw, 64px); height: calc(var(--tw, 64px) * 0.6875); flex: none; padding: 0; border: 0; border-radius: 10px;
+  background: var(--fg-08) center / cover no-repeat; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); cursor: default;
+  transform-origin: 50% 100%; will-change: transform;
+}
+.th.on { outline: 2px solid var(--accent); outline-offset: 2px; }
+.th { position: relative; }
+/* edited (not yet exported): accent dot · exported: green check */
+.th.edited::after, .th.exported::after {
+  content: ""; position: absolute; top: -4px; right: -4px; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 1.5px var(--canvas);
+}
+.th.exported::after {
+  width: 13px; height: 13px; top: -5px; right: -5px; background: #34c759 center / 9px no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2l2.3 2.3 4.7-5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.addt {
+  width: 44px; height: 44px; flex: none; border-radius: 10px; border: 1.5px dashed var(--fg-16); background: transparent;
+  color: var(--fg-65); display: grid; place-items: center; cursor: default;
+}
+.addt:hover { color: var(--fg); background: var(--fg-08); }
+/* Zoomed-in state: the Dock folds into a small capsule and pops back out. */
+.dock-pill { margin-top: 18px; border-radius: 999px; animation: dock-pop 0.32s cubic-bezier(0.2, 0.9, 0.3, 1.25); }
+.dock-pill button {
+  display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 16px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+  text-shadow: var(--halo); cursor: default; transition: transform 0.14s;
+}
+.dock-pill button:hover { transform: scale(1.04); }
+.dock.pop { animation: dock-pop 0.36s cubic-bezier(0.2, 0.9, 0.3, 1.15); }
+@keyframes dock-pop { from { opacity: 0; transform: translateY(10px) scale(0.92); } }
+.dock-fold {
+  width: 28px; height: 44px; flex: none; border: 0; border-radius: 10px; background: transparent; color: var(--fg-65);
+  display: grid; place-items: center; cursor: default;
+}
+.dock-fold:hover { color: var(--fg); background: var(--fg-08); }
+.dock-tip {
+  position: fixed; left: 0; top: 0; z-index: 25; padding: 4px 10px; border-radius: 999px; white-space: nowrap;
+  font-size: 12px; font-weight: 600; background: var(--tip-bg); color: var(--tip-fg);
+  opacity: 0; transition: opacity 0.15s; pointer-events: none; max-width: 320px; overflow: hidden; text-overflow: ellipsis;
+}
+.dock-tip.show { opacity: 1; }
+
+/* ================= home screen (emptyDropView) ================= */
+.home { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding-bottom: 8px; }
+.home-icon {
+  /* the icon image carries its own rounded corners and transparent edges */
+  width: 88px; height: 88px; filter: drop-shadow(0 4px 10px rgba(0, 0, 0, calc(0.08 + var(--dark) * 0.2)));
+  transition: transform 0.16s ease-out;
+}
+.home-icon.drop { transform: scale(1.06); }
+.home-text { text-align: center; display: grid; gap: 6px; }
+.home-text h1 { margin: 0; font-size: 15px; font-weight: 600; }
+.home-text p { margin: 0; font-size: 12.5px; color: var(--secondary); }
+.home-buttons { display: flex; gap: 18px; margin-top: 2px; }
+.glass-btn-wrap { border-radius: 999px; }
+.glass-btn {
+  width: 164px; height: 28px; border: 0; border-radius: 999px; background: transparent; display: flex; align-items: center;
+  justify-content: center; gap: 6px; font-size: 13px; font-weight: 500; cursor: default;
+}
+.glass-btn:hover { background: var(--fg-08); }
+.glass-btn:active { background: var(--fg-16); }
+.glass-btn .accent { color: var(--accent); }
+.glass-btn .muted { color: var(--secondary); }
+
+/* ================= drop target & dialog ================= */
+.droplay {
+  position: fixed; inset: 12px; border-radius: 12px; pointer-events: none; z-index: 40;
+  border: 2.5px dashed var(--accent); background: var(--accent-06);
+}
+.droplay.home { inset: 56px 20px 20px; border-radius: 18px; border-width: 2px; border-color: color-mix(in srgb, var(--accent) 68%, transparent); }
+.scrim { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(0, 0, 0, 0.12); pointer-events: auto; z-index: 50; }
+.dialog { width: min(360px, calc(100% - 48px)); padding: 20px 20px 16px; border-radius: 18px; display: grid; gap: 8px; text-align: center; }
+.dialog h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.dialog p { margin: 0 0 8px; font-size: 12.5px; color: var(--fg-78); line-height: 1.5; }
+.dialog-buttons { display: grid; gap: 6px; }
+.btn {
+  height: 30px; border-radius: 8px; border: 0; font-size: 13px; font-weight: 500; cursor: default;
+  background: var(--fg-08); color: var(--fg);
+}
+.btn:hover { background: var(--fg-16); }
+.btn.primary { background: var(--accent); color: #fff; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.danger { color: var(--danger); }
+.btn.danger-fill { background: var(--danger); color: #fff; }
+.btn.danger-fill:hover { filter: brightness(1.08); }
+
+.fatal { position: absolute; inset: 0; display: grid; place-content: center; gap: 8px; padding: 24px; text-align: center; font-size: 14px; }
+.fatal small { color: var(--secondary); }
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-pill, .dock.pop, .tooltip { animation: none; }
+  .tbtn::before, .tbtn svg { transition: none; }
+  .toast, .home-icon, .title-btn .pencil, .seg-item { animation: none; transition: none; }
+}

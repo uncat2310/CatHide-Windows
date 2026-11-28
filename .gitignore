@@ -1,7 +1,11 @@
-build/
-cmake-build-*/
-*.exe
-*.obj
-*.pdb
-*.ilk
-.vs/
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+*.log
+.DS_Store
+Thumbs.db
+
+# machine-local settings
+.npmrc
+.claude/

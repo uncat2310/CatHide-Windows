@@ -1,0 +1,564 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ControlPill } from "./components/ControlPill";
+import { DropChoice } from "./components/DropChoice";
+import { EmptyState } from "./components/EmptyState";
+import { Filmstrip } from "./components/Filmstrip";
+import { ConfirmDialog } from "./components/ConfirmDialog";
+import { Glass } from "./components/Glass";
+import { MaskTools } from "./components/MaskTools";
+import { TooltipLayer } from "./components/Tooltip";
+import type { MaskCompositor } from "./engine/mask";
+import {
+  dirOf,
+  download,
+  exportBaseName,
+  extOf,
+  formatOfPath,
+  lastDir,
+  lastFormat,
+  rememberDir,
+  rememberFormat,
+  renderAndEncode,
+  uniquePath,
+  writeFile,
+} from "./lib/export";
+import type { Stroke } from "./lib/strokes";
+import { TitleBar, type TitleInfo } from "./components/TitleBar";
+import { GlassEngine } from "./engine/engine";
+import { EngineContext } from "./engine/EngineContext";
+import { IMAGE_EXTENSIONS, loadClipboard, loadFiles, loadPaths, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { BRUSH_STEP, DEFAULT_BRUSH, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type ThemeMode, type Tool } from "./lib/model";
+import { inTauri, isMac, translucentWindow } from "./lib/platform";
+
+const THEME_KEY = "catHide.appearance";
+/** How much of the app background stays painted over the Mica backdrop (1 = fully opaque). */
+const MICA_BACKDROP_ALPHA = 0.6;
+
+function readThemeMode(): ThemeMode {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
+  }
+}
+
+type Pending = { kind: "paths"; paths: string[] } | { kind: "files"; files: File[] };
+
+export default function App() {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const overlay = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [engine, setEngine] = useState<GlassEngine | null>(null);
+  const [glError, setGlError] = useState<string | null>(null);
+
+  const [images, setImages] = useState<ImageItem[]>([]);
+  const [current, setCurrent] = useState(0);
+  const [tool, setTool] = useState<Tool>("mosaic");
+  const [effect, setEffect] = useState<Effect>("mosaic");
+  const [granularity, setGranularity] = useState<Granularity>("medium");
+  const [brushSize, setBrushSize] = useState(DEFAULT_BRUSH);
+  const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
+  const [comparing, setComparing] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  // Zoomed in past "fit": the Dock folds into a "1/5" capsule until the user expands it.
+  const [zoomedIn, setZoomedIn] = useState(false);
+  const [dockCollapsed, setDockCollapsed] = useState(true);
+  const [confirmHome, setConfirmHome] = useState(false);
+  const toastTimer = useRef(0);
+
+  const hasImage = images.length > 0;
+  const multi = images.length > 1;
+  const item = hasImage ? images[Math.min(current, images.length - 1)] : null;
+
+  const say = useCallback((msg: string) => {
+    setToast(msg);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
+  }, []);
+
+  // ---- engine ----
+  useEffect(() => {
+    document.documentElement.classList.add(isMac ? "platform-mac" : "platform-win");
+    document.documentElement.classList.toggle("mica", translucentWindow);
+    try {
+      const e = new GlassEngine(canvas.current!, overlay.current!);
+      if (translucentWindow) e.backdropAlpha = MICA_BACKDROP_ALPHA;
+      setEngine(e);
+      return () => e.destroy();
+    } catch (err) {
+      setGlError(String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    engine?.setBottomInset(multi ? 162 : 74);
+  }, [engine, multi]);
+
+  useEffect(() => {
+    if (!engine) return;
+    return engine.onView(() => setZoomedIn(engine.isZoomedBeyondFit));
+  }, [engine]);
+
+  useEffect(() => {
+    if (!zoomedIn) setDockCollapsed(true);
+  }, [zoomedIn]);
+
+
+  // ---- theme ----
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "system") root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", theme);
+    // Mica follows the window theme, so keep the window on the app's own light/dark choice.
+    if (translucentWindow) void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme === "system" ? null : theme));
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      /* storage unavailable: keep the choice for this session */
+    }
+  }, [theme]);
+
+  // ---- loading ----
+  const applyLoaded = useCallback(
+    (r: LoadResult, append: boolean) => {
+      if (r.failed.length) say(`有 ${r.failed.length} 个文件无法打开：${r.failed.slice(0, 2).join("、")}`);
+      if (!r.items.length) return;
+      setImages((prev) => {
+        const base = append ? prev : [];
+        if (!append && engine) prev.forEach((p) => releaseItem(engine.renderer, p));
+        setCurrent(base.length);
+        return [...base, ...r.items];
+      });
+      if (r.items.length > 1) say(`已导入 ${r.items.length} 张图片`);
+      else if (append) say(`已添加：${r.items[0].name}`);
+    },
+    [engine, say],
+  );
+
+  const load = useCallback(
+    async (src: Pending, append: boolean) => {
+      if (!engine) return;
+      const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
+      applyLoaded(r, append);
+    },
+    [engine, applyLoaded],
+  );
+
+  /** New images from a drop: ask append/replace when something is already open (like the Mac app). */
+  const incoming = useCallback(
+    (src: Pending) => {
+      if (images.length) setPending(src);
+      else void load(src, false);
+    },
+    [images.length, load],
+  );
+
+  // Files the app was launched with ("Open with" in Explorer).
+  const launched = useRef(false);
+  useEffect(() => {
+    if (!engine || !inTauri || launched.current) return;
+    launched.current = true;
+    void import("@tauri-apps/api/core").then(async ({ invoke }) => {
+      const paths = await invoke<string[]>("launch_paths");
+      if (paths.length) void load({ kind: "paths", paths }, false);
+    });
+  }, [engine, load]);
+
+  const openImages = useCallback(async () => {
+    if (!engine) return;
+    if (!inTauri) {
+      fileInput.current?.click();
+      return;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ multiple: true, title: "打开图片", filters: [{ name: "图片", extensions: IMAGE_EXTENSIONS }] });
+    if (picked) void load({ kind: "paths", paths: Array.isArray(picked) ? picked : [picked] }, false);
+  }, [engine, load]);
+
+  const pasteClipboard = useCallback(async () => {
+    if (!engine) return;
+    const img = await loadClipboard(engine.renderer);
+    if (img) applyLoaded({ items: [img], failed: [] }, hasImage);
+    else say("剪贴板里没有图片");
+  }, [engine, applyLoaded, hasImage, say]);
+
+  const closeAll = useCallback(() => {
+    if (engine) images.forEach((p) => releaseItem(engine.renderer, p));
+    setImages([]);
+    setCurrent(0);
+    setConfirmHome(false);
+  }, [images, engine]);
+
+  // Like the Mac app: warn before throwing away edits that were never exported.
+  const unsaved = images.filter((p) => p.strokes.length > 0 && !p.exported).length;
+  const closeToHome = useCallback(() => {
+    if (unsaved > 0) setConfirmHome(true);
+    else closeAll();
+  }, [unsaved, closeAll]);
+
+  const removeAt = useCallback(
+    (i: number) => {
+      setImages((prev) => {
+        const gone = prev[i];
+        if (gone && engine) releaseItem(engine.renderer, gone);
+        const next = prev.filter((_, j) => j !== i);
+        setCurrent((c) => Math.max(0, Math.min(c > i ? c - 1 : c, next.length - 1)));
+        return next;
+      });
+    },
+    [engine],
+  );
+
+  const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
+  const notYet = useCallback((what: string) => say(`${what}还在移植中，下一步就做`), [say]);
+
+  // ---- editing (MosaicDocumentState: commitStroke / undo / redo / clearAll) ----
+  const compositor = useRef<MaskCompositor | null>(null);
+  const editCurrent = useCallback(
+    (f: (p: ImageItem) => Partial<ImageItem> | null) =>
+      setImages((prev) =>
+        prev.map((p, i) => {
+          if (i !== Math.min(current, prev.length - 1)) return p;
+          const patch = f(p);
+          return patch ? { ...p, ...patch } : p;
+        }),
+      ),
+    [current],
+  );
+  const commitStrokes = useCallback((strokes: Stroke[]) => editCurrent(() => ({ strokes, redo: [], exported: false })), [editCurrent]);
+  const undo = useCallback(
+    () => editCurrent((p) => (p.strokes.length ? { strokes: p.strokes.slice(0, -1), redo: [...p.redo, p.strokes[p.strokes.length - 1]], exported: false } : null)),
+    [editCurrent],
+  );
+  const redo = useCallback(
+    () => editCurrent((p) => (p.redo.length ? { strokes: [...p.strokes, p.redo[p.redo.length - 1]], redo: p.redo.slice(0, -1), exported: false } : null)),
+    [editCurrent],
+  );
+  const clearAll = useCallback(() => {
+    if (!item?.strokes.length) return;
+    editCurrent(() => ({ strokes: [], redo: [], exported: false }));
+    say("已清空所有打码");
+  }, [item, editCurrent, say]);
+
+  // ---- export (exportImage / batchExportModified) ----
+  const [busy, setBusy] = useState(false);
+  const exportCurrent = useCallback(async () => {
+    const c = compositor.current;
+    if (!item || !c || busy) return;
+    const fmt = lastFormat();
+    let format = fmt;
+    let path: string | null = null;
+    if (inTauri) {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const dir = lastDir(item);
+      const name = `${exportBaseName(item)}.${extOf(fmt)}`;
+      const png = { name: "PNG 图片（无损）", extensions: ["png"] };
+      const jpg = { name: "JPEG 图片（较小体积）", extensions: ["jpg", "jpeg"] };
+      path = await save({ title: "导出图片", defaultPath: dir ? `${dir}\\${name}` : name, filters: fmt === "jpeg" ? [jpg, png] : [png, jpg] });
+      if (!path) return;
+      format = formatOfPath(path);
+      rememberFormat(format);
+      rememberDir(dirOf(path));
+    }
+    setBusy(true);
+    try {
+      const bytes = await renderAndEncode(c, item, format);
+      if (path) await writeFile(path, bytes);
+      else download(bytes, `${exportBaseName(item)}.${extOf(format)}`, format);
+    } catch (err) {
+      say(`导出失败：${String(err)}`);
+      return;
+    } finally {
+      setBusy(false);
+    }
+    const id = item.id;
+    const after = images.map((p) => (p.id === id ? { ...p, exported: true } : p));
+    setImages(after);
+    if (after.length > 1) {
+      const n = after.length;
+      const next = [...Array(n - 1)].map((_, k) => (current + 1 + k) % n).find((i) => !after[i].exported);
+      if (next != null) {
+        setCurrent(next);
+        say(`已导出，已切换至下一张 (${next + 1}/${n})`);
+      } else say("已导出（本批图片已全部完成）");
+    } else say("已导出图片");
+  }, [item, busy, images, current, say]);
+
+  const exportBatch = useCallback(async () => {
+    const c = compositor.current;
+    if (!c || busy) return;
+    const todo = images.filter((p) => p.strokes.length > 0);
+    if (!todo.length) {
+      say("当前没有已打码或编辑过的图片");
+      return;
+    }
+    const format = lastFormat();
+    let dir: string | null = null;
+    if (inTauri) {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({ directory: true, title: `选择导出文件夹（${todo.length} 张已打码图片）`, defaultPath: lastDir(item ?? undefined) ?? undefined });
+      if (!picked || Array.isArray(picked)) return;
+      dir = picked;
+      rememberDir(dir);
+    }
+    setBusy(true);
+    const done = new Set<string>();
+    try {
+      for (const p of todo) {
+        const bytes = await renderAndEncode(c, p, format);
+        if (dir) await writeFile(await uniquePath(dir, exportBaseName(p), extOf(format)), bytes);
+        else download(bytes, `${exportBaseName(p)}.${extOf(format)}`, format);
+        done.add(p.id);
+      }
+    } catch (err) {
+      say(`导出中断：${String(err)}`);
+    } finally {
+      setBusy(false);
+      setImages((prev) => prev.map((p) => (done.has(p.id) ? { ...p, exported: true } : p)));
+    }
+    if (done.size === todo.length) say(`已批量导出 ${done.size} 张图片`);
+  }, [images, item, busy, say]);
+
+  // ---- drag & drop ----
+  useEffect(() => {
+    if (!engine) return;
+    if (inTauri) {
+      let unlisten: (() => void) | undefined;
+      let cancelled = false;
+      import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
+        getCurrentWebview()
+          .onDragDropEvent((e) => {
+            const p = e.payload;
+            if (p.type === "enter" || p.type === "over") setDropping(true);
+            else if (p.type === "leave") setDropping(false);
+            else if (p.type === "drop") {
+              setDropping(false);
+              if (p.paths.length) incoming({ kind: "paths", paths: p.paths });
+            }
+          })
+          .then((u) => (cancelled ? u() : (unlisten = u))),
+      );
+      return () => {
+        cancelled = true;
+        unlisten?.();
+      };
+    }
+    let depth = 0;
+    const enter = (e: DragEvent) => {
+      e.preventDefault();
+      depth++;
+      setDropping(true);
+    };
+    const over = (e: DragEvent) => e.preventDefault();
+    const leave = () => {
+      if (--depth <= 0) {
+        depth = 0;
+        setDropping(false);
+      }
+    };
+    const drop = (e: DragEvent) => {
+      e.preventDefault();
+      depth = 0;
+      setDropping(false);
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length) incoming({ kind: "files", files });
+    };
+    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+  }, [engine, incoming]);
+
+  // ---- paste & shortcuts (Mac defaults with ⌘ → Ctrl) ----
+  useEffect(() => {
+    if (!engine) return;
+    const paste = (e: ClipboardEvent) => {
+      if ((e.target as HTMLElement)?.closest?.("input")) return;
+      const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
+      if (!files.length) return;
+      e.preventDefault();
+      void loadFiles(engine.renderer, files).then((r) => applyLoaded(r, hasImage));
+    };
+    const keydown = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement)?.closest?.("input")) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+      const run = (f: () => void) => {
+        e.preventDefault();
+        f();
+      };
+      if (mod && !e.shiftKey && k === "o") return run(openImages);
+      if (!hasImage) return;
+      if (mod && e.shiftKey && k === "w") return run(closeToHome);
+      if (mod && (k === "=" || k === "+")) return run(() => engine.zoomIn());
+      if (mod && k === "-") return run(() => engine.zoomOut());
+      if (mod && k === "0") return run(() => engine.fit());
+      if (mod && k === "1") return run(() => engine.zoomAt(1));
+      if (mod && k === "arrowleft") return run(() => select(current - 1));
+      if (mod && k === "arrowright") return run(() => select(current + 1));
+      if (mod && (k === "delete" || k === "backspace") && multi) return run(() => removeAt(current));
+      if (mod && e.shiftKey && k === "s") return run(() => void exportBatch());
+      if (mod && k === "s") return run(() => void exportCurrent());
+      if (mod && !e.shiftKey && k === "z") return run(undo);
+      if (mod && (k === "y" || (e.shiftKey && k === "z"))) return run(redo);
+      if (mod && e.shiftKey && k === "k") return run(clearAll);
+      if (mod) return;
+      if (k === "b") return run(() => setTool("mosaic"));
+      if (k === "r") return run(() => setTool("rectangle"));
+      if (k === "e") return run(() => setTool("eraser"));
+      if (k === "c") return run(() => notYet("裁剪"));
+      if (k === "[") return run(() => setBrushSize((s) => Math.max(MIN_BRUSH, s - BRUSH_STEP)));
+      if (k === "]") return run(() => setBrushSize((s) => Math.min(MAX_BRUSH, s + BRUSH_STEP)));
+      if (k === "\\") return run(() => setComparing(true));
+    };
+    const keyup = (e: KeyboardEvent) => e.key === "\\" && setComparing(false);
+    window.addEventListener("paste", paste);
+    window.addEventListener("keydown", keydown);
+    window.addEventListener("keyup", keyup);
+    return () => {
+      window.removeEventListener("paste", paste);
+      window.removeEventListener("keydown", keydown);
+      window.removeEventListener("keyup", keyup);
+    };
+  }, [engine, hasImage, multi, current, openImages, closeToHome, select, removeAt, applyLoaded, notYet, exportCurrent, exportBatch, undo, redo, clearAll]);
+
+  const title: TitleInfo | null = item
+    ? { name: item.name, ext: item.ext, dims: `${item.width} × ${item.height}`, position: multi ? `${current + 1}/${images.length}` : null }
+    : null;
+
+  return (
+    <>
+      <canvas ref={canvas} className="stage" aria-hidden="true" />
+      <div ref={overlay} className="ui">
+        {glError && (
+          <div className="fatal" role="alert">
+            无法启动显卡渲染（WebGL2）。请更新显卡驱动或 WebView2 运行时后重试。
+            <small>{glError}</small>
+          </div>
+        )}
+        {engine && (
+          <EngineContext.Provider value={engine}>
+            <TitleBar
+              hasImage={hasImage}
+              title={title}
+              multi={multi}
+              theme={theme}
+              canUndo={!!item?.strokes.length}
+              canRedo={!!item?.redo.length}
+              comparing={comparing}
+              onBack={closeToHome}
+              onOpen={openImages}
+              onExport={(batch) => void (batch ? exportBatch() : exportCurrent())}
+              onUndo={undo}
+              onRedo={redo}
+              onClear={clearAll}
+              onCrop={() => notYet("裁剪")}
+              onCompare={setComparing}
+              onTheme={(t) => {
+                setTheme(t);
+                say(`外观：${THEME_TITLE[t]}`);
+              }}
+              onRename={(stem) => editCurrent(() => ({ name: stem, customName: true }))}
+            />
+
+            <MaskTools
+              item={item}
+              tool={tool}
+              effect={effect}
+              granularity={granularity}
+              brushSize={brushSize}
+              comparing={comparing}
+              onCommit={commitStrokes}
+              compositorRef={compositor}
+            />
+
+            {!hasImage && <EmptyState dropping={dropping} onOpen={openImages} onPaste={pasteClipboard} />}
+
+            <div className={multi ? "bottom with-strip" : hasImage ? "bottom" : "bottom empty"}>
+              {toast && (
+                <Glass className="toast" role="status">
+                  {toast}
+                </Glass>
+              )}
+              {hasImage && (
+                <ControlPill
+                  tool={tool}
+                  effect={effect}
+                  granularity={granularity}
+                  brushSize={brushSize}
+                  onTool={setTool}
+                  onEffect={setEffect}
+                  onGranularity={setGranularity}
+                  onBrushSize={setBrushSize}
+                  onZoomScrubbing={() => {}}
+                />
+              )}
+              {multi && (
+                <Filmstrip
+                  images={images}
+                  current={current}
+                  collapsed={zoomedIn && dockCollapsed}
+                  collapsible={zoomedIn}
+                  onCollapse={setDockCollapsed}
+                  onSelect={select}
+                  onRemove={removeAt}
+                  onAdd={openImages}
+                />
+              )}
+            </div>
+
+            {confirmHome && (
+              <ConfirmDialog
+                title={`还有 ${unsaved} 张已编辑图片未导出`}
+                message="返回主界面后，未导出的打码修改将会丢失。"
+                confirmLabel="仍然返回"
+                danger
+                onConfirm={closeAll}
+                onCancel={() => setConfirmHome(false)}
+              />
+            )}
+            {busy && <div className="busy" aria-live="polite">正在导出…</div>}
+
+            {pending && (
+              <DropChoice
+                count={pending.kind === "paths" ? pending.paths.length : pending.files.length}
+                onAppend={() => {
+                  void load(pending, true);
+                  setPending(null);
+                }}
+                onReplace={() => {
+                  void load(pending, false);
+                  setPending(null);
+                }}
+                onCancel={() => setPending(null)}
+              />
+            )}
+          </EngineContext.Provider>
+        )}
+      </div>
+      {dropping && <div className={hasImage ? "droplay" : "droplay home"} aria-hidden="true" />}
+      <TooltipLayer />
+      <input
+        ref={fileInput}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          if (files.length) void load({ kind: "files", files }, false);
+        }}
+      />
+    </>
+  );
+}
