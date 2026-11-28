@@ -46,7 +46,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, onClose }: P
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <Glass className="dialog settings" radius={20} frost={0.42} role="dialog" aria-labelledby="settings-title">
+      <Glass className="dialog settings" radius={20} frost={0.55} role="dialog" aria-labelledby="settings-title">
         <header className="settings-head">
           <h2 id="settings-title">设置</h2>
           <button className="icon-btn" onClick={onClose} aria-label="关闭设置" data-tip="关闭 (Esc)">

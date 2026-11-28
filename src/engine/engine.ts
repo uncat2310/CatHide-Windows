@@ -313,7 +313,8 @@ export class GlassEngine {
   private collectShapes(): GlassShape[] {
     const out: GlassShape[] = [];
     for (const [el, o] of this.surfaces) {
-      if (!el.isConnected) continue;
+      // Hidden panels (e.g. the bottom bars while a dialog is open) leave no glass behind.
+      if (!el.isConnected || !el.checkVisibility({ visibilityProperty: true })) continue;
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) continue;
       const half = Math.min(r.width, r.height) / 2;
