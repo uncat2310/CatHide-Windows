@@ -31,7 +31,6 @@ export class ZoomScrub {
     engine: GlassEngine,
     private el: HTMLElement,
     icons: { minus: string; plus: string },
-    private onActive: (active: boolean) => void,
   ) {
     el.classList.add("zscrub");
     el.setAttribute("role", "group");
@@ -62,7 +61,6 @@ export class ZoomScrub {
         this.press(null);
         this.lx.snap(this.lensX(e.clientX));
         this.a.to(1, 0.22, 0.78);
-        this.onActive(true);
       }
       if (this.dragging) {
         this.lx.to(this.lensX(e.clientX));
@@ -82,7 +80,6 @@ export class ZoomScrub {
       if (this.dragging) {
         this.dragging = false;
         this.a.to(0, 0.26, 0.8);
-        this.onActive(false);
       }
     };
     on("pointerup", end);

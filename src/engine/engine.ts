@@ -33,8 +33,8 @@ export interface CanvasTool {
 type ViewListener = (v: View) => void;
 
 // Same limits as MosaicDocumentState / MosaicCanvasView on the Mac.
-export const MIN_ZOOM = 0.1;
-export const MAX_ZOOM = 8;
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 8;
 const MAX_FIT = 2;
 const ZOOM_STEP = 1.25;
 const TOP_INSET = 54;
