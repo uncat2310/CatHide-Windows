@@ -11,6 +11,8 @@ export interface Stroke {
   /** Each stroke keeps the effect and strength it was drawn with. */
   effect: Effect;
   granularity: Granularity;
+  /** Strokes added together (自动识别) share a group and are undone / redone as one step. */
+  group?: number;
 }
 
 export interface EffectSpec {

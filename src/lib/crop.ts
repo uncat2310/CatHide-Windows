@@ -31,6 +31,14 @@ export function rotatedToSource(x: number, y: number, rot: Rotation, w: number, 
   return [x, y];
 }
 
+/** Point in the unrotated image (w×h) → the same point in the image after `rot` quarter turns. */
+export function sourceToRotated(x: number, y: number, rot: Rotation, w: number, h: number): [number, number] {
+  if (rot === 1) return [h - y, x];
+  if (rot === 2) return [w - x, h - y];
+  if (rot === 3) return [y, w - x];
+  return [x, y];
+}
+
 /** CropAspectPreset.targetAspectRatio, for the (rotated) image size. */
 export function aspectRatio(p: AspectPreset, w: number, h: number): number | null {
   if (p === "original") return w / Math.max(1, h);
