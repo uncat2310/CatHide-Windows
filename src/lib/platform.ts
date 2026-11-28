@@ -8,7 +8,7 @@ export const isMac = forced ? forced === "mac" : /Mac OS X|Macintosh/.test(navig
 export const inTauri = isTauri();
 /** Show Windows-style minimise / maximise / close buttons. */
 export const customCaption = !isMac;
-/** Windows 11 build: the window has a Mica backdrop, so the app background is drawn semi-transparent. */
+/** Windows build: the window has an Acrylic backdrop, so the app background is drawn semi-transparent. */
 export const translucentWindow = inTauri && !isMac;
 
 /** Label for the primary modifier in tooltips. */

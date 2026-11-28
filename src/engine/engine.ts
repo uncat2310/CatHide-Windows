@@ -50,7 +50,7 @@ export class GlassEngine {
   params: GlassParams = { ...DEFAULT_GLASS };
   view: View = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
   image: SceneImage | null = null;
-  /** Opacity of the app background around the image (< 1 lets a Mica window backdrop show through). */
+  /** Opacity of the app background around the image (< 1 lets the Acrylic window backdrop show through). */
   backdropAlpha = 1;
 
   private surfaces = new Map<HTMLElement, SurfaceOptions>();
@@ -372,7 +372,8 @@ export class GlassEngine {
       shapes.map((s) => `${s.cx.toFixed(1)},${s.cy.toFixed(1)},${s.hw.toFixed(1)},${s.hh.toFixed(1)}`).join(";") +
       "|" + lenses.map((L) => `${L.cx.toFixed(1)},${L.cy.toFixed(1)},${L.hw.toFixed(1)},${L.hh.toFixed(1)},${L.amt.toFixed(3)}`).join(";") +
       "|" + `${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zoom.toFixed(4)}` +
-      "|" + Object.values(this.params).join(",");
+      "|" + Object.values(this.params).join(",") +
+      "|" + this.backdropAlpha;
     if (!this.force && key === this.lastKey) return;
     this.lastKey = key;
     this.force = false;

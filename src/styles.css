@@ -90,8 +90,8 @@
 }
 
 * { box-sizing: border-box; }
-/* Windows 11: the window has a Mica backdrop; the WebGL canvas paints the background semi-transparently. */
-html.mica, html.mica body { background: transparent; }
+/* Windows: the window has an Acrylic backdrop; the WebGL canvas paints the background semi-transparently. */
+html.translucent, html.translucent body { background: transparent; }
 html, body, #root { height: 100%; margin: 0; }
 body {
   background: var(--canvas);
