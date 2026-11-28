@@ -305,7 +305,7 @@ export default function App() {
       return;
     }
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ multiple: true, title: "打开图片或 PDF", filters: [{ name: "图片或 PDF", extensions: OPEN_EXTENSIONS }] });
+    const picked = await open({ multiple: true, title: "打开文件", filters: [{ name: "图片或 PDF", extensions: OPEN_EXTENSIONS }] });
     if (picked) void load({ kind: "paths", paths: Array.isArray(picked) ? picked : [picked] }, false);
   }, [engine, load]);
 

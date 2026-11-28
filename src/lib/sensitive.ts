@@ -8,7 +8,7 @@ import type { Stroke } from "./strokes";
 // 自动识别: OCR words and QR codes / barcodes come from Windows (detect.rs, all on this computer);
 // the rules below decide which of them are sensitive. Results are suggestions the user confirms.
 
-export type Kind = "phone" | "email" | "id" | "card" | "address" | "name" | "number" | "code";
+export type Kind = "phone" | "email" | "id" | "card" | "address" | "name" | "birth" | "plate" | "social" | "number" | "code";
 
 export const KIND_TITLE: Record<Kind, string> = {
   phone: "电话",
@@ -17,10 +17,13 @@ export const KIND_TITLE: Record<Kind, string> = {
   card: "银行卡",
   address: "地址",
   name: "姓名",
+  birth: "生日",
+  plate: "车牌",
+  social: "社交账号",
   number: "编号",
   code: "二维码",
 };
-export const KIND_ORDER: Kind[] = ["phone", "address", "name", "email", "id", "card", "number", "code"];
+export const KIND_ORDER: Kind[] = ["phone", "address", "name", "email", "id", "birth", "card", "plate", "social", "number", "code"];
 
 interface Rect {
   x: number;
@@ -91,7 +94,8 @@ interface Rule {
 }
 
 const CJK = "\\u3400-\\u9fff";
-const isAsciiWord = (ch: string | undefined) => !!ch && /[A-Za-z0-9@.+#-]/.test(ch);
+/** Not Chinese (or full-width punctuation): words of these get a space where the page shows a gap. */
+const isLatin = (ch: string | undefined) => !!ch && !/[\u3000-\u303f\u3400-\u9fff\uff00-\uffef\s]/.test(ch);
 const digits = (s: string) => s.replace(/\D/g, "");
 
 function luhn(num: string) {
@@ -139,7 +143,40 @@ const RULES: Rule[] = [
   { kind: "id", re: /(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g },
   // Singapore NRIC / FIN.
   { kind: "id", re: /(?<![A-Za-z0-9])[STFGM]\d{7}[A-Z](?![A-Za-z0-9])/gi },
+  // Hong Kong ID A123456(7), Taiwan ID A123456789, Malaysian IC 900101-14-5678, US SSN, UK NI number.
+  { kind: "id", re: /(?<![A-Za-z0-9])[A-Z]{1,2}\d{6}\s?[(（][0-9A][)）]/g },
+  { kind: "id", re: /(?<![A-Za-z0-9])[A-Z][12]\d{8}(?![A-Za-z0-9])/g },
+  { kind: "id", re: /(?<![\d-])\d{6}-\d{2}-\d{4}(?![\d-])/g },
+  { kind: "id", re: /(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])/g },
+  { kind: "id", re: /\b[A-CEGHJ-PR-TW-Z]{2} ?\d{2} ?\d{2} ?\d{2} ?[A-D]\b/g },
+  // Chinese passports (E / EA / G + digits) and anything after a passport / permit / ID label.
+  { kind: "id", re: /(?<![A-Za-z0-9])(?:E[A-Z]?\d{7,8}|G\d{8})(?![A-Za-z0-9])/g },
+  {
+    kind: "id",
+    re: /(?:护照(?:号码|号)?|通行证(?:号码|号)?|证件号(?:码)?|身份证(?:号码|号)?|Passport(?: No\.?| Number)?|NRIC(?: No\.?)?|FIN(?: No\.?)?|IC(?: No\.?)|ID(?: No\.?| Number))\s*[:：#]?\s*([A-Z0-9][A-Z0-9 ()-]{4,}[A-Z0-9)])/gi,
+    group: 1,
+  },
   { kind: "card", re: /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g, check: (t) => (luhn(digits(t)) ? t : null) },
+  // Card security code and expiry after their labels.
+  { kind: "card", re: /(?:CVV2?|CVC|安全码|验证码)\s*[:：]?\s*(\d{3,4})(?!\d)/gi, group: 1 },
+  { kind: "card", re: /(?:Exp(?:iry|\.)?(?: Date)?|Valid (?:Thru|Until)|有效期(?:至)?)\s*[:：]?\s*(\d{2}\s*\/\s*\d{2,4})/gi, group: 1 },
+  // Date of birth after its label.
+  {
+    kind: "birth",
+    re: /(?:出生(?:日期|年月)?|生日|Date of Birth|DOB|D\.O\.B\.?|Birth ?(?:day|date))\s*[:：]?\s*(\d{4}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?|\d{1,2}[./ -]\d{1,2}[./ -]\d{2,4}|\d{1,2} [A-Z][a-z]{2,8},? \d{4}|[A-Z][a-z]{2,8} \d{1,2},? \d{4})/gi,
+    group: 1,
+  },
+  // Licence plates: 粤B·D12345 / 京A12345, Singapore SBA 1234 A, or anything after a plate label.
+  { kind: "plate", re: /[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-Z][·• ]?[A-Z0-9]{5,6}(?![A-Za-z0-9])/g },
+  { kind: "plate", re: /\bS[A-HJ-NP-Z]{1,2} ?\d{2,4} ?[A-HJ-NP-Z]\b/g },
+  { kind: "plate", re: /(?:车牌(?:号码|号)?|Vehicle(?: No\.?| Number)?|Plate(?: No\.?| Number)?)\s*[:：]?\s*([A-Z0-9\u4e00-\u9fff][A-Z0-9·• -]{4,9}[A-Z0-9])/gi, group: 1 },
+  // Chat / social accounts after their labels, and raw WeChat ids.
+  {
+    kind: "social",
+    re: /(?:微信号?|WeChat(?: ID)?|QQ号?|抖音号|小红书号|微博|Telegram|Line(?: ID)?|Instagram|IG|Facebook|Twitter|X|TikTok)\s*[:：]\s*(@?[A-Za-z0-9][A-Za-z0-9_.-]{3,30})/gi,
+    group: 1,
+  },
+  { kind: "social", re: /\bwxid_[A-Za-z0-9]{6,}/g },
   // Phone numbers, but not a piece of a longer spaced-out number ("6222 0212 3456…").
   { kind: "phone", re: /(?<![\d+][ -]?)(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d){8}(?![ -]?\d)/g },
   { kind: "phone", re: /(?<![\d+][ -]?)(?:\+?65[ -]?)?[3689]\d{3}[ -]?\d{4}(?![ -]?\d)/g },
@@ -149,7 +186,7 @@ const RULES: Rule[] = [
   // (甲方, 房东…) count only when a colon follows (OCR sometimes reads it as 。).
   ...[
     `(?:${NAME_LABELS})[)）]?\\s*[:：。]?`,
-    "(?:出租人|承租人|房东|租客|业主|甲方|乙方|客户|借款人|担保人|老师|学生|员工|医生|Tenant|Landlord|Student|Patient)[)）]?\\s*[:：。]",
+    "(?:出租人|承租人|房东|租客|业主|甲方|乙方|客户|借款人|担保人|老师|学生|员工|医生|Tenant|Landlord|Student|Patient|Full Name|Customer|Applicant|Cardholder|Account Holder|Contact|Attn|Attention|From|To|Signed)[)）]?\\s*[:：。]",
   ].map(
     (label): Rule => ({
       kind: "name",
@@ -166,8 +203,9 @@ const RULES: Rule[] = [
   // 我是张三 / 我叫李四 / 本人王五 / 签名：赵六, and @张三 mentions.
   { kind: "name", re: new RegExp(`(?:我是|我叫|本人|签名[:：]?|签字[:：]?)(${CN_NAME})`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t.replace(NAME_STOP, "") || null) },
   { kind: "name", re: new RegExp(`@(${CN_NAME}|[A-Za-z][\\w.-]{1,24})`, "g"), group: 1 },
-  // Mr Tan / Mdm Lim Siew Hua / Dr. Wong.
-  { kind: "name", re: /\b(?:Mr|Mrs|Ms|Miss|Mdm|Madam|Dr)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}/g },
+  // Mr Tan / Mdm Lim Siew Hua / Dr. Wong / Dear John Smith.
+  { kind: "name", re: /\b(?:Mr|Mrs|Ms|Miss|Mdm|Madam|Dr|Prof)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}/g },
+  { kind: "name", re: /\b(?:Dear|Hi|Hello)\s+([A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/g, group: 1 },
   // A line that is nothing but a Chinese name (form cells, signatures, chat senders): 林小满.
   { kind: "name", re: new RegExp(`^\\s*(${CN_NAME})\\s*$`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t) },
   // A short Chinese name right before a mobile number, as on parcel labels: 林小满 13912345678.
@@ -181,6 +219,9 @@ const RULES: Rule[] = [
     ),
     check: (t) => t.replace(ADDRESS_LEAD, "") || null,
   },
+  // Street and building without the city: 示例路188号…, 7栋2单元1203室.
+  { kind: "address", re: new RegExp(`[${CJK}]{2,}(?:路|街|大道|大街|巷|弄|胡同)\\d+(?:号|弄)[${CJK}A-Za-z0-9#\\-]*`, "g"), check: (t) => t.replace(ADDRESS_LEAD, "") || null },
+  { kind: "address", re: /\d+(?:栋|幢|座|号楼)(?:\d+单元)?\d+(?:室|号|层)?/g },
   // Singapore: Blk 123 …, 12 Orchard Road, #12-34, Singapore 123456.
   { kind: "address", re: /\b(?:Blk|Block)\s*\d+[A-Z]?\b.*$/gi },
   {
@@ -188,15 +229,21 @@ const RULES: Rule[] = [
     re: /\b\d{1,4}[A-Z]?\s+(?:[A-Z][a-z]+\s+){1,4}(?:Road|Rd|Street|St|Avenue|Ave|Drive|Dr|Crescent|Cres|Lane|Ln|Way|Walk|Close|Place|Pl|Link|Central|Rise|View|Park|Boulevard)\b.*$/g,
   },
   { kind: "address", re: /#\d{1,3}-\d{1,5}[A-Z]?/g },
+  { kind: "address", re: /\b(?:Unit|Apt|Apartment|Suite|Flat)\s*#?\s*[A-Z0-9-]{1,8}\b/g },
+  // US / UK style: "Springfield, IL 62704", "London SW1A 1AA".
+  { kind: "address", re: /\b[A-Z][a-z]+(?: [A-Z][a-z]+)?,? [A-Z]{2} \d{5}(?:-\d{4})?\b/g },
+  { kind: "address", re: /\b[A-Z]{1,2}\d[A-Z\d]? \d[A-Z]{2}\b/g },
   { kind: "address", re: /\b(?:Singapore|S)\s?\(?\d{6}\)?(?!\d)/g },
   // After a label: 地址：… (rest of the line).
-  { kind: "address", re: /(?:收货地址|收件地址|寄件地址|详细地址|地址|住址|Address)\s*[:：]\s*(.{4,})$/gi, group: 1 },
+  { kind: "address", re: /(?:收货地址|收件地址|寄件地址|详细地址|家庭住址|通讯地址|户籍地址|地址|住址|Address|Home Address|Mailing Address)\s*[:：]\s*(.{4,})$/gi, group: 1 },
   // Order / tracking / account numbers.
   {
     kind: "number",
-    re: /(?:订单号|订单编号|单号|运单号|快递单号|账号|帐号|会员号|卡号|Order(?: No\.?)?|Tracking(?: No\.?)?|Account)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9 -]{3,}[A-Za-z0-9])/gi,
+    re: /(?:订单号|订单编号|单号|运单号|快递单号|账号|帐号|账户|会员号|会员卡号|卡号|学号|工号|员工号|员工编号|社保卡号|社保号|医保卡号|病历号|住院号|门诊号|保单号|合同编号|发票号码|税号|纳税人识别号|统一社会信用代码|车架号|VIN|Order(?: No\.?| ID)?|Tracking(?: No\.?| Number)?|Account(?: No\.?| Number)?|Policy(?: No\.?)?|Member(?:ship)? (?:No\.?|ID)|Employee ID|Staff ID|Student ID|Customer ID|User ID|Invoice No\.?|Ref(?:erence)?(?: No\.?)?)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9 -]{3,}[A-Za-z0-9])/gi,
     group: 1,
   },
+  // IPv4 addresses.
+  { kind: "number", re: /(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])/g },
   {
     kind: "number",
     re: /(?<![A-Za-z0-9])[A-Za-z]{0,4}\d(?:[ -]?\d){9,}[A-Za-z]{0,2}(?![A-Za-z0-9])/g,
@@ -220,7 +267,7 @@ function lineText(words: Detection["lines"][number]["words"]) {
     const before = words[i - 1];
     const gap = before ? w.rect.x - (before.rect.x + before.rect.w) : 0;
     const spaced = before && gap > 0.22 * Math.max(w.rect.h, before.rect.h);
-    if (i > 0 && isAsciiWord(prev) && isAsciiWord(chars[0]) && spaced && !(/\d/.test(prev) && /\d/.test(chars[0]))) {
+    if (i > 0 && isLatin(prev) && isLatin(chars[0]) && spaced && !(/\d/.test(prev) && /\d/.test(chars[0]))) {
       text += " ";
       glyphs.push(null);
     }

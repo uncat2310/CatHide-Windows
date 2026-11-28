@@ -44,7 +44,9 @@ pub fn detect(bgra: &[u8], width: u32, height: u32) -> Detection {
 
 fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
     let luma: Vec<u8> = bgra
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8)
         .collect();
     let mut out = decoded(luma.clone(), width, height);
@@ -66,8 +68,7 @@ fn overlap(a: &Rect, b: &Rect) -> f32 {
 fn located_qr(luma: Vec<u8>, width: u32, height: u32) -> Vec<Rect> {
     use rxing::common::{DetectorRXingResult, HybridBinarizer};
     let bitmap = rxing::BinaryBitmap::new(HybridBinarizer::new(rxing::Luma8LuminanceSource::new(luma, width, height)));
-    let mut hints = rxing::DecodeHints::default();
-    hints.TryHarder = Some(true);
+    let hints = rxing::DecodeHints { TryHarder: Some(true), ..Default::default() };
     let Ok(found) = rxing::multi::qrcode::detector::MultiDetector::new(bitmap.get_black_matrix()).detectMulti(&hints) else {
         return Vec::new();
     };
@@ -164,10 +165,7 @@ mod ocr {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
-        match run(bgra, width, height) {
-            Ok(r) => r,
-            Err(_) => (Vec::new(), None),
-        }
+        run(bgra, width, height).unwrap_or_default()
     }
 
     fn run(bgra: &[u8], width: u32, height: u32) -> windows::core::Result<(Vec<Line>, Option<String>)> {

@@ -4,7 +4,7 @@ fn main() {
     let img = image::open(&path).expect("open image").to_rgba8();
     let (w, h) = img.dimensions();
     let mut bgra = img.into_raw();
-    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
     let t = std::time::Instant::now();
     let found = cathide_lib::detect::detect(&bgra, w, h);
     eprintln!("{w}x{h} in {:?}", t.elapsed());
