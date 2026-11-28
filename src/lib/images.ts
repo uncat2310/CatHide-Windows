@@ -43,7 +43,7 @@ export interface LoadResult {
   locked?: string[];
 }
 
-export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
+const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 export const OPEN_EXTENSIONS = [...IMAGE_EXTENSIONS, "pdf"];
 const isPdf = (p: string) => /\.pdf$/i.test(p);
 

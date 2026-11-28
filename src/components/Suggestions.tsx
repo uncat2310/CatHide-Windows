@@ -63,6 +63,9 @@ export function SuggestionLayer(p: { state: SuggestState; item: ImageItem; effec
         const y1 = Math.min(clip.y1, Math.max(a.y, b.y)) + 3;
         if (x1 - x0 < 8 || y1 - y0 < 8) return null; // cropped away
         const on = !p.state.off.has(s.id);
+        // Too small for its label: just the tick (the tooltip still names the kind).
+        const compact = x1 - x0 < 64 || y1 - y0 < 16;
+        const kind = s.kind === "code" ? s.text : KIND_TITLE[s.kind];
         return (
           <button
             key={s.id}
@@ -71,11 +74,11 @@ export function SuggestionLayer(p: { state: SuggestState; item: ImageItem; effec
             onClick={() => p.onToggle([s.id], !on)}
             aria-pressed={on}
             aria-label={`${KIND_TITLE[s.kind]}${s.text ? `：${s.text}` : ""}，${on ? "将会打码，点击取消" : "不打码，点击选中"}`}
-            data-tip={on ? "点击不打码这一处" : "点击打码这一处"}
+            data-tip={`${kind}：${on ? "点击不打码这一处" : "点击打码这一处"}`}
           >
-            <span className="sg-tag">
+            <span className={compact ? "sg-tag compact" : "sg-tag"}>
               {on && <Check size={10} strokeWidth={3} />}
-              {s.kind === "code" ? s.text : KIND_TITLE[s.kind]}
+              {!compact && kind}
             </span>
           </button>
         );
@@ -141,7 +144,7 @@ export function SuggestPill(p: {
         取消
       </button>
       <button className="pill-btn primary" onClick={p.onApply} disabled={!picked && !all} data-tip="应用 (Enter)">
-        {all ? (picked ? `打码本页 ${picked} 处及其余页` : "打码其余页") : picked ? `打码 ${picked} 处` : "未选择"}
+        {all ? "打码全部页面" : picked ? `打码 ${picked} 处` : "未选择"}
       </button>
     </Glass>
   );

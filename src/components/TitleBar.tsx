@@ -103,7 +103,7 @@ function WinTitleBar(p: Props) {
     </button>
   );
   return (
-    <header className="titlebar win" data-tauri-drag-region>
+    <header className={p.hasImage ? "titlebar win has-image" : "titlebar win"} data-tauri-drag-region>
       <div className="tb-side left" data-tauri-drag-region>
         <div className="app-id" data-tauri-drag-region>
           <img src={appIcon} alt="" width={20} height={20} draggable={false} data-tauri-drag-region />
@@ -159,7 +159,7 @@ function SettingsButton(p: Props) {
 
 function BackButton(p: Props) {
   return (
-    <button className="tbtn" onClick={p.onBack} data-tip={`关闭图片并返回主界面 (${p.sc("closeToHome")})`} aria-label="返回">
+    <button className="tbtn" onClick={p.onBack} data-tip={`关闭全部文件并返回主界面 (${p.sc("closeToHome")})`} aria-label="返回">
       <ChevronLeft {...ICON} strokeWidth={2} />
     </button>
   );
@@ -167,7 +167,7 @@ function BackButton(p: Props) {
 
 function OpenButton(p: Props) {
   return (
-    <button className="tbtn" onClick={p.onOpen} data-tip={`打开图片或文件夹 (${p.sc("openImage")})`} aria-label="打开">
+    <button className="tbtn" onClick={p.onOpen} data-tip={`打开文件 (${p.sc("openImage")})`} aria-label="打开">
       <Folder {...ICON} />
     </button>
   );
@@ -180,7 +180,7 @@ function ExportButton(p: Props) {
       <button
         className="tbtn"
         onClick={() => (p.multi ? setOpen((v) => !v) : p.onExport(false))}
-        data-tip={p.multi ? `导出当前图 (${p.sc("exportCurrent")}) 或批量导出 (${p.sc("batchExport")})` : `导出图片 (${p.sc("exportCurrent")})`}
+        data-tip={p.multi ? `导出当前文件 (${p.sc("exportCurrent")}) 或批量导出 (${p.sc("batchExport")})` : `导出 (${p.sc("exportCurrent")})`}
         aria-label="导出"
         aria-haspopup={p.multi ? "menu" : undefined}
         aria-expanded={p.multi ? open : undefined}
@@ -190,7 +190,7 @@ function ExportButton(p: Props) {
       {open && (
         <Menu onClose={() => setOpen(false)} align={isMac ? "left" : "right"}>
           <button role="menuitem" onClick={() => (setOpen(false), p.onExport(false))}>
-            导出当前图
+            导出当前文件
           </button>
           <button role="menuitem" onClick={() => (setOpen(false), p.onExport(true))}>
             批量导出
@@ -359,7 +359,7 @@ function Pager({ page, onPage }: { page: { index: number; count: number }; onPag
           aria-label={`页码，共 ${page.count} 页`}
           data-tip="输入页码后按 Enter 跳转"
         />
-        / {page.count} 页
+        <span className="total">/ {page.count} 页</span>
       </span>
       <button onClick={() => onPage(page.index + 1)} disabled={page.index >= page.count - 1} data-tip="下一页 (PageDown)" aria-label="下一页">
         <ChevronRight size={15} strokeWidth={2.2} />

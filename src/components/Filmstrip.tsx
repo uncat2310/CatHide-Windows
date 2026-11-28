@@ -47,7 +47,7 @@ export function Filmstrip(p: Props) {
   if (p.collapsed) {
     return (
       <Glass className="dock-pill" key="pill">
-        <button onClick={() => p.onCollapse(false)} data-tip="点击展开图片栏" aria-label={`展开图片栏，当前第 ${p.current + 1} 个，共 ${p.tiles.length} 个`}>
+        <button onClick={() => p.onCollapse(false)} data-tip="点击展开列表" aria-label={`展开列表，当前第 ${p.current + 1} 个，共 ${p.tiles.length} 个`}>
           <Images size={14} strokeWidth={2} />
           <span>
             {p.current + 1}/{p.tiles.length}
@@ -153,11 +153,11 @@ function Dock(p: Props) {
               <ChevronRight size={17} strokeWidth={2.2} />
             </button>
           )}
-          <button className="addt" onClick={p.onAdd} aria-label="添加图片或 PDF" data-tip="添加图片或 PDF">
+          <button className="addt" onClick={p.onAdd} aria-label="添加文件" data-tip="添加图片或 PDF">
             <Plus size={18} strokeWidth={2} />
           </button>
           {p.collapsible && (
-            <button className="dock-fold" onClick={() => p.onCollapse(true)} aria-label="收起图片栏" data-tip="收起图片栏">
+            <button className="dock-fold" onClick={() => p.onCollapse(true)} aria-label="收起列表" data-tip="收起列表">
               <ChevronDown size={16} strokeWidth={2.2} />
             </button>
           )}

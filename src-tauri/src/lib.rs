@@ -121,7 +121,7 @@ async fn detect_image(request: Request<'_>) -> Result<detect::Detection, String>
         return Err("图片尺寸和数据不符".into());
     }
     let mut bgra = rgba.clone();
-    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
     tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h)).await.map_err(|e| e.to_string())
 }
 
