@@ -34,6 +34,8 @@ type ViewListener = (v: View) => void;
 
 // Same limits as MosaicDocumentState / MosaicCanvasView on the Mac.
 const MIN_ZOOM = 0.1;
+/** Duration of fitSmoothly. */
+const GLIDE_S = 0.34;
 const MAX_ZOOM = 8;
 const MAX_FIT = 2;
 const ZOOM_STEP = 1.25;
@@ -61,6 +63,7 @@ export class GlassEngine {
   private raf = 0;
   private last = performance.now();
   private bottomInset = 74;
+  private glide: { from: View; p: number } | null = null;
   private cleanup: (() => void)[] = [];
   private tool: CanvasTool | null = null;
   private spaceDown = false;
@@ -171,15 +174,34 @@ export class GlassEngine {
 
   /** Fit the image in the open area between the title bar and the bottom controls (max 2×). */
   fit() {
+    this.glide = null;
+    this.view = this.fittedView();
+    this.emitView();
+  }
+
+  /** Ease from the current (zoomed / panned) view back to the fitted one, e.g. when cropping starts. */
+  fitSmoothly() {
+    if (!this.image || this.view.mode === "fit") return this.fit();
+    this.glide = { from: { ...this.view }, p: 0 };
+  }
+
+  private fittedView(): View {
     const fit = this.fitScale();
-    const W = this.canvas.clientWidth;
+    if (!this.image) return { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
+    const [iw, ih] = visibleSize(this.image);
     const vh = this.viewportHeight();
-    if (!this.image) {
-      this.view = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
-    } else {
-      const [iw, ih] = visibleSize(this.image);
-      this.view = { zoom: fit, fit, mode: "fit", x: (W - iw * fit) / 2, y: TOP_INSET + (vh - ih * fit) / 2 };
-    }
+    return { zoom: fit, fit, mode: "fit", x: (this.canvas.clientWidth - iw * fit) / 2, y: TOP_INSET + (vh - ih * fit) / 2 };
+  }
+
+  /** One frame of fitSmoothly: ease-out cubic over GLIDE_S, toward the fit for the current layout. */
+  private stepGlide(dt: number) {
+    const g = this.glide!;
+    g.p = Math.min(1, g.p + dt / GLIDE_S);
+    const to = this.fittedView();
+    if (g.p >= 1) return this.fit();
+    const e = 1 - (1 - g.p) ** 3;
+    const mix = (a: number, b: number) => a + (b - a) * e;
+    this.view = { ...to, x: mix(g.from.x, to.x), y: mix(g.from.y, to.y), zoom: mix(g.from.zoom, to.zoom) };
     this.emitView();
   }
 
@@ -193,6 +215,7 @@ export class GlassEngine {
   /** Zoom to `zoom` (image px → CSS px) keeping the screen point (cx, cy) fixed. */
   zoomAt(zoom: number, cx = this.canvas.clientWidth / 2, cy = TOP_INSET + this.viewportHeight() / 2) {
     if (!this.image) return;
+    this.glide = null;
     const v = this.view;
     const z = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
     v.x = cx - ((cx - v.x) * z) / v.zoom;
@@ -335,6 +358,7 @@ export class GlassEngine {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
     stepSprings(dt);
+    if (this.glide) this.stepGlide(dt);
     for (const t of this.tickers) t(dt);
 
     const lenses: Lens[] = [];
