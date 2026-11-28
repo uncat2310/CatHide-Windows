@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::Manager;
 
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 
@@ -114,6 +115,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path])
+        .setup(|app| {
+            // On Windows the window starts hidden so WebView2's white page never flashes; the page
+            // shows it after its first frame. Fallback in case the page never gets that far.
+            if let Some(w) = app.get_webview_window("main") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if !w.is_visible().unwrap_or(true) {
+                        let _ = w.show();
+                    }
+                });
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running CatHide");
 }

@@ -37,8 +37,11 @@ import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
 const THEME_KEY = "catHide.appearance";
 const STRIP_EXIF_KEY = "catHide.stripExifOnExport";
-/** How much of the app background stays painted over the Mica backdrop (1 = fully opaque). */
-const MICA_BACKDROP_ALPHA = 0.6;
+/**
+ * How much of the app background is painted over the Acrylic backdrop (1 = opaque): the home screen
+ * lets the blurred desktop through more; with an image open the mat stays calmer behind it.
+ */
+const BACKDROP_ALPHA = { home: 0.5, image: 0.62 };
 
 function readThemeMode(): ThemeMode {
   try {
@@ -104,12 +107,25 @@ export default function App() {
   }, []);
 
   // ---- engine ----
+  // The Windows window starts hidden (see lib.rs); show it once the first frame is on screen.
+  useEffect(() => {
+    if (!inTauri || (!engine && !glError)) return;
+    const id = requestAnimationFrame(() =>
+      requestAnimationFrame(() => void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().show())),
+    );
+    return () => cancelAnimationFrame(id);
+  }, [engine, glError]);
+
+  useEffect(() => {
+    if (engine && translucentWindow) engine.backdropAlpha = hasImage ? BACKDROP_ALPHA.image : BACKDROP_ALPHA.home;
+  }, [engine, hasImage]);
+
   useEffect(() => {
     document.documentElement.classList.add(isMac ? "platform-mac" : "platform-win");
-    document.documentElement.classList.toggle("mica", translucentWindow);
+    document.documentElement.classList.toggle("translucent", translucentWindow);
     try {
       const e = new GlassEngine(canvas.current!, overlay.current!);
-      if (translucentWindow) e.backdropAlpha = MICA_BACKDROP_ALPHA;
+      if (translucentWindow) e.backdropAlpha = BACKDROP_ALPHA.home;
       setEngine(e);
       return () => e.destroy();
     } catch (err) {
@@ -141,7 +157,7 @@ export default function App() {
     const root = document.documentElement;
     if (theme === "system") root.removeAttribute("data-theme");
     else root.setAttribute("data-theme", theme);
-    // Mica follows the window theme, so keep the window on the app's own light/dark choice.
+    // Acrylic follows the window theme, so keep the window on the app's own light/dark choice.
     if (translucentWindow) void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme === "system" ? null : theme));
     try {
       localStorage.setItem(THEME_KEY, theme);

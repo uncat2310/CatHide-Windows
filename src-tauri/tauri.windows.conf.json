@@ -10,13 +10,14 @@
         "minWidth": 740,
         "minHeight": 480,
         "center": true,
+        "visible": false,
         "dragDropEnabled": true,
         "decorations": false,
         "shadow": true,
         "transparent": true,
         "windowEffects": {
           "effects": [
-            "mica"
+            "acrylic"
           ]
         }
       }

@@ -38,7 +38,7 @@ vec2 sourceUV(vec2 q){
 void main(){
   vec2 p = P();
   vec3 c = uBg;
-  float a = uBgA; // background opacity: < 1 lets the Mica window backdrop through
+  float a = uBgA; // background opacity: < 1 lets the Acrylic window backdrop through
   if (uHasImg > 0.5) {
     vec2 half_ = uVis * uZoom * 0.5;
     vec2 center = uPan + half_;
