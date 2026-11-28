@@ -86,7 +86,7 @@ function MacTitleBar(p: Props) {
  * Windows: the two toolbars hug the centred file name — [file · theme] [name] [edit] — so the
  * middle reads as one balanced group, while the corners hold the app icon (left) and the
  * caption buttons (right), as in other Windows apps. The theme toggle lives in the left toolbar,
- * or next to the app name on the home screen.
+ * or next to the caption buttons on the home screen.
  */
 function WinTitleBar(p: Props) {
   const themeBtn = (
@@ -96,22 +96,17 @@ function WinTitleBar(p: Props) {
   );
   return (
     <header className="titlebar win" data-tauri-drag-region>
-      <div className={p.hasImage ? "tb-side left" : "tb-side left at-home"} data-tauri-drag-region>
+      <div className="tb-side left" data-tauri-drag-region>
         <div className="app-id" data-tauri-drag-region>
           <img src={appIcon} alt="" width={20} height={20} draggable={false} data-tauri-drag-region />
           <span data-tauri-drag-region>猫猫藏藏</span>
         </div>
-        {p.hasImage ? (
+        {p.hasImage && (
           <Glass className="capsule" role="toolbar" aria-label="文件">
             <BackButton {...p} />
             <OpenButton {...p} />
             <ExportButton {...p} />
             <span className="cap-gap" aria-hidden="true" />
-            {themeBtn}
-            <SettingsButton {...p} />
-          </Glass>
-        ) : (
-          <Glass className="capsule" role="toolbar" aria-label="外观与设置">
             {themeBtn}
             <SettingsButton {...p} />
           </Glass>
@@ -124,10 +119,16 @@ function WinTitleBar(p: Props) {
           </Glass>
         )}
       </div>
-      <div className="tb-side right" data-tauri-drag-region>
-        {p.hasImage && (
+      <div className={p.hasImage ? "tb-side right" : "tb-side right at-home"} data-tauri-drag-region>
+        {p.hasImage ? (
           <Glass className="capsule" role="toolbar" aria-label="编辑">
             <EditButtons {...p} grouped />
+          </Glass>
+        ) : (
+          // Home: nothing to edit yet, so theme and settings sit by the caption buttons.
+          <Glass className="capsule" role="toolbar" aria-label="外观与设置">
+            {themeBtn}
+            <SettingsButton {...p} />
           </Glass>
         )}
         {customCaption && <WindowControls />}

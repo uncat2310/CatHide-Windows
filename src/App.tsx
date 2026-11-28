@@ -117,9 +117,14 @@ export default function App() {
     }
   }, []);
 
+  const isCropping = !!cropping;
   useEffect(() => {
-    engine?.setBottomInset(multi && !cropping ? 162 : 74);
-  }, [engine, multi, cropping]);
+    engine?.setBottomInset(multi && !isCropping ? 162 : 74);
+  }, [engine, multi, isCropping]);
+  // The crop box needs the whole image on screen: glide back from a zoomed-in view.
+  useEffect(() => {
+    if (isCropping) engine?.fitSmoothly();
+  }, [engine, isCropping]);
 
   useEffect(() => {
     if (!engine) return;

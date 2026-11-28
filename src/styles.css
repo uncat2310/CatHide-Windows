@@ -145,7 +145,8 @@ button:disabled { cursor: default; }
 }
 /* Each side pins its corner item outward and its toolbar inward, next to the title. */
 .tb-side { display: flex; align-items: center; justify-content: space-between; gap: 14px; height: 100%; min-width: 0; }
-.tb-side.left.at-home { justify-content: flex-start; gap: 14px; }
+.tb-side.right.at-home { justify-content: flex-end; gap: 10px; }
+.tb-side.right.at-home .caption { margin-left: 0; }
 .titlebar.win .app-id { padding-left: 10px; }
 .titlebar.win .tb-center { flex: none; padding: 0; min-width: 0; }
 /* a little extra air between sub-groups inside one toolbar, instead of divider lines */
