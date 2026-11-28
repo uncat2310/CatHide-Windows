@@ -64,7 +64,7 @@ export async function findSensitive(c: MaskCompositor, item: ImageItem & { tex: 
     if (!found.language && !found.codes.length) throw new Error("这台电脑没有可用的文字识别语言，请在 Windows 设置 → 时间和语言 → 语言中添加中文或英文");
   } else if (window.__cathideDetect) found = await window.__cathideDetect(w, h);
   else throw new Error("自动识别需要在 Windows 版中使用");
-  return dedupe([...found.lines.flatMap(matchLine), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
+  return dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
 }
 
 /** Rectangle stroke covering a suggestion, with a little margin, in original pixels. */
@@ -104,7 +104,31 @@ function luhn(num: string) {
   return sum % 10 === 0;
 }
 
-const NAME_STOP = /(电话|手机|联系|地址|号码|微信|邮箱|身份).*$/;
+const NAME_STOP = /(电话|手机|联系|地址|号码|微信|邮箱|身份|性别|年龄|出生|民族|籍贯|先生|女士).*$/;
+
+/** Labels a name follows: 姓名：张三, 收件人 李四, 患者 王五… */
+const NAME_LABELS =
+  "收件人|收货人|寄件人|联系人|姓名|名字|户名|开户名|持卡人|签名|签字|经办人|负责人|法定代表人|法人代表|患者|病人|就诊人|监护人|家长|户主|被保险人|投保人|受益人|收款人|付款人|经手人|审核人|审批人|填表人|申请人|Name|Recipient";
+// Common Chinese surnames (the large majority of people) and compound ones.
+const SURNAMES =
+  "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付傅方白邹孟熊秦邱江尹薛闫阎段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤常温康施文牛樊葛邢安齐易乔伍庞颜倪庄聂章鲁岳翟殷詹申欧耿关兰焦俞左柳甘祝包宁尚符舒阮柯纪梅童凌毕单季裴霍涂成苗谷盛曲翁冉骆蓝路游辛靳管柴蒙鲍华喻祁蒲房滕屈饶解牟艾尤阳时穆农司卓古吉缪简车项连芦麦褚娄窦戚岑景党宫费卜冷晏席卫米柏宗瞿桂全佟应臧闵苟邬边卞姬师和仇栾隋商刁沙荣巫寇桑郎甄丛仲虞敖巩明佘池查麻苑迟邝萧";
+const COMPOUND = "欧阳|司马|诸葛|上官|慕容|令狐|皇甫|东方|尉迟|公孙|长孙|宇文|司徒|夏侯|澹台|端木|南宫|独孤";
+/** A full Chinese name: surname + one or two characters. */
+const CN_NAME = `(?:${COMPOUND})[${CJK}]{1,2}|[${SURNAMES}][${CJK}]{1,2}`;
+/** Everyday words that happen to start with a surname character (headings, UI labels, chat). */
+const NOT_NAMES = new Set(
+  (
+    "王者 张开 陈列 黄色 黄金 周末 周一 周二 周三 周四 周五 周六 周日 周年 周边 周期 高级 高中 高清 高速 何时 马上 马赛克 " +
+    "谢谢 于是 许多 曾经 夏天 夏季 田园 任务 任何 方便 方法 方式 方案 方向 金额 白色 白天 万一 钱包 常用 常见 文件 文本 " +
+    "文字 文章 文档 安全 安装 安排 齐全 时间 时候 明天 明日 明年 明白 明细 全部 全选 全文 全球 全国 全新 应用 应该 应急 " +
+    "和平 和谐 车辆 车票 车主 路线 路过 路口 项目 连接 连续 简介 简单 简历 管理 管道 关于 关闭 关注 包括 包装 包含 包邮 " +
+    "成功 成为 成都 单位 单号 季度 华为 华人 温度 康复 施工 严格 武汉 景点 景色 党员 党建 毕业 向前 向后 司机 古代 吉祥 " +
+    "牛奶 宁波 江苏 江西 程序 程度 陆续 史上 毛巾 石头 龙头 雷达 卫生 卫星 米饭 尚未 解决 解释 解析 时尚 时长 游戏 游客 " +
+    "申请 莫名 孔子 汤圆 罗马 罗列 叶子 林业 宋体 唐朝 韩国 范围 范例 金融 石油 易于 曲线 盛大 骆驼 蓝色 蒙古 房间 房子 " +
+    "房东 房租 房屋 师傅 师生 商品 商家 商户 沙发 荣誉 池塘 查询 查看 查找 麻烦 迟到 宗教 冷静 费用 柏林 米兰 戴尔 黎明 " +
+    "童年 童话 舒服 舒适 纪念 纪录 梅花 凌晨 单身 苗条 谷歌 艾特 尤其 阳光 阳台 时代 农业 卓越 古典 车站 项链 连衣裙 麦当劳"
+  ).split(" "),
+);
 /** Words before the address itself: "我的地址是", "寄到", "住在". */
 const ADDRESS_LEAD = /^.*?(?:(?:地址|住址)(?:是|为|在)?[:：]?|(?:寄|送|发|邮)(?:到|往|至)|住在)|^(?:到|往|至|在)/;
 
@@ -124,8 +148,8 @@ const RULES: Rule[] = [
   // After a label: 收件人 张三 / Name: Tan Ah Kow. Words that also appear in running text
   // (甲方, 房东…) count only when a colon follows (OCR sometimes reads it as 。).
   ...[
-    "(?:收件人|收货人|寄件人|联系人|姓名|户名|开户名|持卡人|Name|Recipient)[)）]?\\s*[:：。]?",
-    "(?:出租人|承租人|房东|租客|业主|甲方|乙方|客户|申请人|借款人|担保人|Tenant|Landlord)[)）]?\\s*[:：。]",
+    `(?:${NAME_LABELS})[)）]?\\s*[:：。]?`,
+    "(?:出租人|承租人|房东|租客|业主|甲方|乙方|客户|借款人|担保人|老师|学生|员工|医生|Tenant|Landlord|Student|Patient)[)）]?\\s*[:：。]",
   ].map(
     (label): Rule => ({
       kind: "name",
@@ -137,6 +161,15 @@ const RULES: Rule[] = [
       },
     }),
   ),
+  // 王先生 / 李老师 / 张总: surname + honorific, masked together.
+  { kind: "name", re: new RegExp(`(?:${COMPOUND}|[${SURNAMES}])[${CJK}]?(?:先生|女士|小姐|老师|同学|经理|医生|律师|主任|阿姨|叔叔|老板|师傅)`, "g") },
+  // 我是张三 / 我叫李四 / 本人王五 / 签名：赵六, and @张三 mentions.
+  { kind: "name", re: new RegExp(`(?:我是|我叫|本人|签名[:：]?|签字[:：]?)(${CN_NAME})`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t.replace(NAME_STOP, "") || null) },
+  { kind: "name", re: new RegExp(`@(${CN_NAME}|[A-Za-z][\\w.-]{1,24})`, "g"), group: 1 },
+  // Mr Tan / Mdm Lim Siew Hua / Dr. Wong.
+  { kind: "name", re: /\b(?:Mr|Mrs|Ms|Miss|Mdm|Madam|Dr)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}/g },
+  // A line that is nothing but a Chinese name (form cells, signatures, chat senders): 林小满.
+  { kind: "name", re: new RegExp(`^\\s*(${CN_NAME})\\s*$`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t) },
   // A short Chinese name right before a mobile number, as on parcel labels: 林小满 13912345678.
   { kind: "name", re: new RegExp(`(?<![${CJK}])([${CJK}]{2,3})\\s*(?=(?:\\+?86)?1[3-9]\\d{9}(?!\\d))`, "g"), group: 1, check: (t) => t.replace(NAME_STOP, "") || null },
   // Chinese addresses: …省/市/区/县 … 路/街/号/幢/室…
@@ -238,6 +271,61 @@ export function matchLine(line: Detection["lines"][number]): Found[] {
       if (!rect) continue;
       taken.fill(true, start, end);
       out.push({ kind: rule.kind, text: part.trim(), rect });
+    }
+  }
+  return out;
+}
+
+type Line = Detection["lines"][number];
+
+const lineRect = (l: Line): Rect => {
+  const x0 = Math.min(...l.words.map((w) => w.rect.x));
+  const y0 = Math.min(...l.words.map((w) => w.rect.y));
+  const x1 = Math.max(...l.words.map((w) => w.rect.x + w.rect.w));
+  const y1 = Math.max(...l.words.map((w) => w.rect.y + w.rect.h));
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+};
+const LONE_LABEL = new RegExp(`^(?:${NAME_LABELS})[:：]?$`);
+const VALUE_NAME = new RegExp(`^[:：]?\\s*(${CN_NAME}|[A-Z][a-z]+(?: [A-Z][a-z]+){1,3})`);
+
+/**
+ * Forms and tables put the label and the name in separate cells, which OCR reads as separate
+ * lines: "姓名" with the name to its right on the same row, or a 姓名 column header with names
+ * below it.
+ */
+export function matchAcrossLines(lines: Line[]): Found[] {
+  const boxes = lines.map((l) => ({ r: lineRect(l), ...lineText(l.words) }));
+  const out: Found[] = [];
+  /** The name a cell starts with, if any. */
+  const take = (b: (typeof boxes)[number]) => {
+    const m = b.text.match(VALUE_NAME);
+    if (!m) return false;
+    let name = m[1];
+    if (!/[A-Za-z]/.test(name)) name = name.replace(NAME_STOP, "").slice(0, 4);
+    if (name.length < 2 || NOT_NAMES.has(name)) return false;
+    const from = b.text.indexOf(name);
+    const r = union(b.glyphs, from, from + name.length);
+    if (r) out.push({ kind: "name", text: name, rect: r });
+    return !!r;
+  };
+  for (const label of boxes) {
+    if (!LONE_LABEL.test(label.text.replace(/\s+/g, ""))) continue;
+    const h = label.r.h;
+    const cy = label.r.y + h / 2;
+    // The cell to the right on the same row.
+    const right = boxes
+      .filter((b) => b !== label && b.r.x > label.r.x + label.r.w - 2 && Math.abs(b.r.y + b.r.h / 2 - cy) < h * 0.6)
+      .sort((a, b) => a.r.x - b.r.x)[0];
+    if (right && right.r.x - (label.r.x + label.r.w) < h * 12 && take(right)) continue;
+    // A column header: names below it, one per row, until the column ends.
+    let y = label.r.y + h;
+    for (let row = 0; row < 40; row++) {
+      const below = boxes
+        .filter((b) => b.r.y >= y - 2 && b.r.y - y < h * 3 && b.r.x < label.r.x + label.r.w + h && b.r.x + b.r.w > label.r.x - h)
+        .sort((a, b) => a.r.y - b.r.y)[0];
+      if (!below) break;
+      take(below);
+      y = below.r.y + below.r.h;
     }
   }
   return out;

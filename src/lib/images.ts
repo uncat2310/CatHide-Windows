@@ -48,22 +48,14 @@ export const OPEN_EXTENSIONS = [...IMAGE_EXTENSIONS, "pdf"];
 const isPdf = (p: string) => /\.pdf$/i.test(p);
 
 let docSeq = 0;
-/** Thumbnail URL per open document (shared by its pages). */
-const docThumbs = new Map<string, string>();
 
 /** Every page of a PDF as list items. Pages stay unrendered (tex null) until they are shown. */
 export async function loadPdf(renderer: GlassRenderer, path: string, password?: string): Promise<ImageItem[]> {
   const pdf = await openPdf(path, password);
   if (!pdf.pages.length) throw new Error("PDF 没有页面");
   const docId = `doc-${++docSeq}`;
-  const first = pdf.pages[0];
-  const [tw, th] = pagePixels(first, 1000);
-  const small = await renderPage(pdf.id, 0, Math.max(1, Math.round((tw * 240) / Math.max(tw, th))), Math.max(1, Math.round((th * 240) / Math.max(tw, th))));
-  const thumb = await thumbnail(small, "top");
-  small.close();
-  docThumbs.set(docId, thumb);
   const { name, ext } = splitName(baseName(path));
-  return pdf.pages.map((pg, page) => {
+  const items = pdf.pages.map((pg, page): ImageItem => {
     const [w, h] = pagePixels(pg, renderer.maxTextureSize);
     return {
       id: `img-${++seq}`,
@@ -75,7 +67,8 @@ export async function loadPdf(renderer: GlassRenderer, path: string, password?: 
       tex: null,
       texWidth: w,
       texHeight: h,
-      thumb,
+      // Page thumbnails are rendered when their Dock tile first shows (pageThumb).
+      thumb: "",
       strokes: [],
       redo: [],
       exported: false,
@@ -85,6 +78,19 @@ export async function loadPdf(renderer: GlassRenderer, path: string, password?: 
       doc: { id: docId, pdf: pdf.id, page, ptPerPx: ((pg.w * 72) / 96) / w },
     };
   });
+  items[0].thumb = await pageThumb(items[0]);
+  return items;
+}
+
+/** A small rendering of a PDF page for its Dock tile (the top of the page, where the heading is). */
+export async function pageThumb(item: ImageItem): Promise<string> {
+  const k = 240 / Math.max(item.texWidth, item.texHeight);
+  const small = await renderPage(item.doc!.pdf, item.doc!.page, Math.max(1, Math.round(item.texWidth * k)), Math.max(1, Math.round(item.texHeight * k)));
+  try {
+    return await thumbnail(small, "top");
+  } finally {
+    small.close();
+  }
 }
 
 /** Render a PDF page into a new texture (the caller owns it). */
@@ -98,12 +104,7 @@ export async function pageTexture(renderer: GlassRenderer, item: ImageItem): Pro
   }
 }
 
-/** A document left the list: free its thumbnail. */
-export function releaseDoc(docId: string) {
-  const url = docThumbs.get(docId);
-  if (url) URL.revokeObjectURL(url);
-  docThumbs.delete(docId);
-}
+
 
 let seq = 0;
 const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
@@ -163,10 +164,10 @@ export async function loadPaths(renderer: GlassRenderer, paths: string[]): Promi
   };
 }
 
-/** Free an image's GPU texture and thumbnail URL when it leaves the list (PDFs: see releaseDoc). */
+/** Free an image's GPU texture and thumbnail URL when it leaves the list. */
 export function releaseItem(renderer: GlassRenderer, item: ImageItem) {
   if (item.tex) renderer.deleteTexture(item.tex);
-  if (!item.doc) URL.revokeObjectURL(item.thumb);
+  if (item.thumb) URL.revokeObjectURL(item.thumb);
 }
 
 /** Load images from File objects (browser dev mode, drag from a browser, or paste). */

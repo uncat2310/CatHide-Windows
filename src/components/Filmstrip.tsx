@@ -1,23 +1,26 @@
-import { ChevronDown, Images, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, FileX2, Images, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DockController } from "../controls/dock";
 import { useEngine } from "../engine/EngineContext";
-
-/** One tile: an image, or a whole PDF (its pages are browsed from the title bar). */
-export interface DockEntry {
-  key: string;
-  thumb: string;
-  label: string;
-  /** Page count for a PDF. */
-  pages?: number;
-  edited: boolean;
-  exported: boolean;
-}
 import { Glass } from "./Glass";
 import { ContextMenu } from "./ContextMenu";
 
+/** One tile: an image, or one page of a PDF (a PDF's pages sit together, set off by a divider). */
+export interface DockTile {
+  key: string;
+  /** Thumbnail URL; empty until a PDF page's thumbnail has been rendered. */
+  thumb: string;
+  label: string;
+  /** 1-based page number for a PDF page. */
+  page?: number;
+  /** First tile of a PDF / first tile after one: a divider goes before it. */
+  groupStart: boolean;
+  edited: boolean;
+  exported: boolean;
+}
+
 interface Props {
-  entries: DockEntry[];
+  tiles: DockTile[];
   current: number;
   /** Zoomed in past fit and not expanded: show only a "1/5" capsule. */
   collapsed: boolean;
@@ -25,28 +28,45 @@ interface Props {
   collapsible: boolean;
   onCollapse: (collapsed: boolean) => void;
   onSelect: (i: number) => void;
-  onRemove: (i: number) => void;
+  /** Remove a tile; `wholePdf` removes every page of its PDF. */
+  onRemove: (i: number, wholePdf: boolean) => void;
   onAdd: () => void;
+  /** These tiles are on screen without a thumbnail yet. */
+  onNeedThumbs: (indices: number[]) => void;
 }
+
+const GAP = 8;
+const ARROW = 30;
 
 /**
  * Glass thumbnail Dock from the web prototype: hover magnifies in an arch (the glass widens with
- * it), the name shows above the hovered image, press-and-drag sideways switches images.
+ * it), the name shows above the hovered tile, press-and-drag sideways switches images. Longer
+ * lists show one window of tiles at a time, with arrows; the window follows the current tile.
  */
 export function Filmstrip(p: Props) {
   if (p.collapsed) {
     return (
       <Glass className="dock-pill" key="pill">
-        <button onClick={() => p.onCollapse(false)} data-tip="点击展开图片栏" aria-label={`展开图片栏，当前第 ${p.current + 1} 个，共 ${p.entries.length} 个`}>
+        <button onClick={() => p.onCollapse(false)} data-tip="点击展开图片栏" aria-label={`展开图片栏，当前第 ${p.current + 1} 个，共 ${p.tiles.length} 个`}>
           <Images size={14} strokeWidth={2} />
           <span>
-            {p.current + 1}/{p.entries.length}
+            {p.current + 1}/{p.tiles.length}
           </span>
         </button>
       </Glass>
     );
   }
   return <Dock {...p} key="dock" />;
+}
+
+function useWidth() {
+  const [w, setW] = useState(window.innerWidth);
+  useEffect(() => {
+    const f = () => setW(window.innerWidth);
+    window.addEventListener("resize", f);
+    return () => window.removeEventListener("resize", f);
+  }, []);
+  return w;
 }
 
 function Dock(p: Props) {
@@ -67,36 +87,72 @@ function Dock(p: Props) {
     return () => c.destroy();
   }, [engine]);
 
-  // Shrink thumbnails when there are many, so the Dock never runs off-screen.
-  const avail = Math.min(window.innerWidth - 32, 960) - 20 - 52;
-  const tw = Math.max(30, Math.min(64, Math.floor(avail / Math.max(1, p.entries.length)) - 8));
+  // Tiles shrink a little when there are many; past that the Dock pages through them.
+  const n = p.tiles.length;
+  const avail = Math.min(useWidth() - 32, 1100) - 20 - 52 - (p.collapsible ? 36 : 0);
+  const tw = Math.max(50, Math.min(64, Math.floor(avail / Math.max(1, n)) - GAP));
+  const fits = Math.max(1, Math.floor((avail + GAP) / (tw + GAP)));
+  const paged = n > fits;
+  const size = paged ? Math.max(1, Math.floor((avail - 2 * (ARROW + GAP) + GAP) / (tw + GAP + 2))) : n;
+  const [start, setStart] = useState(0);
+  const first = Math.max(0, Math.min(start, n - size));
+  // Keep the current tile in view when it changes (arrows may then move away from it freely).
+  useEffect(() => {
+    setStart((s) => {
+      const f = Math.max(0, Math.min(s, n - size));
+      return p.current < f || p.current >= f + size ? Math.max(0, Math.min(p.current - Math.floor(size / 2), n - size)) : f;
+    });
+  }, [p.current, size, n]);
+  const shown = p.tiles.slice(first, first + size);
+
+  const need = p.onNeedThumbs;
+  useEffect(() => {
+    const missing = shown.map((t, k) => (t.thumb ? -1 : first + k)).filter((i) => i >= 0);
+    if (missing.length) need(missing);
+  });
+
   const extraWidth = useCallback(() => ctl.current?.extraWidth ?? 0, []);
+  const ctxTile = ctx ? p.tiles[ctx.i] : null;
 
   return (
     <>
       <Glass className="dock pop" radius={22} frost={0.12} extraWidth={extraWidth}>
         <div className="dock-row" ref={area}>
-          <div className="dock-thumbs" ref={strip} style={{ ["--tw" as string]: `${tw}px` }} role="listbox" aria-label="图片列表">
-            {p.entries.map((en, i) => (
-              <button
-                key={en.key}
-                className={["th", en.pages && "doc", i === p.current && "on", en.exported ? "exported" : en.edited && "edited"].filter(Boolean).join(" ")}
-                data-dock-item
-                data-index={i}
-                data-label={en.pages ? `${en.label}（${en.pages} 页）` : en.label}
-                style={{ backgroundImage: `url(${en.thumb})` }}
-                role="option"
-                aria-selected={i === p.current}
-                aria-label={en.pages ? `${en.label}，PDF，${en.pages} 页` : en.label}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setCtx({ i, x: e.clientX, y: e.clientY });
-                }}
-              >
-                {en.pages && <span className="pages">{en.pages} 页</span>}
-              </button>
-            ))}
+          {paged && (
+            <button className="dock-arrow" onClick={() => setStart(Math.max(0, first - size + 1))} disabled={first === 0} aria-label="向前翻" data-tip="向前翻">
+              <ChevronLeft size={17} strokeWidth={2.2} />
+            </button>
+          )}
+          <div className="dock-thumbs" ref={strip} style={{ ["--tw" as string]: `${tw}px` }} role="listbox" aria-label="图片与 PDF 页面">
+            {shown.map((t, k) => {
+              const i = first + k;
+              return [
+                t.groupStart && k > 0 && <i key={`sep-${t.key}`} className="dock-sep" aria-hidden="true" />,
+                <button
+                  key={t.key}
+                  className={["th", t.page && "page", i === p.current && "on", t.exported ? "exported" : t.edited && "edited"].filter(Boolean).join(" ")}
+                  data-dock-item
+                  data-index={i}
+                  data-label={t.page ? `${t.label} · 第 ${t.page} 页` : t.label}
+                  style={t.thumb ? { backgroundImage: `url(${t.thumb})` } : undefined}
+                  role="option"
+                  aria-selected={i === p.current}
+                  aria-label={t.page ? `${t.label} 第 ${t.page} 页` : t.label}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setCtx({ i, x: e.clientX, y: e.clientY });
+                  }}
+                >
+                  {t.page && <span className="pages">{t.page}</span>}
+                </button>,
+              ];
+            })}
           </div>
+          {paged && (
+            <button className="dock-arrow" onClick={() => setStart(Math.min(n - size, first + size - 1))} disabled={first + size >= n} aria-label="向后翻" data-tip="向后翻">
+              <ChevronRight size={17} strokeWidth={2.2} />
+            </button>
+          )}
           <button className="addt" onClick={p.onAdd} aria-label="添加图片或 PDF" data-tip="添加图片或 PDF">
             <Plus size={18} strokeWidth={2} />
           </button>
@@ -108,19 +164,32 @@ function Dock(p: Props) {
         </div>
       </Glass>
       <div className="dock-tip" ref={tip} aria-hidden="true" />
-      {ctx && (
+      {ctx && ctxTile && (
         <ContextMenu x={ctx.x} y={ctx.y} onClose={closeCtx}>
           <button
             role="menuitem"
             className="danger"
             onClick={() => {
               closeCtx();
-              p.onRemove(ctx.i);
+              p.onRemove(ctx.i, false);
             }}
           >
             <Trash2 size={14} strokeWidth={2} />
-            <span>{p.entries[ctx.i]?.pages ? "移除整个 PDF" : "从列表移除"}</span>
+            <span>{ctxTile.page ? "移除这一页" : "从列表移除"}</span>
           </button>
+          {ctxTile.page && (
+            <button
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                closeCtx();
+                p.onRemove(ctx.i, true);
+              }}
+            >
+              <FileX2 size={14} strokeWidth={2} />
+              <span>移除整个 PDF</span>
+            </button>
+          )}
         </ContextMenu>
       )}
     </>
