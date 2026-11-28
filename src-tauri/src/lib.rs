@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use tauri::ipc::{InvokeBody, Request, Response};
-use tauri::Manager;
+use tauri::{AppHandle, Emitter, Manager};
 
 pub mod detect;
+#[cfg(windows)]
+pub mod paddle;
 pub mod pdf;
 
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
@@ -109,7 +111,7 @@ fn unique_path(dir: String, base: String, ext: String) -> String {
 /// Text and QR codes / barcodes in an image, for "自动识别". The page sends the pixels as the raw
 /// body (RGBA, top row first) with `x-width` / `x-height` headers; nothing leaves this computer.
 #[tauri::command]
-async fn detect_image(request: Request<'_>) -> Result<detect::Detection, String> {
+async fn detect_image(app: AppHandle, request: Request<'_>) -> Result<detect::Detection, String> {
     let dim = |name: &str| -> Result<u32, String> {
         request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
     };
@@ -122,7 +124,69 @@ async fn detect_image(request: Request<'_>) -> Result<detect::Detection, String>
     }
     let mut bgra = rgba.clone();
     bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
-    tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h)).await.map_err(|e| e.to_string())
+    let enhanced = request.headers().get("x-enhanced").is_some_and(|v| v == "1").then(|| addon_dir(&app)).flatten();
+    tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h, enhanced.as_deref())).await.map_err(|e| e.to_string())
+}
+
+/// Where the 增强识别 add-on lives (in the app's local data folder).
+fn addon_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("ocr"))
+}
+
+#[derive(serde::Serialize)]
+struct AddonStatus {
+    installed: bool,
+    /// Download size in bytes.
+    size: u64,
+}
+
+#[tauri::command]
+fn enhanced_ocr_status(app: AppHandle) -> AddonStatus {
+    #[cfg(windows)]
+    {
+        let installed = addon_dir(&app).is_some_and(|d| paddle::installed(&d) && !d.join("remove-on-start").exists());
+        AddonStatus { installed, size: paddle::total_size() }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        AddonStatus { installed: false, size: 0 }
+    }
+}
+
+/// Download the add-on; "enhanced-progress" events carry [done, total] bytes.
+#[tauri::command]
+async fn enhanced_ocr_install(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let dir = addon_dir(&app).ok_or("找不到应用数据文件夹")?;
+        let _ = std::fs::remove_file(dir.join("remove-on-start"));
+        // A thread of its own: a pooled thread may already be a single-threaded COM apartment,
+        // where waiting on WinRT's HttpClient never completes.
+        let worker = std::thread::spawn(move || paddle::install(&dir, |done, total| drop(app.emit("enhanced-progress", [done, total]))));
+        tauri::async_runtime::spawn_blocking(move || worker.join().unwrap_or_else(|_| Err("下载线程意外退出".into())))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("这个平台暂不支持增强识别".into())
+    }
+}
+
+/// Delete the add-on; true when part of it can only go after a restart.
+#[tauri::command]
+fn enhanced_ocr_remove(app: AppHandle) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        paddle::remove(&addon_dir(&app).ok_or("找不到应用数据文件夹")?)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Ok(false)
+    }
 }
 
 /// Opens a PDF the user chose; `"PASSWORD"` as the error means it needs a (different) password.
@@ -197,8 +261,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove])
         .setup(|app| {
+            #[cfg(windows)]
+            if let Some(dir) = addon_dir(app.handle()) {
+                paddle::remove_pending(&dir);
+            }
             // On Windows the window starts hidden so WebView2's white page never flashes; the page
             // shows it after its first frame. Fallback in case the page never gets that far.
             if let Some(w) = app.get_webview_window("main") {

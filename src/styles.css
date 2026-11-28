@@ -599,3 +599,13 @@ button:disabled { cursor: default; }
   .tb-title .pager { padding: 0 2px; gap: 0; }
   .tb-title .pager button { width: 22px; }
 }
+
+/* 增强识别 row: switch line, then download progress or the installed add-on */
+.switch-row.stacked { display: grid; gap: 10px; }
+.switch-line { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.switch-row .dl { position: relative; height: 22px; border-radius: 6px; background: var(--fg-08); overflow: hidden; }
+.switch-row .dl i { position: absolute; inset: 0 auto 0 0; background: color-mix(in srgb, var(--accent) 35%, transparent); transition: width 0.2s; }
+.switch-row .dl small { position: relative; display: block; margin: 0; padding: 0 8px; line-height: 22px; font-size: 11.5px; color: var(--fg); }
+.switch-row .addon { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.switch-row .addon small, .switch-row .warn { margin: 0; }
+.switch-row .warn { color: var(--danger); }
