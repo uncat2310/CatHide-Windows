@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ControlPill } from "./components/ControlPill";
 import { DropChoice } from "./components/DropChoice";
 import { EmptyState } from "./components/EmptyState";
-import { Filmstrip, type DockEntry } from "./components/Filmstrip";
+import { Filmstrip, type DockTile } from "./components/Filmstrip";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { CropOverlay, CropPill, type CropDraft } from "./components/Crop";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -35,7 +35,7 @@ import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
-import { hasEdits, loadClipboard, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, pageTexture, releaseDoc, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { hasEdits, loadClipboard, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, pageTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { closePdf, PdfPasswordError } from "./lib/pdf";
 import { PasswordDialog } from "./components/PasswordDialog";
 import { BRUSH_STEP, DEFAULT_BRUSH, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type ThemeMode, type Tool } from "./lib/model";
@@ -125,21 +125,39 @@ export default function App() {
   const entryIndex = Math.max(0, entries.findIndex((e) => curIndex >= e.start && curIndex < e.end));
   const entry = entries[entryIndex];
   const multi = entries.length > 1;
-  const dockEntries = useMemo<DockEntry[]>(
+  /** The Dock shows once there is more than one image or page. */
+  const showDock = images.length > 1;
+  // The Dock shows every image and every PDF page; a PDF's pages are set off by dividers.
+  const tiles = useMemo<DockTile[]>(
     () =>
-      entries.map((e) => {
-        const ps = images.slice(e.start, e.end);
-        const first = ps[0];
-        return {
-          key: first.doc?.id ?? first.id,
-          thumb: first.thumb,
-          label: `${first.name}${first.ext ? "." + first.ext : ""}`,
-          pages: first.doc ? ps.length : undefined,
-          edited: ps.some(hasEdits),
-          exported: ps.every((p) => p.exported),
-        };
-      }),
-    [entries, images],
+      images.map((p, i) => ({
+        key: p.id,
+        thumb: p.thumb,
+        label: `${p.name}${p.ext ? "." + p.ext : ""}`,
+        page: p.doc ? p.doc.page + 1 : undefined,
+        groupStart: i > 0 && (p.doc?.id ?? null) !== (images[i - 1].doc?.id ?? null),
+        edited: hasEdits(p),
+        exported: p.exported,
+      })),
+    [images],
+  );
+  const thumbing = useRef(new Set<string>());
+  const needThumbs = useCallback(
+    (indices: number[]) => {
+      for (const i of indices) {
+        const p = imagesRef.current[i];
+        if (!p?.doc || p.thumb || thumbing.current.has(p.id)) continue;
+        thumbing.current.add(p.id);
+        pageThumb(p)
+          .then((thumb) => {
+            if (!imagesRef.current.some((q) => q.id === p.id)) return URL.revokeObjectURL(thumb);
+            setImages((prev) => prev.map((q) => (q.id === p.id ? { ...q, thumb } : q)));
+          })
+          .catch(() => {})
+          .finally(() => thumbing.current.delete(p.id));
+      }
+    },
+    [],
   );
 
   /** Long work in progress (export, recognising pages): its label, shown at the top. */
@@ -180,8 +198,8 @@ export default function App() {
 
   const isCropping = !!cropping;
   useEffect(() => {
-    engine?.setBottomInset(multi && !isCropping ? 162 : 74);
-  }, [engine, multi, isCropping]);
+    engine?.setBottomInset(showDock && !isCropping ? 162 : 74);
+  }, [engine, showDock, isCropping]);
   // The crop box needs the whole image on screen: glide back from a zoomed-in view.
   useEffect(() => {
     if (isCropping) engine?.fitSmoothly();
@@ -325,21 +343,6 @@ export default function App() {
   );
 
   const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
-  /** Dock tile: a PDF reopens at the page last shown. */
-  const lastPage = useRef(new Map<string, string>());
-  useEffect(() => {
-    if (item?.doc) lastPage.current.set(item.doc.id, item.id);
-  }, [item]);
-  const selectEntry = useCallback(
-    (ei: number) => {
-      const e = entries[ei];
-      if (!e) return;
-      const id = e.docId && lastPage.current.get(e.docId);
-      const at = id ? images.findIndex((p) => p.id === id) : -1;
-      setCurrent(at >= e.start && at < e.end ? at : e.start);
-    },
-    [entries, images],
-  );
   const goToPage = useCallback((i: number) => entry && select(entry.start + Math.max(0, Math.min(i, entry.end - entry.start - 1))), [entry, select]);
 
   // ---- PDF pages: render the page on screen and its neighbours; free the rest ----
@@ -375,7 +378,6 @@ export default function App() {
     for (const [id, pdf] of openDocs.current)
       if (!live.has(id)) {
         closePdf(pdf);
-        releaseDoc(id);
         openDocs.current.delete(id);
       }
   }, [images]);
@@ -910,7 +912,7 @@ export default function App() {
 
             {!hasImage && <EmptyState dropping={dropping} onOpen={openImages} onPaste={pasteClipboard} />}
 
-            <div className={multi ? "bottom with-strip" : hasImage ? "bottom" : "bottom empty"}>
+            <div className={showDock ? "bottom with-strip" : hasImage ? "bottom" : "bottom empty"}>
               {toast && (
                 <Glass className="toast" role="status">
                   {toast}
@@ -951,15 +953,20 @@ export default function App() {
                   onBrushSize={setBrushSize}
                 />
               )}
-              {multi && !cropping && (
+              {showDock && !cropping && (
                 <Filmstrip
-                  entries={dockEntries}
-                  current={entryIndex}
+                  tiles={tiles}
+                  current={curIndex}
                   collapsed={zoomedIn && dockCollapsed}
                   collapsible={zoomedIn}
                   onCollapse={setDockCollapsed}
-                  onSelect={selectEntry}
-                  onRemove={(ei) => entries[ei] && removeRange(entries[ei].start, entries[ei].end)}
+                  onSelect={select}
+                  onNeedThumbs={needThumbs}
+                  onRemove={(i, whole) => {
+                    const e = whole ? entries.find((x) => i >= x.start && i < x.end) : null;
+                    if (e) removeRange(e.start, e.end);
+                    else removeRange(i);
+                  }}
                   onAdd={openImages}
                 />
               )}
