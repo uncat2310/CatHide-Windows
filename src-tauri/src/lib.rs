@@ -4,8 +4,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub mod detect;
 #[cfg(windows)]
-pub mod paddle;
-pub mod pdf;
+mod paddle;
+mod pdf;
 
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 
