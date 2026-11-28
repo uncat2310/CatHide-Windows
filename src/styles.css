@@ -533,7 +533,9 @@ button:disabled { cursor: default; }
   height: 16px; padding: 0 5px; border-radius: 4px; background: var(--accent); color: #fff; pointer-events: none;
   font-size: 10.5px; font-weight: 600; line-height: 1; white-space: nowrap; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
 }
-.sg-box.off .sg-tag { background: color-mix(in srgb, var(--fg) 52%, transparent); color: var(--canvas); }
+/* A skipped box shows the original text: no label on top of it, just the dashed outline. */
+.sg-box.off .sg-tag { display: none; }
+.sg-box.off:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
 .suggest-pill .sg-count { font-size: 12.5px; font-weight: 600; text-shadow: var(--halo); padding-left: 4px; white-space: nowrap; }
 .sg-kinds { display: flex; gap: 4px; }
 .chip {
