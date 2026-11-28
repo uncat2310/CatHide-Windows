@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -35,6 +35,10 @@ interface Props {
   onRedo: () => void;
   onClear: () => void;
   onCrop: () => void;
+  /** 自动识别 is available (Windows build, not busy) / showing suggestions. */
+  canDetect: boolean;
+  detectActive: boolean;
+  onDetect: () => void;
   onCompare: (on: boolean) => void;
   onTheme: (t: ThemeMode) => void;
   onRename: (stem: string) => void;
@@ -208,6 +212,16 @@ function EditButtons(p: Props & { grouped?: boolean }) {
       {p.grouped && <span className="cap-gap" aria-hidden="true" />}
       <button className={p.cropActive ? "tbtn strong active" : "tbtn strong"} onClick={p.onCrop} data-tip={`裁剪与旋转 (${p.sc("toggleCrop")})`} aria-label="裁剪" aria-pressed={p.cropActive}>
         <Crop {...ICON} />
+      </button>
+      <button
+        className={p.detectActive ? "tbtn strong active" : "tbtn strong"}
+        onClick={p.onDetect}
+        disabled={!p.canDetect && !p.detectActive}
+        data-tip={`自动识别敏感信息 (${p.sc("autoDetect")})`}
+        aria-label="自动识别敏感信息"
+        aria-pressed={p.detectActive}
+      >
+        <ScanText {...ICON} />
       </button>
       <button
         className={p.comparing ? "tbtn strong active" : "tbtn strong"}

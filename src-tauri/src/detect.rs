@@ -1,0 +1,230 @@
+//! Finds text (Windows' built-in OCR) and QR codes / barcodes in an image, for "自动识别".
+//! Everything runs on this computer; the page decides which of the results are sensitive.
+
+use serde::Serialize;
+
+#[derive(Serialize, Clone, Copy, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Serialize)]
+pub struct Word {
+    pub text: String,
+    pub rect: Rect,
+}
+
+#[derive(Serialize)]
+pub struct Line {
+    pub words: Vec<Word>,
+}
+
+#[derive(Serialize)]
+pub struct Code {
+    pub kind: &'static str,
+    pub rect: Rect,
+}
+
+#[derive(Serialize)]
+pub struct Detection {
+    pub lines: Vec<Line>,
+    pub codes: Vec<Code>,
+    /// OCR language used ("zh-Hans-CN"…), or None when no OCR engine is available.
+    pub language: Option<String>,
+}
+
+/// `bgra`: top row first, 4 bytes per pixel.
+pub fn detect(bgra: &[u8], width: u32, height: u32) -> Detection {
+    let (lines, language) = ocr::recognize(bgra, width, height);
+    Detection { lines, codes: codes(bgra, width, height), language }
+}
+
+fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
+    let luma: Vec<u8> = bgra
+        .chunks_exact(4)
+        .map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8)
+        .collect();
+    let mut out = decoded(luma.clone(), width, height);
+    // QR codes that don't decode (blurred, cut off, stylised): their finder patterns still show.
+    for rect in located_qr(luma, width, height) {
+        if !out.iter().any(|c| overlap(&c.rect, &rect) > 0.3) {
+            out.push(Code { kind: "qr", rect: clamp(rect, width, height) });
+        }
+    }
+    out
+}
+
+fn overlap(a: &Rect, b: &Rect) -> f32 {
+    let ix = ((a.x + a.w).min(b.x + b.w) - a.x.max(b.x)).max(0.0);
+    let iy = ((a.y + a.h).min(b.y + b.h) - a.y.max(b.y)).max(0.0);
+    ix * iy / (a.w * a.h).min(b.w * b.h).max(1.0)
+}
+
+fn located_qr(luma: Vec<u8>, width: u32, height: u32) -> Vec<Rect> {
+    use rxing::common::{DetectorRXingResult, HybridBinarizer};
+    let bitmap = rxing::BinaryBitmap::new(HybridBinarizer::new(rxing::Luma8LuminanceSource::new(luma, width, height)));
+    let mut hints = rxing::DecodeHints::default();
+    hints.TryHarder = Some(true);
+    let Ok(found) = rxing::multi::qrcode::detector::MultiDetector::new(bitmap.get_black_matrix()).detectMulti(&hints) else {
+        return Vec::new();
+    };
+    found
+        .iter()
+        .filter_map(|d| {
+            // Points: bottom-left, top-left, top-right finder centres (+ alignment pattern).
+            let p = d.getPoints();
+            if p.len() < 3 {
+                return None;
+            }
+            let dim = d.getBits().getWidth() as f32;
+            let module = ((p[2].x - p[1].x).hypot(p[2].y - p[1].y) / (dim - 7.0).max(1.0)).max(1.0);
+            let pad = module * 5.0; // finder centre to the edge is 3.5 modules, plus some margin
+            let xs = p[..3].iter().map(|q| q.x);
+            let ys = p[..3].iter().map(|q| q.y);
+            let (x0, x1) = (xs.clone().fold(f32::MAX, f32::min), xs.fold(f32::MIN, f32::max));
+            let (y0, y1) = (ys.clone().fold(f32::MAX, f32::min), ys.fold(f32::MIN, f32::max));
+            Some(Rect { x: x0 - pad, y: y0 - pad, w: x1 - x0 + 2.0 * pad, h: y1 - y0 + 2.0 * pad })
+        })
+        .collect()
+}
+
+fn decoded(luma: Vec<u8>, width: u32, height: u32) -> Vec<Code> {
+    let Ok(found) = rxing::helpers::detect_multiple_in_luma(luma, width, height) else {
+        return Vec::new();
+    };
+    found
+        .iter()
+        .filter_map(|r| {
+            let pts = r.getPoints();
+            if pts.is_empty() {
+                return None;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for p in pts {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
+            }
+            let two_d = matches!(
+                r.getBarcodeFormat(),
+                rxing::BarcodeFormat::QR_CODE | rxing::BarcodeFormat::MICRO_QR_CODE | rxing::BarcodeFormat::RECTANGULAR_MICRO_QR_CODE
+                    | rxing::BarcodeFormat::DATA_MATRIX | rxing::BarcodeFormat::AZTEC | rxing::BarcodeFormat::PDF_417
+                    | rxing::BarcodeFormat::MAXICODE
+            );
+            let (w, h) = (x1 - x0, y1 - y0);
+            let rect = if two_d {
+                // QR points are the finder-pattern centres: grow out to the code's edges.
+                let pad = w.max(h) * 0.16 + 4.0;
+                Rect { x: x0 - pad, y: y0 - pad, w: w + 2.0 * pad, h: h + 2.0 * pad }
+            } else {
+                // 1D codes report the two ends of one scan line: give the bars a typical height.
+                let bar = (w * 0.32).max(24.0);
+                Rect { x: x0 - 6.0, y: (y0 + y1) / 2.0 - bar / 2.0, w: w + 12.0, h: bar.max(h) }
+            };
+            Some(Code { kind: if two_d { "qr" } else { "barcode" }, rect: clamp(rect, width, height) })
+        })
+        .collect()
+}
+
+fn clamp(r: Rect, width: u32, height: u32) -> Rect {
+    let x0 = r.x.max(0.0);
+    let y0 = r.y.max(0.0);
+    let x1 = (r.x + r.w).min(width as f32);
+    let y1 = (r.y + r.h).min(height as f32);
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+}
+
+#[cfg(windows)]
+mod ocr {
+    use super::{Line, Rect, Word};
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    /// Chinese when its OCR pack is installed (it also reads Latin letters and digits), otherwise
+    /// the user's own languages.
+    fn engine() -> windows::core::Result<OcrEngine> {
+        let langs = OcrEngine::AvailableRecognizerLanguages()?;
+        for i in 0..langs.Size()? {
+            let l: Language = langs.GetAt(i)?;
+            if l.LanguageTag()?.to_string().starts_with("zh") {
+                return OcrEngine::TryCreateFromLanguage(&l);
+            }
+        }
+        OcrEngine::TryCreateFromUserProfileLanguages()
+    }
+
+    pub fn recognize(bgra: &[u8], width: u32, height: u32) -> (Vec<Line>, Option<String>) {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        match run(bgra, width, height) {
+            Ok(r) => r,
+            Err(_) => (Vec::new(), None),
+        }
+    }
+
+    fn run(bgra: &[u8], width: u32, height: u32) -> windows::core::Result<(Vec<Line>, Option<String>)> {
+        let engine = engine()?;
+        let language = engine.RecognizerLanguage()?.LanguageTag()?.to_string();
+        // The engine takes at most MaxImageDimension (2600 today) per side: read big images in
+        // overlapping tiles; the page drops the duplicates from the overlaps.
+        let max = OcrEngine::MaxImageDimension()?.max(1000);
+        let overlap = 240.min(max / 4);
+        let step = max - overlap;
+        let starts = |len: u32| -> Vec<u32> {
+            if len <= max {
+                return vec![0];
+            }
+            let mut v: Vec<u32> = (0..).map(|k| k * step).take_while(|&s| s + max < len).collect();
+            v.push(len - max);
+            v
+        };
+        let mut lines = Vec::new();
+        for &ty in &starts(height) {
+            for &tx in &starts(width) {
+                let tw = max.min(width);
+                let th = max.min(height);
+                let mut tile = Vec::with_capacity((tw * th * 4) as usize);
+                for row in ty..ty + th {
+                    let a = ((row * width + tx) * 4) as usize;
+                    tile.extend_from_slice(&bgra[a..a + (tw * 4) as usize]);
+                }
+                let writer = DataWriter::new()?;
+                writer.WriteBytes(&tile)?;
+                let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&writer.DetachBuffer()?, BitmapPixelFormat::Bgra8, tw as i32, th as i32)?;
+                let result = engine.RecognizeAsync(&bitmap)?.join()?;
+                let found = result.Lines()?;
+                for i in 0..found.Size()? {
+                    let words = found.GetAt(i)?.Words()?;
+                    let mut out = Vec::new();
+                    for j in 0..words.Size()? {
+                        let w = words.GetAt(j)?;
+                        let r = w.BoundingRect()?;
+                        out.push(Word {
+                            text: w.Text()?.to_string(),
+                            rect: Rect { x: r.X + tx as f32, y: r.Y + ty as f32, w: r.Width, h: r.Height },
+                        });
+                    }
+                    if !out.is_empty() {
+                        lines.push(Line { words: out });
+                    }
+                }
+            }
+        }
+        Ok((lines, Some(language)))
+    }
+}
+
+#[cfg(not(windows))]
+mod ocr {
+    pub fn recognize(_: &[u8], _: u32, _: u32) -> (Vec<super::Line>, Option<String>) {
+        (Vec::new(), None)
+    }
+}

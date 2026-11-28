@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::Manager;
 
+pub mod detect;
+
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 
 fn is_image(path: &Path) -> bool {
@@ -99,6 +101,25 @@ fn unique_path(dir: String, base: String, ext: String) -> String {
     candidate.to_string_lossy().into_owned()
 }
 
+/// Text and QR codes / barcodes in an image, for "自动识别". The page sends the pixels as the raw
+/// body (RGBA, top row first) with `x-width` / `x-height` headers; nothing leaves this computer.
+#[tauri::command]
+async fn detect_image(request: Request<'_>) -> Result<detect::Detection, String> {
+    let dim = |name: &str| -> Result<u32, String> {
+        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
+    };
+    let (w, h) = (dim("x-width")?, dim("x-height")?);
+    let InvokeBody::Raw(rgba) = request.body() else {
+        return Err("图片数据格式不对".into());
+    };
+    if rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片尺寸和数据不符".into());
+    }
+    let mut bgra = rgba.clone();
+    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h)).await.map_err(|e| e.to_string())
+}
+
 /// Files passed on the command line, e.g. by Explorer's "Open with" or dropping files onto the exe.
 #[tauri::command]
 fn launch_paths() -> Vec<String> {
@@ -114,7 +135,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image])
         .setup(|app| {
             // On Windows the window starts hidden so WebView2's white page never flashes; the page
             // shows it after its first frame. Fallback in case the page never gets that far.

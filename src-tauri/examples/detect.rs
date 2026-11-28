@@ -1,0 +1,12 @@
+//! `cargo run --example detect -- image.png`: prints what 自动识别 finds, as JSON.
+fn main() {
+    let path = std::env::args().nth(1).expect("usage: detect <image>");
+    let img = image::open(&path).expect("open image").to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut bgra = img.into_raw();
+    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    let t = std::time::Instant::now();
+    let found = cathide_lib::detect::detect(&bgra, w, h);
+    eprintln!("{w}x{h} in {:?}", t.elapsed());
+    println!("{}", serde_json::to_string_pretty(&found).unwrap());
+}

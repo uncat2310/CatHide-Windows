@@ -6,6 +6,7 @@ import { Filmstrip } from "./components/Filmstrip";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { CropOverlay, CropPill, type CropDraft } from "./components/Crop";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { SuggestionLayer, SuggestPill, type SuggestState } from "./components/Suggestions";
 import { Glass } from "./components/Glass";
 import { MaskTools } from "./components/MaskTools";
 import { TooltipLayer } from "./components/Tooltip";
@@ -27,6 +28,7 @@ import {
 import type { Stroke } from "./lib/strokes";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
+import { canDetect, findSensitive, suggestionStroke } from "./lib/sensitive";
 import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
@@ -64,7 +66,7 @@ export default function App() {
   const [images, setImages] = useState<ImageItem[]>([]);
   const [current, setCurrent] = useState(0);
   const [tool, setTool] = useState<Tool>("mosaic");
-  const [effect, setEffect] = useState<Effect>("mosaic");
+  const [effect, setEffect] = useState<Effect>("blur");
   const [granularity, setGranularity] = useState<Granularity>("medium");
   const [brushSize, setBrushSize] = useState(DEFAULT_BRUSH);
   const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
@@ -78,6 +80,9 @@ export default function App() {
   const [confirmHome, setConfirmHome] = useState(false);
   const [cropping, setCropping] = useState<CropDraft | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 自动识别: suggested boxes waiting for the user to confirm.
+  const [suggest, setSuggest] = useState<SuggestState | null>(null);
+  const [detecting, setDetecting] = useState(false);
   const shortcuts = useShortcuts();
   const [stripExif, setStripExifState] = useState(() => {
     try {
@@ -258,7 +263,10 @@ export default function App() {
   );
 
   const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
-  useEffect(() => setCropping(null), [item?.id]);
+  useEffect(() => {
+    setCropping(null);
+    setSuggest(null);
+  }, [item?.id]);
 
   // ---- editing (MosaicDocumentState: commitStroke / undo / redo / clearAll) ----
   const compositor = useRef<MaskCompositor | null>(null);
@@ -274,12 +282,27 @@ export default function App() {
     [current],
   );
   const commitStrokes = useCallback((strokes: Stroke[]) => editCurrent(() => ({ strokes, redo: [], exported: false })), [editCurrent]);
+  /** How many strokes at the end of `list` form one step (a 自动识别 batch shares a group). */
+  const stepSize = (list: Stroke[]) => {
+    const g = list[list.length - 1]?.group;
+    let n = list.length ? 1 : 0;
+    while (g != null && n < list.length && list[list.length - 1 - n].group === g) n++;
+    return n;
+  };
   const undo = useCallback(
-    () => editCurrent((p) => (p.strokes.length ? { strokes: p.strokes.slice(0, -1), redo: [...p.redo, p.strokes[p.strokes.length - 1]], exported: false } : null)),
+    () =>
+      editCurrent((p) => {
+        const n = stepSize(p.strokes);
+        return n ? { strokes: p.strokes.slice(0, -n), redo: [...p.redo, ...p.strokes.slice(-n).reverse()], exported: false } : null;
+      }),
     [editCurrent],
   );
   const redo = useCallback(
-    () => editCurrent((p) => (p.redo.length ? { strokes: [...p.strokes, p.redo[p.redo.length - 1]], redo: p.redo.slice(0, -1), exported: false } : null)),
+    () =>
+      editCurrent((p) => {
+        const n = stepSize(p.redo);
+        return n ? { strokes: [...p.strokes, ...p.redo.slice(-n).reverse()], redo: p.redo.slice(0, -n), exported: false } : null;
+      }),
     [editCurrent],
   );
   const clearAll = useCallback(() => {
@@ -288,10 +311,49 @@ export default function App() {
     say("已清空所有打码");
   }, [item, editCurrent, say]);
 
+  // ---- 自动识别: find sensitive text and codes, let the user pick, then mask them in one step ----
+  const autoDetect = useCallback(async () => {
+    const c = compositor.current;
+    if (!item || !c || detecting) return;
+    setComparing(false);
+    setCropping(null);
+    setDetecting(true);
+    try {
+      const list = await findSensitive(c, item);
+      if (list.length) setSuggest({ itemId: item.id, list, off: new Set() });
+      else say("没有找到手机号、地址、证件号等敏感信息");
+    } catch (err) {
+      say(`识别失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDetecting(false);
+    }
+  }, [item, detecting, say]);
+  const cancelSuggest = useCallback(() => setSuggest(null), []);
+  const toggleSuggest = useCallback(
+    (ids: number[], on: boolean) =>
+      setSuggest((s) => {
+        if (!s) return s;
+        const off = new Set(s.off);
+        ids.forEach((id) => (on ? off.delete(id) : off.add(id)));
+        return { ...s, off };
+      }),
+    [],
+  );
+  const applySuggest = useCallback(() => {
+    if (!suggest || !item || suggest.itemId !== item.id) return;
+    const group = Date.now();
+    const add = suggest.list.filter((s) => !suggest.off.has(s.id)).map((s) => suggestionStroke(s, item, effect, granularity, group));
+    setSuggest(null);
+    if (!add.length) return;
+    commitStrokes([...item.strokes, ...add]);
+    say(`已打码 ${add.length} 处，撤销一次即可全部还原`);
+  }, [suggest, item, effect, granularity, commitStrokes, say]);
+
   // ---- crop & rotate (beginCrop / applyCrop / cancelCrop / rotateClockwiseInCrop) ----
   const beginCrop = useCallback(() => {
     if (!item) return;
     setComparing(false);
+    setSuggest(null);
     setCropping({ rot: item.rotation, draft: item.crop, preset: "free" });
   }, [item]);
   const cancelCrop = useCallback(() => setCropping(null), []);
@@ -486,6 +548,13 @@ export default function App() {
         setSettingsOpen(true);
         return;
       }
+      if (suggest) {
+        if (e.key === "Enter") applySuggest();
+        else if (e.key === "Escape" || matches(e, shortcuts.combo("autoDetect"))) cancelSuggest();
+        else return;
+        e.preventDefault();
+        return;
+      }
       if (cropping) {
         if (e.key === "Enter") applyCrop();
         else if (e.key === "Escape" || matches(e, shortcuts.combo("toggleCrop"))) cancelCrop();
@@ -506,6 +575,7 @@ export default function App() {
           toolRectangle: () => setTool("rectangle"),
           toolEraser: () => setTool("eraser"),
           toggleCrop: beginCrop,
+          autoDetect: () => void autoDetect(),
           brushSmaller: () => setBrushSize((v) => Math.max(MIN_BRUSH, v - BRUSH_STEP)),
           brushLarger: () => setBrushSize((v) => Math.min(MAX_BRUSH, v + BRUSH_STEP)),
           removeCurrentImage: () => multi && removeAt(current),
@@ -540,7 +610,7 @@ export default function App() {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, multi, current, cropping, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeAt, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, multi, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeAt, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? { name: item.name, ext: item.ext, dims: `${item.width} × ${item.height}`, position: multi ? `${current + 1}/${images.length}` : null }
@@ -576,6 +646,9 @@ export default function App() {
               onRedo={redo}
               onClear={clearAll}
               onCrop={cropping ? cancelCrop : beginCrop}
+              canDetect={canDetect && !detecting}
+              detectActive={!!suggest || detecting}
+              onDetect={suggest ? cancelSuggest : () => void autoDetect()}
               onCompare={setComparing}
               onTheme={(t) => {
                 setTheme(t);
@@ -593,10 +666,21 @@ export default function App() {
               comparing={comparing}
               rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
               crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
-              disabled={!!cropping}
+              disabled={!!cropping || !!suggest}
               onCommit={commitStrokes}
               compositorRef={compositor}
             />
+
+            {suggest && item && (
+              <SuggestionLayer
+                state={suggest}
+                item={item}
+                effect={effect}
+                granularity={granularity}
+                compositorRef={compositor}
+                onToggle={toggleSuggest}
+              />
+            )}
 
             {cropping && item && (
               <CropOverlay
@@ -626,7 +710,17 @@ export default function App() {
                   onApply={applyCrop}
                 />
               )}
-              {hasImage && !cropping && (
+              {hasImage && suggest && (
+                <SuggestPill
+                  state={suggest}
+                  effect={effect}
+                  onEffect={setEffect}
+                  onToggle={toggleSuggest}
+                  onCancel={cancelSuggest}
+                  onApply={applySuggest}
+                />
+              )}
+              {hasImage && !cropping && !suggest && (
                 <ControlPill
                   tool={tool}
                   effect={effect}
@@ -662,7 +756,11 @@ export default function App() {
                 onCancel={() => setConfirmHome(false)}
               />
             )}
-            {busy && <div className="busy" aria-live="polite">正在导出…</div>}
+            {(busy || detecting) && (
+              <div className="busy" aria-live="polite">
+                {detecting ? "正在识别敏感信息…" : "正在导出…"}
+              </div>
+            )}
             {settingsOpen && <SettingsDialog shortcuts={shortcuts} stripExif={stripExif} onStripExif={setStripExif} onClose={() => setSettingsOpen(false)} />}
 
             {pending && (

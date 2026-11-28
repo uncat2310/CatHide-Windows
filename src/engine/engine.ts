@@ -1,6 +1,6 @@
 import { GlassRenderer } from "./renderer";
 import { clamp, stepSprings } from "./spring";
-import { rotatedSize, rotatedToSource, type CropRect, type Rotation } from "../lib/crop";
+import { rotatedSize, rotatedToSource, sourceToRotated, type CropRect, type Rotation } from "../lib/crop";
 import { DEFAULT_GLASS, visibleSize, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
 
 export interface SurfaceOptions {
@@ -132,6 +132,15 @@ export class GlassEngine {
     const [rw, rh] = rotatedSize(img.width, img.height, img.rot);
     const [x, y] = rotatedToSource(qx + img.crop.x * rw, qy + img.crop.y * rh, img.rot, img.width, img.height);
     return { x, y };
+  }
+
+  /** Unrotated texture pixels → position in the canvas (the inverse of viewToImage, without the canvas offset). */
+  imageToView(x: number, y: number) {
+    const img = this.image;
+    if (!img) return { x: this.view.x + x * this.view.zoom, y: this.view.y + y * this.view.zoom };
+    const [rw, rh] = rotatedSize(img.width, img.height, img.rot);
+    const [qx, qy] = sourceToRotated(x, y, img.rot, img.width, img.height);
+    return { x: this.view.x + (qx - img.crop.x * rw) * this.view.zoom, y: this.view.y + (qy - img.crop.y * rh) * this.view.zoom };
   }
 
   /** Show a different rotation / crop of the current image and refit. */
