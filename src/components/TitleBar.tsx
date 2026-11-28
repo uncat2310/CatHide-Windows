@@ -125,11 +125,15 @@ function WinTitleBar(p: Props) {
             <EditButtons {...p} grouped />
           </Glass>
         ) : (
-          // Home: nothing to edit yet, so theme and settings sit by the caption buttons.
-          <Glass className="capsule" role="toolbar" aria-label="外观与设置">
-            {themeBtn}
-            <SettingsButton {...p} />
-          </Glass>
+          // Home: nothing to edit yet, so theme and settings join the caption buttons, drawn the same way.
+          <div className="caption" role="group" aria-label="外观与设置">
+            <button onClick={() => p.onTheme(THEME_NEXT[p.theme])} data-tip={themeTitle(p.theme)} aria-label="外观主题">
+              <ThemeIcon theme={p.theme} size={16} stroke={1.4} />
+            </button>
+            <button onClick={p.onSettings} data-tip={`设置 (${MOD},)`} aria-label="设置">
+              <Settings size={16} strokeWidth={1.4} />
+            </button>
+          </div>
         )}
         {customCaption && <WindowControls />}
       </div>
@@ -223,8 +227,8 @@ function EditButtons(p: Props & { grouped?: boolean }) {
   );
 }
 
-function ThemeIcon({ theme, size = 17 }: { theme: ThemeMode; size?: number }) {
-  const props = { size, strokeWidth: 1.75 };
+function ThemeIcon({ theme, size = 17, stroke = 1.75 }: { theme: ThemeMode; size?: number; stroke?: number }) {
+  const props = { size, strokeWidth: stroke };
   return theme === "light" ? <Sun {...props} /> : theme === "dark" ? <MoonStar {...props} /> : <Contrast {...props} />;
 }
 
