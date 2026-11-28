@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ControlPill } from "./components/ControlPill";
 import { DropChoice } from "./components/DropChoice";
 import { EmptyState } from "./components/EmptyState";
-import { Filmstrip } from "./components/Filmstrip";
+import { Filmstrip, type DockEntry } from "./components/Filmstrip";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { CropOverlay, CropPill, type CropDraft } from "./components/Crop";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -21,9 +21,11 @@ import {
   lastFormat,
   rememberDir,
   rememberFormat,
+  outputSize,
   renderAndEncode,
   uniquePath,
   writeFile,
+  writePdf,
 } from "./lib/export";
 import type { Stroke } from "./lib/strokes";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
@@ -33,7 +35,9 @@ import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
-import { hasEdits, IMAGE_EXTENSIONS, loadClipboard, loadFiles, loadPaths, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { hasEdits, loadClipboard, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, pageTexture, releaseDoc, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { closePdf, PdfPasswordError } from "./lib/pdf";
+import { PasswordDialog } from "./components/PasswordDialog";
 import { BRUSH_STEP, DEFAULT_BRUSH, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type ThemeMode, type Tool } from "./lib/model";
 import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
@@ -82,7 +86,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 自动识别: suggested boxes waiting for the user to confirm.
   const [suggest, setSuggest] = useState<SuggestState | null>(null);
-  const [detecting, setDetecting] = useState(false);
+  /** PDFs waiting for a password, and whether they join the open list. */
+  const [locked, setLocked] = useState<{ paths: string[]; append: boolean; error?: string } | null>(null);
   const shortcuts = useShortcuts();
   const [stripExif, setStripExifState] = useState(() => {
     try {
@@ -102,9 +107,44 @@ export default function App() {
   const toastTimer = useRef(0);
 
   const hasImage = images.length > 0;
-  const multi = images.length > 1;
-  const item = hasImage ? images[Math.min(current, images.length - 1)] : null;
+  const curIndex = Math.min(current, images.length - 1);
+  const item = hasImage ? images[curIndex] : null;
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
 
+  // The list as the Dock shows it: each image is an entry, a PDF's pages form one entry.
+  const entries = useMemo(() => {
+    const out: { start: number; end: number; docId?: string }[] = [];
+    images.forEach((p, i) => {
+      const last = out[out.length - 1];
+      if (p.doc && last?.docId === p.doc.id) last.end = i + 1;
+      else out.push({ start: i, end: i + 1, docId: p.doc?.id });
+    });
+    return out;
+  }, [images]);
+  const entryIndex = Math.max(0, entries.findIndex((e) => curIndex >= e.start && curIndex < e.end));
+  const entry = entries[entryIndex];
+  const multi = entries.length > 1;
+  const dockEntries = useMemo<DockEntry[]>(
+    () =>
+      entries.map((e) => {
+        const ps = images.slice(e.start, e.end);
+        const first = ps[0];
+        return {
+          key: first.doc?.id ?? first.id,
+          thumb: first.thumb,
+          label: `${first.name}${first.ext ? "." + first.ext : ""}`,
+          pages: first.doc ? ps.length : undefined,
+          edited: ps.some(hasEdits),
+          exported: ps.every((p) => p.exported),
+        };
+      }),
+    [entries, images],
+  );
+
+  /** Long work in progress (export, recognising pages): its label, shown at the top. */
+  const [busy, setBusy] = useState<string | null>(null);
+  const cancelBusy = useRef(false);
   const say = useCallback((msg: string) => {
     setToast(msg);
     clearTimeout(toastTimer.current);
@@ -175,6 +215,7 @@ export default function App() {
   const applyLoaded = useCallback(
     (r: LoadResult, append: boolean) => {
       if (r.failed.length) say(`有 ${r.failed.length} 个文件无法打开：${r.failed.slice(0, 2).join("、")}`);
+      if (r.locked?.length) setLocked({ paths: r.locked, append: append || r.items.length > 0 });
       if (!r.items.length) return;
       setImages((prev) => {
         const base = append ? prev : [];
@@ -182,7 +223,10 @@ export default function App() {
         setCurrent(base.length);
         return [...base, ...r.items];
       });
-      if (r.items.length > 1) say(`已导入 ${r.items.length} 张图片`);
+      const docs = new Set(r.items.map((p) => p.doc?.id).filter(Boolean)).size;
+      const pics = r.items.filter((p) => !p.doc).length;
+      if (docs) say(`已导入 ${[pics && `${pics} 张图片`, `${docs} 个 PDF（${r.items.length - pics} 页）`].filter(Boolean).join("、")}`);
+      else if (r.items.length > 1) say(`已导入 ${r.items.length} 张图片`);
       else if (append) say(`已添加：${r.items[0].name}`);
     },
     [engine, say],
@@ -195,6 +239,25 @@ export default function App() {
       applyLoaded(r, append);
     },
     [engine, applyLoaded],
+  );
+
+  const unlock = useCallback(
+    async (password: string) => {
+      if (!engine || !locked) return;
+      const [path, ...rest] = locked.paths;
+      try {
+        const items = await loadPdf(engine.renderer, path, password);
+        applyLoaded({ items, failed: [] }, locked.append);
+        setLocked(rest.length ? { paths: rest, append: true } : null);
+      } catch (err) {
+        if (err instanceof PdfPasswordError) setLocked({ ...locked, error: "密码不正确，请重新输入" });
+        else {
+          say(`无法打开：${String(err)}`);
+          setLocked(rest.length ? { ...locked, paths: rest, error: undefined } : null);
+        }
+      }
+    },
+    [engine, locked, applyLoaded, say],
   );
 
   /** New images from a drop: ask append/replace when something is already open (like the Mac app). */
@@ -224,7 +287,7 @@ export default function App() {
       return;
     }
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ multiple: true, title: "打开图片", filters: [{ name: "图片", extensions: IMAGE_EXTENSIONS }] });
+    const picked = await open({ multiple: true, title: "打开图片或 PDF", filters: [{ name: "图片或 PDF", extensions: OPEN_EXTENSIONS }] });
     if (picked) void load({ kind: "paths", paths: Array.isArray(picked) ? picked : [picked] }, false);
   }, [engine, load]);
 
@@ -243,26 +306,94 @@ export default function App() {
   }, [images, engine]);
 
   // Like the Mac app: warn before throwing away edits that were never exported.
-  const unsaved = images.filter((p) => hasEdits(p) && !p.exported).length;
+  const unsaved = entries.filter((e) => images.slice(e.start, e.end).some((p) => hasEdits(p) && !p.exported)).length;
   const closeToHome = useCallback(() => {
     if (unsaved > 0) setConfirmHome(true);
     else closeAll();
   }, [unsaved, closeAll]);
 
-  const removeAt = useCallback(
-    (i: number) => {
-      setImages((prev) => {
-        const gone = prev[i];
-        if (gone && engine) releaseItem(engine.renderer, gone);
-        const next = prev.filter((_, j) => j !== i);
-        setCurrent((c) => Math.max(0, Math.min(c > i ? c - 1 : c, next.length - 1)));
-        return next;
-      });
+  /** Remove list items [start, end): an image, a PDF page, or a whole PDF. */
+  const removeRange = useCallback(
+    (start: number, end = start + 1) => {
+      const prev = imagesRef.current;
+      if (engine) prev.slice(start, end).forEach((p) => releaseItem(engine.renderer, p));
+      const next = prev.filter((_, j) => j < start || j >= end);
+      setImages(next);
+      setCurrent((c) => Math.max(0, Math.min(c >= end ? c - (end - start) : c >= start ? start : c, next.length - 1)));
     },
     [engine],
   );
 
   const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
+  /** Dock tile: a PDF reopens at the page last shown. */
+  const lastPage = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (item?.doc) lastPage.current.set(item.doc.id, item.id);
+  }, [item]);
+  const selectEntry = useCallback(
+    (ei: number) => {
+      const e = entries[ei];
+      if (!e) return;
+      const id = e.docId && lastPage.current.get(e.docId);
+      const at = id ? images.findIndex((p) => p.id === id) : -1;
+      setCurrent(at >= e.start && at < e.end ? at : e.start);
+    },
+    [entries, images],
+  );
+  const goToPage = useCallback((i: number) => entry && select(entry.start + Math.max(0, Math.min(i, entry.end - entry.start - 1))), [entry, select]);
+
+  // ---- PDF pages: render the page on screen and its neighbours; free the rest ----
+  const rendering = useRef(new Set<string>());
+  useEffect(() => {
+    if (!engine || !item?.doc) return;
+    for (const p of [images[curIndex], images[curIndex + 1], images[curIndex - 1]]) {
+      if (!p?.doc || p.tex || rendering.current.has(p.id)) continue;
+      rendering.current.add(p.id);
+      pageTexture(engine.renderer, p)
+        .then((tex) => {
+          if (!imagesRef.current.some((q) => q.id === p.id && !q.tex)) return engine.renderer.deleteTexture(tex);
+          setImages((prev) => prev.map((q) => (q.id === p.id ? { ...q, tex } : q)));
+        })
+        .catch((err) => say(String(err)))
+        .finally(() => rendering.current.delete(p.id));
+    }
+  }, [engine, images, curIndex, item, say]);
+  useEffect(() => {
+    if (!engine) return;
+    const kept = images.map((p, i) => ({ p, i })).filter(({ p, i }) => p.doc && p.tex && Math.abs(i - curIndex) > 1);
+    if (kept.length <= 3) return;
+    const drop = kept.sort((a, b) => Math.abs(b.i - curIndex) - Math.abs(a.i - curIndex)).slice(0, kept.length - 3);
+    drop.forEach(({ p }) => engine.renderer.deleteTexture(p.tex!));
+    const ids = new Set(drop.map(({ p }) => p.id));
+    setImages((prev) => prev.map((p) => (ids.has(p.id) ? { ...p, tex: null } : p)));
+  }, [engine, images, curIndex]);
+  // A PDF with no pages left in the list: close it.
+  const openDocs = useRef(new Map<string, number>());
+  useEffect(() => {
+    const live = new Set(images.map((p) => p.doc?.id));
+    images.forEach((p) => p.doc && openDocs.current.set(p.doc.id, p.doc.pdf));
+    for (const [id, pdf] of openDocs.current)
+      if (!live.has(id)) {
+        closePdf(pdf);
+        releaseDoc(id);
+        openDocs.current.delete(id);
+      }
+  }, [images]);
+
+  /** Run `f` with the item's pixels on the GPU, rendering a PDF page just for it when needed. */
+  const withTex = useCallback(
+    async <T,>(p: ImageItem, f: (q: ImageItem & { tex: WebGLTexture }) => Promise<T>): Promise<T> => {
+      const live = imagesRef.current.find((q) => q.id === p.id) ?? p;
+      if (live.tex) return f(live as ImageItem & { tex: WebGLTexture });
+      const tex = await pageTexture(engine!.renderer, live);
+      try {
+        return await f({ ...live, tex });
+      } finally {
+        engine!.renderer.deleteTexture(tex);
+      }
+    },
+    [engine],
+  );
   useEffect(() => {
     setCropping(null);
     setSuggest(null);
@@ -314,20 +445,20 @@ export default function App() {
   // ---- 自动识别: find sensitive text and codes, let the user pick, then mask them in one step ----
   const autoDetect = useCallback(async () => {
     const c = compositor.current;
-    if (!item || !c || detecting) return;
+    if (!item?.tex || !c || busy) return;
     setComparing(false);
     setCropping(null);
-    setDetecting(true);
+    setBusy("正在识别敏感信息…");
     try {
-      const list = await findSensitive(c, item);
+      const list = await findSensitive(c, item as ImageItem & { tex: WebGLTexture });
       if (list.length) setSuggest({ itemId: item.id, list, off: new Set() });
       else say("没有找到手机号、地址、证件号等敏感信息");
     } catch (err) {
       say(`识别失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setDetecting(false);
+      setBusy(null);
     }
-  }, [item, detecting, say]);
+  }, [item, busy, say]);
   const cancelSuggest = useCallback(() => setSuggest(null), []);
   const toggleSuggest = useCallback(
     (ids: number[], on: boolean) =>
@@ -339,19 +470,48 @@ export default function App() {
       }),
     [],
   );
-  const applySuggest = useCallback(() => {
-    if (!suggest || !item || suggest.itemId !== item.id) return;
+  /** For a PDF: also find and mask the other pages (kinds switched off here are skipped there). */
+  const [wholeDoc, setWholeDoc] = useState(true);
+  const applySuggest = useCallback(async () => {
+    const c = compositor.current;
+    if (!suggest || !item || !c || suggest.itemId !== item.id) return;
     const group = Date.now();
     const add = suggest.list.filter((s) => !suggest.off.has(s.id)).map((s) => suggestionStroke(s, item, effect, granularity, group));
     setSuggest(null);
-    if (!add.length) return;
-    commitStrokes([...item.strokes, ...add]);
-    say(`已打码 ${add.length} 处，撤销一次即可全部还原`);
-  }, [suggest, item, effect, granularity, commitStrokes, say]);
+    const others = item.doc && wholeDoc && entry ? images.slice(entry.start, entry.end).filter((p) => p.id !== item.id) : [];
+    if (!others.length) {
+      if (!add.length) return;
+      commitStrokes([...item.strokes, ...add]);
+      say(`已打码 ${add.length} 处，撤销一次即可全部还原`);
+      return;
+    }
+    const skipped = new Set(suggest.list.map((s) => s.kind).filter((k) => suggest.list.every((s) => s.kind !== k || suggest.off.has(s.id))));
+    const added = new Map<string, ReturnType<typeof suggestionStroke>[]>();
+    if (add.length) added.set(item.id, add);
+    cancelBusy.current = false;
+    let done = 0;
+    try {
+      for (const p of others) {
+        if (cancelBusy.current) break;
+        setBusy(`正在识别其余页面 ${++done}/${others.length}…（Esc 停止）`);
+        const found = await withTex(p, (q) => findSensitive(c, q));
+        const strokes = found.filter((s) => !skipped.has(s.kind)).map((s) => suggestionStroke(s, p, effect, granularity, group));
+        if (strokes.length) added.set(p.id, strokes);
+      }
+    } catch (err) {
+      say(`识别失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+    setImages((prev) => prev.map((p) => (added.has(p.id) ? { ...p, strokes: [...p.strokes, ...added.get(p.id)!], redo: [], exported: false } : p)));
+    const total = [...added.values()].reduce((n, l) => n + l.length, 0);
+    const stopped = cancelBusy.current ? `已停止（识别了 ${done}/${others.length} 页），` : "";
+    say(total ? `${stopped}在 ${added.size} 页中打码 ${total} 处，可以逐页检查` : `${stopped}其余页面没有找到敏感信息`);
+  }, [suggest, item, effect, granularity, commitStrokes, say, wholeDoc, entry, images, withTex]);
 
   // ---- crop & rotate (beginCrop / applyCrop / cancelCrop / rotateClockwiseInCrop) ----
   const beginCrop = useCallback(() => {
-    if (!item) return;
+    if (!item?.tex) return;
     setComparing(false);
     setSuggest(null);
     setCropping({ rot: item.rotation, draft: item.crop, preset: "free" });
@@ -380,7 +540,7 @@ export default function App() {
   /** EXIF of the source file, when the user keeps metadata and the image came from disk. */
   const sourceExif = useCallback(
     async (p: ImageItem) => {
-      if (stripExif || !p.path || !inTauri) return null;
+      if (stripExif || !p.path || p.doc || !inTauri) return null;
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         return extractExif(new Uint8Array(await invoke<ArrayBuffer>("read_image", { path: p.path })));
@@ -395,92 +555,128 @@ export default function App() {
     const c = compositor.current;
     if (!item || !c) return;
     try {
-      const bytes = await renderAndEncode(c, item, "png");
+      const bytes = await withTex(item, (q) => renderAndEncode(c, q, "png"));
       await navigator.clipboard.write([new ClipboardItem({ "image/png": new Blob([bytes as BlobPart], { type: "image/png" }) })]);
       say("已复制打码结果");
     } catch (err) {
       say(`复制失败：${String(err)}`);
     }
-  }, [item, say]);
+  }, [item, say, withTex]);
 
   // ---- export (exportImage / batchExportModified) ----
-  const [busy, setBusy] = useState(false);
+  /** Encode a PDF's pages (in list order) into one image-only PDF at `path`. */
+  const exportDoc = useCallback(
+    async (c: MaskCompositor, pages: ImageItem[], path: string, label: string) => {
+      const out: { jpeg: Uint8Array; w: number; h: number; ptPerPx: number }[] = [];
+      for (const [k, p] of pages.entries()) {
+        setBusy(`${label} ${k + 1}/${pages.length} 页…`);
+        const jpeg = await withTex(p, (q) => renderAndEncode(c, q, "jpeg"));
+        const [w, h] = outputSize(p);
+        out.push({ jpeg, w, h, ptPerPx: p.doc!.ptPerPx });
+      }
+      setBusy(`${label}写入文件…`);
+      await writePdf(path, out);
+    },
+    [withTex],
+  );
+
+  /** Ctrl+S: an image, or a PDF page — saved as the whole PDF, or just this page as a picture. */
   const exportCurrent = useCallback(async () => {
     const c = compositor.current;
     if (!item || !c || busy) return;
+    const pages = item.doc && entry ? images.slice(entry.start, entry.end) : [item];
     const fmt = lastFormat();
     let format = fmt;
     let path: string | null = null;
+    let asPdf = !!item.doc;
     if (inTauri) {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const dir = lastDir(item);
-      const name = `${exportBaseName(item)}.${extOf(fmt)}`;
-      const png = { name: "PNG 图片（无损）", extensions: ["png"] };
-      const jpg = { name: "JPEG 图片（较小体积）", extensions: ["jpg", "jpeg"] };
-      path = await save({ title: "导出图片", defaultPath: dir ? `${dir}\\${name}` : name, filters: fmt === "jpeg" ? [jpg, png] : [png, jpg] });
+      const name = `${exportBaseName(item)}.${item.doc ? "pdf" : extOf(fmt)}`;
+      const png = { name: item.doc ? "PNG 图片（仅当前页）" : "PNG 图片（无损）", extensions: ["png"] };
+      const jpg = { name: item.doc ? "JPEG 图片（仅当前页）" : "JPEG 图片（较小体积）", extensions: ["jpg", "jpeg"] };
+      const pdf = { name: `PDF 文档（全部 ${pages.length} 页，打码内容无法还原）`, extensions: ["pdf"] };
+      const filters = item.doc ? [pdf, png, jpg] : fmt === "jpeg" ? [jpg, png] : [png, jpg];
+      path = await save({ title: item.doc ? "导出 PDF" : "导出图片", defaultPath: dir ? `${dir}\\${name}` : name, filters });
       if (!path) return;
-      format = formatOfPath(path);
-      rememberFormat(format);
+      asPdf = /\.pdf$/i.test(path);
       rememberDir(dirOf(path));
-    }
-    setBusy(true);
+      if (!asPdf) {
+        format = formatOfPath(path);
+        rememberFormat(format);
+      }
+    } else if (item.doc) return say("PDF 需要在 Windows 版中导出");
+    setBusy("正在导出…");
     try {
-      const bytes = await renderAndEncode(c, item, format, await sourceExif(item));
-      if (path) await writeFile(path, bytes);
-      else download(bytes, `${exportBaseName(item)}.${extOf(format)}`, format);
+      if (asPdf) await exportDoc(c, pages, path!, "正在导出");
+      else {
+        const bytes = await withTex(item, async (q) => renderAndEncode(c, q, format, await sourceExif(item)));
+        if (path) await writeFile(path, bytes);
+        else download(bytes, `${exportBaseName(item)}.${extOf(format)}`, format);
+      }
     } catch (err) {
       say(`导出失败：${String(err)}`);
       return;
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
-    const id = item.id;
-    const after = images.map((p) => (p.id === id ? { ...p, exported: true } : p));
+    const ids = new Set((asPdf ? pages : [item]).map((p) => p.id));
+    const after = images.map((p) => (ids.has(p.id) ? { ...p, exported: true } : p));
     setImages(after);
-    if (after.length > 1) {
-      const n = after.length;
-      const next = [...Array(n - 1)].map((_, k) => (current + 1 + k) % n).find((i) => !after[i].exported);
-      if (next != null) {
-        setCurrent(next);
-        say(`已导出，已切换至下一张 (${next + 1}/${n})`);
-      } else say("已导出（本批图片已全部完成）");
-    } else say("已导出图片");
-  }, [item, busy, images, current, say, sourceExif]);
+    if (!asPdf && item.doc) return say(`已导出第 ${curIndex - entry!.start + 1} 页`);
+    // Then on to the next entry with something not exported yet.
+    const n = entries.length;
+    if (n > 1) {
+      const next = [...Array(n - 1)].map((_, k) => entries[(entryIndex + 1 + k) % n]).find((e) => after.slice(e.start, e.end).some((p) => !p.exported));
+      if (next) {
+        setCurrent(next.start);
+        say(`已导出，已切换至下一个 (${entries.indexOf(next) + 1}/${n})`);
+      } else say("已导出（本批已全部完成）");
+    } else say(asPdf ? `已导出 PDF（${pages.length} 页）` : "已导出图片");
+  }, [item, busy, images, entries, entry, entryIndex, curIndex, say, sourceExif, withTex, exportDoc]);
 
+  /** Everything edited: images as image files, each edited PDF as one PDF (all its pages). */
   const exportBatch = useCallback(async () => {
     const c = compositor.current;
     if (!c || busy) return;
-    const todo = images.filter(hasEdits);
+    const todo = entries.map((e) => images.slice(e.start, e.end)).filter((ps) => ps.some(hasEdits));
     if (!todo.length) {
       say("当前没有已打码或编辑过的图片");
       return;
     }
+    const docs = todo.filter((ps) => ps[0].doc).length;
+    const pics = todo.length - docs;
+    const what = [pics && `${pics} 张图片`, docs && `${docs} 个 PDF`].filter(Boolean).join("、");
     const format = lastFormat();
     let dir: string | null = null;
     if (inTauri) {
       const { open } = await import("@tauri-apps/plugin-dialog");
-      const picked = await open({ directory: true, title: `选择导出文件夹（${todo.length} 张已打码图片）`, defaultPath: lastDir(item ?? undefined) ?? undefined });
+      const picked = await open({ directory: true, title: `选择导出文件夹（${what}）`, defaultPath: lastDir(item ?? undefined) ?? undefined });
       if (!picked || Array.isArray(picked)) return;
       dir = picked;
       rememberDir(dir);
-    }
-    setBusy(true);
+    } else if (docs) return say("PDF 需要在 Windows 版中导出");
     const done = new Set<string>();
     try {
-      for (const p of todo) {
-        const bytes = await renderAndEncode(c, p, format, await sourceExif(p));
-        if (dir) await writeFile(await uniquePath(dir, exportBaseName(p), extOf(format)), bytes);
-        else download(bytes, `${exportBaseName(p)}.${extOf(format)}`, format);
-        done.add(p.id);
+      for (const [k, ps] of todo.entries()) {
+        const p = ps[0];
+        setBusy(`正在导出 ${k + 1}/${todo.length}…`);
+        if (p.doc) await exportDoc(c, ps, await uniquePath(dir!, exportBaseName(p), "pdf"), `正在导出 ${k + 1}/${todo.length}：`);
+        else {
+          const bytes = await withTex(p, async (q) => renderAndEncode(c, q, format, await sourceExif(p)));
+          if (dir) await writeFile(await uniquePath(dir, exportBaseName(p), extOf(format)), bytes);
+          else download(bytes, `${exportBaseName(p)}.${extOf(format)}`, format);
+        }
+        ps.forEach((q) => done.add(q.id));
       }
     } catch (err) {
       say(`导出中断：${String(err)}`);
     } finally {
-      setBusy(false);
+      setBusy(null);
       setImages((prev) => prev.map((p) => (done.has(p.id) ? { ...p, exported: true } : p)));
     }
-    if (done.size === todo.length) say(`已批量导出 ${done.size} 张图片`);
-  }, [images, item, busy, say, sourceExif]);
+    if (todo.every((ps) => done.has(ps[0].id))) say(`已批量导出 ${what}`);
+  }, [images, entries, item, busy, say, sourceExif, withTex, exportDoc]);
 
   // ---- drag & drop ----
   useEffect(() => {
@@ -542,7 +738,11 @@ export default function App() {
   useEffect(() => {
     if (!engine) return;
     const keydown = (e: KeyboardEvent) => {
-      if (settingsOpen || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
+      if (busy) {
+        if (e.key === "Escape") cancelBusy.current = true;
+        return;
+      }
+      if (settingsOpen || locked || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
@@ -562,6 +762,11 @@ export default function App() {
         e.preventDefault();
         return;
       }
+      if (item?.doc && (e.key === "PageDown" || e.key === "PageUp") && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        goToPage(curIndex - entry!.start + (e.key === "PageDown" ? 1 : -1));
+        return;
+      }
       if (hasImage && e.key === "\\") {
         e.preventDefault();
         setComparing(true);
@@ -578,7 +783,7 @@ export default function App() {
           autoDetect: () => void autoDetect(),
           brushSmaller: () => setBrushSize((v) => Math.max(MIN_BRUSH, v - BRUSH_STEP)),
           brushLarger: () => setBrushSize((v) => Math.min(MAX_BRUSH, v + BRUSH_STEP)),
-          removeCurrentImage: () => multi && removeAt(current),
+          removeCurrentImage: () => images.length > 1 && removeRange(curIndex),
           closeToHome,
           exportCurrent: () => void exportCurrent(),
           batchExport: () => void exportBatch(),
@@ -610,16 +815,22 @@ export default function App() {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, multi, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeAt, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
-    ? { name: item.name, ext: item.ext, dims: `${item.width} × ${item.height}`, position: multi ? `${current + 1}/${images.length}` : null }
+    ? {
+        name: item.name,
+        ext: item.ext,
+        dims: item.doc ? null : `${item.width} × ${item.height}`,
+        position: multi ? `${entryIndex + 1}/${entries.length}` : null,
+        page: item.doc && entry ? { index: curIndex - entry.start, count: entry.end - entry.start } : undefined,
+      }
     : null;
 
   return (
     <>
       <canvas ref={canvas} className="stage" aria-hidden="true" />
-      <div ref={overlay} className={settingsOpen || confirmHome || pending ? "ui modal" : "ui"}>
+      <div ref={overlay} className={settingsOpen || confirmHome || pending || locked ? "ui modal" : "ui"}>
         {glError && (
           <div className="fatal" role="alert">
             无法启动显卡渲染（WebGL2）。请更新显卡驱动或 WebView2 运行时后重试。
@@ -646,15 +857,20 @@ export default function App() {
               onRedo={redo}
               onClear={clearAll}
               onCrop={cropping ? cancelCrop : beginCrop}
-              canDetect={canDetect && !detecting}
-              detectActive={!!suggest || detecting}
+              canDetect={canDetect && !busy && !!item?.tex}
+              detectActive={!!suggest}
               onDetect={suggest ? cancelSuggest : () => void autoDetect()}
               onCompare={setComparing}
               onTheme={(t) => {
                 setTheme(t);
                 say(`外观：${THEME_TITLE[t]}`);
               }}
-              onRename={(stem) => editCurrent(() => ({ name: stem, customName: true }))}
+              onRename={(stem) => {
+                // A PDF's pages share one name.
+                const doc = item?.doc?.id;
+                setImages((prev) => prev.map((p, i) => (i === curIndex || (doc && p.doc?.id === doc) ? { ...p, name: stem, customName: true } : p)));
+              }}
+              onPage={goToPage}
             />
 
             <MaskTools
@@ -666,7 +882,7 @@ export default function App() {
               comparing={comparing}
               rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
               crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
-              disabled={!!cropping || !!suggest}
+              disabled={!!cropping || !!suggest || !item?.tex}
               onCommit={commitStrokes}
               compositorRef={compositor}
             />
@@ -717,7 +933,10 @@ export default function App() {
                   onEffect={setEffect}
                   onToggle={toggleSuggest}
                   onCancel={cancelSuggest}
-                  onApply={applySuggest}
+                  onApply={() => void applySuggest()}
+                  docPages={item?.doc && entry ? entry.end - entry.start : 0}
+                  wholeDoc={wholeDoc}
+                  onWholeDoc={setWholeDoc}
                 />
               )}
               {hasImage && !cropping && !suggest && (
@@ -734,13 +953,13 @@ export default function App() {
               )}
               {multi && !cropping && (
                 <Filmstrip
-                  images={images}
-                  current={current}
+                  entries={dockEntries}
+                  current={entryIndex}
                   collapsed={zoomedIn && dockCollapsed}
                   collapsible={zoomedIn}
                   onCollapse={setDockCollapsed}
-                  onSelect={select}
-                  onRemove={removeAt}
+                  onSelect={selectEntry}
+                  onRemove={(ei) => entries[ei] && removeRange(entries[ei].start, entries[ei].end)}
                   onAdd={openImages}
                 />
               )}
@@ -748,7 +967,7 @@ export default function App() {
 
             {confirmHome && (
               <ConfirmDialog
-                title={`还有 ${unsaved} 张已编辑图片未导出`}
+                title={`还有 ${unsaved} 个已编辑的图片或 PDF 未导出`}
                 message="返回主界面后，未导出的打码修改将会丢失。"
                 confirmLabel="仍然返回"
                 danger
@@ -756,10 +975,23 @@ export default function App() {
                 onCancel={() => setConfirmHome(false)}
               />
             )}
-            {(busy || detecting) && (
+            {busy && (
               <div className="busy" aria-live="polite">
-                {detecting ? "正在识别敏感信息…" : "正在导出…"}
+                {busy}
               </div>
+            )}
+            {item && !item.tex && !busy && (
+              <div className="busy" aria-live="polite">
+                正在加载第 {curIndex - (entry?.start ?? 0) + 1} 页…
+              </div>
+            )}
+            {locked && (
+              <PasswordDialog
+                name={locked.paths[0].split(/[\\/]/).pop()!}
+                error={locked.error}
+                onSubmit={(pw) => void unlock(pw)}
+                onCancel={() => setLocked(locked.paths.length > 1 ? { ...locked, paths: locked.paths.slice(1), error: undefined } : null)}
+              />
             )}
             {settingsOpen && <SettingsDialog shortcuts={shortcuts} stripExif={stripExif} onStripExif={setStripExif} onClose={() => setSettingsOpen(false)} />}
 

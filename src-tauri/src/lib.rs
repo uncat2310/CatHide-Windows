@@ -3,8 +3,13 @@ use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::Manager;
 
 pub mod detect;
+pub mod pdf;
 
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
+
+fn is_pdf(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
 
 fn is_image(path: &Path) -> bool {
     path.extension()
@@ -27,7 +32,7 @@ fn read_image(path: String) -> Result<Response, String> {
         .map_err(|e| format!("读取 {} 失败：{e}", p.display()))
 }
 
-/// Expands dropped folders into the image files directly inside them, sorted by name.
+/// Expands dropped folders into the image and PDF files directly inside them, sorted by name.
 #[tauri::command]
 fn expand_image_paths(paths: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -38,13 +43,13 @@ fn expand_image_paths(paths: Vec<String>) -> Vec<String> {
                 let mut files: Vec<String> = entries
                     .filter_map(|e| e.ok())
                     .map(|e| e.path())
-                    .filter(|f| f.is_file() && is_image(f))
+                    .filter(|f| f.is_file() && (is_image(f) || is_pdf(f)))
                     .filter_map(|f| f.to_str().map(String::from))
                     .collect();
                 files.sort();
                 out.extend(files);
             }
-        } else if is_image(p) {
+        } else if is_image(p) || is_pdf(p) {
             out.push(raw);
         }
     }
@@ -120,6 +125,63 @@ async fn detect_image(request: Request<'_>) -> Result<detect::Detection, String>
     tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h)).await.map_err(|e| e.to_string())
 }
 
+/// Opens a PDF the user chose; `"PASSWORD"` as the error means it needs a (different) password.
+#[tauri::command]
+async fn pdf_open(path: String, password: Option<String>) -> Result<pdf::Opened, String> {
+    if !is_pdf(Path::new(&path)) {
+        return Err("不是 PDF 文件".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || pdf::open(&path, password.as_deref())).await.map_err(|e| e.to_string())?
+}
+
+/// One page rendered to an image file of exactly `width` × `height` pixels.
+#[tauri::command]
+async fn pdf_render(id: u32, index: u32, width: u32, height: u32) -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || pdf::render(id, index, width, height))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Response::new)
+}
+
+#[tauri::command]
+fn pdf_close(id: u32) {
+    pdf::close(id);
+}
+
+#[derive(serde::Deserialize)]
+struct PdfPageHeader {
+    len: usize,
+    w: u32,
+    h: u32,
+    pt_w: f32,
+    pt_h: f32,
+}
+
+/// Writes a PDF made of page images. Raw body: a little-endian u32 length, that many bytes of JSON
+/// describing the pages, then their JPEGs back to back. Destination: percent-encoded `x-path` header.
+#[tauri::command]
+fn write_pdf(request: Request) -> Result<(), String> {
+    let raw = request.headers().get("x-path").and_then(|v| v.to_str().ok()).ok_or("缺少保存路径")?;
+    let path = PathBuf::from(percent_decode(raw));
+    if !is_pdf(&path) {
+        return Err(format!("只能保存为 PDF 文件：{}", path.display()));
+    }
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("导出数据格式不对".into());
+    };
+    let bad = || "页面数据不完整".to_string();
+    let meta_len = u32::from_le_bytes(bytes.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+    let pages: Vec<PdfPageHeader> = serde_json::from_slice(bytes.get(4..4 + meta_len).ok_or_else(bad)?).map_err(|e| e.to_string())?;
+    let mut at = 4 + meta_len;
+    let mut out = Vec::with_capacity(pages.len());
+    for p in &pages {
+        let jpeg = bytes.get(at..at + p.len).ok_or_else(bad)?;
+        at += p.len;
+        out.push(pdf::OutPage { jpeg, px_w: p.w, px_h: p.h, pt_w: p.pt_w, pt_h: p.pt_h });
+    }
+    std::fs::write(&path, pdf::write_image_pdf(&out)).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+}
+
 /// Files passed on the command line, e.g. by Explorer's "Open with" or dropping files onto the exe.
 #[tauri::command]
 fn launch_paths() -> Vec<String> {
@@ -135,7 +197,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf])
         .setup(|app| {
             // On Windows the window starts hidden so WebView2's white page never flashes; the page
             // shows it after its first frame. Fallback in case the page never gets that far.

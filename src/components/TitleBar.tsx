@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -11,8 +11,10 @@ import { useDismiss } from "./useDismiss";
 export interface TitleInfo {
   name: string;
   ext: string;
-  dims: string;
+  dims: string | null;
   position: string | null;
+  /** A PDF page: its position in the document. */
+  page?: { index: number; count: number };
 }
 
 interface Props {
@@ -42,6 +44,8 @@ interface Props {
   onCompare: (on: boolean) => void;
   onTheme: (t: ThemeMode) => void;
   onRename: (stem: string) => void;
+  /** Go to a page of the current PDF (0-based). */
+  onPage: (index: number) => void;
 }
 
 const ICON = { size: 17, strokeWidth: 1.75 };
@@ -70,7 +74,7 @@ function MacTitleBar(p: Props) {
       {p.hasImage && p.title && (
         <div className="tb-center" data-tauri-drag-region>
           <Glass className="capsule tb-title">
-            <TitleContent info={p.title} onRename={p.onRename} />
+            <TitleContent info={p.title} onRename={p.onRename} onPage={p.onPage} />
           </Glass>
         </div>
       )}
@@ -119,7 +123,7 @@ function WinTitleBar(p: Props) {
       <div className="tb-center" data-tauri-drag-region>
         {p.hasImage && p.title && (
           <Glass className="capsule tb-title">
-            <TitleContent info={p.title} onRename={p.onRename} />
+            <TitleContent info={p.title} onRename={p.onRename} onPage={p.onPage} />
           </Glass>
         )}
       </div>
@@ -262,7 +266,7 @@ function ThemeButton(p: Props) {
 }
 
 /** File name (click to rename), position badge and pixel size. */
-function TitleContent({ info, onRename }: { info: TitleInfo; onRename: (stem: string) => void }) {
+function TitleContent({ info, onRename, onPage }: { info: TitleInfo; onRename: (stem: string) => void; onPage: (index: number) => void }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -314,7 +318,53 @@ function TitleContent({ info, onRename }: { info: TitleInfo; onRename: (stem: st
           <Pencil size={11} strokeWidth={2.2} className="pencil" />
         </button>
       )}
+      {info.page && <Pager page={info.page} onPage={onPage} />}
     </>
+  );
+}
+
+/** ‹ 3 / 120 › for PDF pages; type a number and press Enter to jump. */
+function Pager({ page, onPage }: { page: { index: number; count: number }; onPage: (index: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const cancelled = useRef(false);
+  const go = () => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      setDraft(null);
+      return;
+    }
+    const n = parseInt(draft ?? "", 10);
+    if (n >= 1 && n <= page.count) onPage(n - 1);
+    setDraft(null);
+  };
+  return (
+    <div className="pager" role="group" aria-label="PDF 页码">
+      <button onClick={() => onPage(page.index - 1)} disabled={page.index === 0} data-tip="上一页 (PageUp)" aria-label="上一页">
+        <ChevronLeft size={15} strokeWidth={2.2} />
+      </button>
+      <span className="pg">
+        <input
+          value={draft ?? String(page.index + 1)}
+          style={{ ["--digits" as string]: String(page.count).length }}
+          onFocus={(e) => (setDraft(String(page.index + 1)), e.currentTarget.select())}
+          onChange={(e) => setDraft(e.target.value.replace(/\D/g, ""))}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+            if (e.key === "Escape") {
+              cancelled.current = true;
+              e.currentTarget.blur();
+            }
+          }}
+          onBlur={go}
+          aria-label={`页码，共 ${page.count} 页`}
+          data-tip="输入页码后按 Enter 跳转"
+        />
+        / {page.count} 页
+      </span>
+      <button onClick={() => onPage(page.index + 1)} disabled={page.index >= page.count - 1} data-tip="下一页 (PageDown)" aria-label="下一页">
+        <ChevronRight size={15} strokeWidth={2.2} />
+      </button>
+    </div>
   );
 }
 

@@ -87,7 +87,19 @@ export function SuggestionLayer(p: { state: SuggestState; item: ImageItem; effec
 const EFFECTS: readonly SegmentOption<Effect>[] = (["blur", "mosaic", "solid"] as Effect[]).map((e) => ({ value: e, html: EFFECT_SHORT[e] }));
 
 /** Bottom bar while suggestions are shown: per-kind switches, the effect, cancel / apply. */
-export function SuggestPill(p: { state: SuggestState; effect: Effect; onEffect: (e: Effect) => void; onToggle: Toggle; onCancel: () => void; onApply: () => void }) {
+export function SuggestPill(p: {
+  state: SuggestState;
+  effect: Effect;
+  onEffect: (e: Effect) => void;
+  onToggle: Toggle;
+  onCancel: () => void;
+  onApply: () => void;
+  /** Pages of the PDF this page belongs to (0: an image). */
+  docPages: number;
+  wholeDoc: boolean;
+  onWholeDoc: (on: boolean) => void;
+}) {
+  const all = p.docPages > 1 && p.wholeDoc;
   const { list, off } = p.state;
   const picked = list.length - list.filter((s) => off.has(s.id)).length;
   const kinds = KIND_ORDER.filter((k) => list.some((s) => s.kind === k));
@@ -108,14 +120,28 @@ export function SuggestPill(p: { state: SuggestState; effect: Effect; onEffect: 
           );
         })}
       </div>
+      {p.docPages > 1 && (
+        <>
+          <Divider />
+          <button
+            className={p.wholeDoc ? "chip whole on" : "chip whole"}
+            onClick={() => p.onWholeDoc(!p.wholeDoc)}
+            aria-pressed={p.wholeDoc}
+            data-tip={p.wholeDoc ? `其余 ${p.docPages - 1} 页也会自动识别并打码（关掉的类别除外），之后可以逐页检查` : "只打码当前页"}
+          >
+            {p.wholeDoc && <Check size={12} strokeWidth={2.6} />}
+            全部 {p.docPages} 页
+          </button>
+        </>
+      )}
       <Divider />
       <SegmentedControl options={EFFECTS} value={p.effect} onChange={p.onEffect} ariaLabel="打码效果" title="打码效果" width={150} />
       <Divider />
       <button className="pill-btn muted" onClick={p.onCancel} data-tip="取消 (Esc)">
         取消
       </button>
-      <button className="pill-btn primary" onClick={p.onApply} disabled={!picked} data-tip="应用 (Enter)">
-        {picked ? `打码 ${picked} 处` : "未选择"}
+      <button className="pill-btn primary" onClick={p.onApply} disabled={!picked && !all} data-tip="应用 (Enter)">
+        {all ? (picked ? `打码本页 ${picked} 处及其余页` : "打码其余页") : picked ? `打码 ${picked} 处` : "未选择"}
       </button>
     </Glass>
   );

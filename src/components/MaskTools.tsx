@@ -49,16 +49,18 @@ export function MaskTools(p: Props) {
   const show = () => {
     const { item, comparing } = latest.current;
     const c = p.compositorRef.current;
-    if (!item || !c) return;
+    if (!item?.tex || !c) return;
     engine.setSceneTexture(comparing ? item.tex : (c.display ?? item.tex));
   };
 
-  // Switching image: rebuild the working copy and refit.
+  // Switching image: rebuild the working copy and refit. A PDF page that is still rendering keeps
+  // the previous page on screen until its texture arrives.
   useEffect(() => {
     const c = p.compositorRef.current;
     const item = p.item;
     if (!c) return;
-    if (!item) {
+    if (item && !item.tex) return;
+    if (!item?.tex) {
       c.setSource(null, 1, 1, 1, 1);
       engine.setImage(null);
       shown.current = { id: null, strokes: null };
@@ -69,7 +71,7 @@ export function MaskTools(p: Props) {
     shown.current = { id: item.id, strokes: item.strokes };
     engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight, rot: p.rot, crop: p.crop });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine, p.item?.id]);
+  }, [engine, p.item?.id, !!p.item?.tex]);
 
   // Undo / redo / clear (and the commit that just happened).
   useEffect(() => {
@@ -87,7 +89,7 @@ export function MaskTools(p: Props) {
 
   // Rotation / crop changed (applied, or entering / leaving crop mode): refit.
   useEffect(() => {
-    if (p.item) engine.setTransform(p.rot, p.crop);
+    if (p.item?.tex && shown.current.id === p.item.id) engine.setTransform(p.rot, p.crop);
   }, [engine, p.item, p.rot, p.crop]);
 
   // Pointer → strokes.

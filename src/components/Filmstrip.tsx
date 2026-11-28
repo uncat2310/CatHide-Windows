@@ -2,12 +2,22 @@ import { ChevronDown, Images, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DockController } from "../controls/dock";
 import { useEngine } from "../engine/EngineContext";
-import type { ImageItem } from "../lib/images";
+
+/** One tile: an image, or a whole PDF (its pages are browsed from the title bar). */
+export interface DockEntry {
+  key: string;
+  thumb: string;
+  label: string;
+  /** Page count for a PDF. */
+  pages?: number;
+  edited: boolean;
+  exported: boolean;
+}
 import { Glass } from "./Glass";
 import { ContextMenu } from "./ContextMenu";
 
 interface Props {
-  images: ImageItem[];
+  entries: DockEntry[];
   current: number;
   /** Zoomed in past fit and not expanded: show only a "1/5" capsule. */
   collapsed: boolean;
@@ -27,10 +37,10 @@ export function Filmstrip(p: Props) {
   if (p.collapsed) {
     return (
       <Glass className="dock-pill" key="pill">
-        <button onClick={() => p.onCollapse(false)} data-tip="点击展开图片栏" aria-label={`展开图片栏，当前第 ${p.current + 1} 张，共 ${p.images.length} 张`}>
+        <button onClick={() => p.onCollapse(false)} data-tip="点击展开图片栏" aria-label={`展开图片栏，当前第 ${p.current + 1} 个，共 ${p.entries.length} 个`}>
           <Images size={14} strokeWidth={2} />
           <span>
-            {p.current + 1}/{p.images.length}
+            {p.current + 1}/{p.entries.length}
           </span>
         </button>
       </Glass>
@@ -59,7 +69,7 @@ function Dock(p: Props) {
 
   // Shrink thumbnails when there are many, so the Dock never runs off-screen.
   const avail = Math.min(window.innerWidth - 32, 960) - 20 - 52;
-  const tw = Math.max(30, Math.min(64, Math.floor(avail / Math.max(1, p.images.length)) - 8));
+  const tw = Math.max(30, Math.min(64, Math.floor(avail / Math.max(1, p.entries.length)) - 8));
   const extraWidth = useCallback(() => ctl.current?.extraWidth ?? 0, []);
 
   return (
@@ -67,25 +77,27 @@ function Dock(p: Props) {
       <Glass className="dock pop" radius={22} frost={0.12} extraWidth={extraWidth}>
         <div className="dock-row" ref={area}>
           <div className="dock-thumbs" ref={strip} style={{ ["--tw" as string]: `${tw}px` }} role="listbox" aria-label="图片列表">
-            {p.images.map((img, i) => (
+            {p.entries.map((en, i) => (
               <button
-                key={img.id}
-                className={["th", i === p.current && "on", img.exported ? "exported" : img.strokes.length > 0 && "edited"].filter(Boolean).join(" ")}
+                key={en.key}
+                className={["th", en.pages && "doc", i === p.current && "on", en.exported ? "exported" : en.edited && "edited"].filter(Boolean).join(" ")}
                 data-dock-item
                 data-index={i}
-                data-label={`${img.name}${img.ext ? "." + img.ext : ""}`}
-                style={{ backgroundImage: `url(${img.thumb})` }}
+                data-label={en.pages ? `${en.label}（${en.pages} 页）` : en.label}
+                style={{ backgroundImage: `url(${en.thumb})` }}
                 role="option"
                 aria-selected={i === p.current}
-                aria-label={img.name}
+                aria-label={en.pages ? `${en.label}，PDF，${en.pages} 页` : en.label}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setCtx({ i, x: e.clientX, y: e.clientY });
                 }}
-              />
+              >
+                {en.pages && <span className="pages">{en.pages} 页</span>}
+              </button>
             ))}
           </div>
-          <button className="addt" onClick={p.onAdd} aria-label="添加图片" data-tip="添加图片">
+          <button className="addt" onClick={p.onAdd} aria-label="添加图片或 PDF" data-tip="添加图片或 PDF">
             <Plus size={18} strokeWidth={2} />
           </button>
           {p.collapsible && (
@@ -107,7 +119,7 @@ function Dock(p: Props) {
             }}
           >
             <Trash2 size={14} strokeWidth={2} />
-            <span>从列表移除</span>
+            <span>{p.entries[ctx.i]?.pages ? "移除整个 PDF" : "从列表移除"}</span>
           </button>
         </ContextMenu>
       )}
