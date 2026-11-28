@@ -15,8 +15,13 @@ export interface ImageItem {
   /** Original pixel size (the texture may be downscaled to fit the GPU). */
   width: number;
   height: number;
-  /** GPU copy at texWidth × texHeight; null for a PDF page that isn't rendered right now. */
+  /**
+   * GPU copy at texWidth × texHeight, or null when not loaded: only the image on screen and its
+   * neighbours are kept on the GPU (itemTexture loads it again from `source` or the PDF).
+   */
   tex: WebGLTexture | null;
+  /** The encoded file (a few MB at most), to decode again when needed. Not set for PDF pages. */
+  source?: Blob;
   texWidth: number;
   texHeight: number;
   thumb: string;
@@ -93,14 +98,15 @@ export async function pageThumb(item: ImageItem): Promise<string> {
   }
 }
 
-/** Render a PDF page into a new texture (the caller owns it). */
-export async function pageTexture(renderer: GlassRenderer, item: ImageItem): Promise<WebGLTexture> {
-  if (!item.doc) throw new Error("not a PDF page");
-  const bmp = await renderPage(item.doc.pdf, item.doc.page, item.texWidth, item.texHeight);
+/** Decode an image (or render a PDF page) into a new texture; the caller owns it. */
+export async function itemTexture(renderer: GlassRenderer, item: ImageItem): Promise<WebGLTexture> {
+  const bmp = item.doc
+    ? await renderPage(item.doc.pdf, item.doc.page, item.texWidth, item.texHeight)
+    : shrinkToFit(await createImageBitmap(item.source!, { imageOrientation: "from-image" }), renderer.maxTextureSize);
   try {
     return renderer.createImageTexture(bmp);
   } finally {
-    bmp.close();
+    if ("close" in bmp) bmp.close();
   }
 }
 
@@ -113,20 +119,28 @@ function splitName(file: string) {
   return dot > 0 ? { name: file.slice(0, dot), ext: file.slice(dot + 1).toLowerCase() } : { name: file, ext: "" };
 }
 
+/** Decoded once for its size and thumbnail; the pixels go to the GPU only when shown. */
 async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, path?: string): Promise<ImageItem> {
   const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
   const { width, height } = bmp;
-  const src = shrinkToFit(bmp, renderer.maxTextureSize);
+  const s = Math.min(1, renderer.maxTextureSize / Math.max(width, height));
+  let thumb: string;
+  try {
+    thumb = await thumbnail(bmp);
+  } finally {
+    bmp.close();
+  }
   return {
     id: `img-${++seq}`,
     ...splitName(fileName),
     path,
     width,
     height,
-    tex: renderer.createImageTexture(src),
-    texWidth: src.width,
-    texHeight: src.height,
-    thumb: await thumbnail(src),
+    tex: null,
+    source: blob,
+    texWidth: s === 1 ? width : Math.round(width * s),
+    texHeight: s === 1 ? height : Math.round(height * s),
+    thumb,
     strokes: [],
     redo: [],
     exported: false,

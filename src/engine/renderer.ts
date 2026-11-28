@@ -17,7 +17,9 @@ export class GlassRenderer {
   readonly gl: WebGL2RenderingContext;
   readonly maxTextureSize: number;
   private progs: Record<"scene" | "blur" | "glass" | "lens", Program>;
-  private targets: Record<"A" | "B" | "C" | "D", Target> | null = null;
+  private targets: { A: Target; B: Target; C: Target } | null = null;
+  /** Glass output for the lens pass; only allocated while a lens is showing. */
+  private lensSrc: Target | null = null;
   private dpr = 1;
   private rects = new Float32Array(MAX_SHAPES * 4);
   private rx = new Float32Array(MAX_SHAPES * 4);
@@ -52,9 +54,11 @@ export class GlassRenderer {
     this.canvas.width = W;
     this.canvas.height = H;
     if (this.targets) Object.values(this.targets).forEach((t) => freeTarget(gl, t));
+    freeTarget(gl, this.lensSrc);
+    this.lensSrc = null;
     const hw = Math.max(1, W >> 1);
     const hh = Math.max(1, H >> 1);
-    this.targets = { A: makeTarget(gl, W, H), B: makeTarget(gl, hw, hh), C: makeTarget(gl, hw, hh), D: makeTarget(gl, W, H) };
+    this.targets = { A: makeTarget(gl, W, H), B: makeTarget(gl, hw, hh), C: makeTarget(gl, hw, hh) };
   }
 
   /** Upload a decoded image as a mipmapped texture. */
@@ -121,8 +125,14 @@ export class GlassRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
-    // 3. glass panels → D
-    u = this.use(T.D, this.progs.glass);
+    // 3. glass panels → screen, or → lensSrc when a lens needs the result as its input
+    const lenses = f.lenses.slice(0, MAX_LENSES);
+    if (lenses.length) this.lensSrc ??= makeTarget(gl, W, H);
+    else if (this.lensSrc) {
+      freeTarget(gl, this.lensSrc);
+      this.lensSrc = null;
+    }
+    u = this.use(this.lensSrc, this.progs.glass);
     gl.uniform2f(u.uRes, W, H);
     this.bind(0, T.A.t, u.uSharp);
     this.bind(1, T.C.t, u.uBlur);
@@ -150,10 +160,10 @@ export class GlassRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // 4. lenses → screen
+    if (!this.lensSrc) return;
     u = this.use(null, this.progs.lens);
     gl.uniform2f(u.uRes, W, H);
-    this.bind(0, T.D.t, u.uSrc);
-    const lenses = f.lenses.slice(0, MAX_LENSES);
+    this.bind(0, this.lensSrc.t, u.uSrc);
     this.lr.fill(0);
     this.lp.fill(0);
     lenses.forEach((L, i) => {

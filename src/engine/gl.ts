@@ -37,11 +37,11 @@ export function linkProgram(gl: WebGL2RenderingContext, vs: WebGLShader, fsSourc
   return { p, u };
 }
 
-/** Empty RGBA8 texture, linear filtering, clamped edges. */
-export function makeTexture(gl: WebGL2RenderingContext, w: number, h: number) {
+/** Empty RGBA8 (or single-channel R8) texture, linear filtering, clamped edges. */
+export function makeTexture(gl: WebGL2RenderingContext, w: number, h: number, red = false) {
   const t = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, t);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texImage2D(gl.TEXTURE_2D, 0, red ? gl.R8 : gl.RGBA8, w, h, 0, red ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, null);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -49,8 +49,8 @@ export function makeTexture(gl: WebGL2RenderingContext, w: number, h: number) {
   return t;
 }
 
-export function makeTarget(gl: WebGL2RenderingContext, w: number, h: number): Target {
-  const t = makeTexture(gl, w, h);
+export function makeTarget(gl: WebGL2RenderingContext, w: number, h: number, red = false): Target {
+  const t = makeTexture(gl, w, h, red);
   const f = gl.createFramebuffer()!;
   gl.bindFramebuffer(gl.FRAMEBUFFER, f);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);

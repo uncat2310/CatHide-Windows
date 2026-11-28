@@ -106,7 +106,6 @@ export class MaskCompositor {
   private h = 1;
   private base: Target | null = null;
   private live: Target | null = null;
-  private scratch: Target | null = null;
   private mask: Target | null = null;
   private effects = new Map<string, Target>();
   private hasLive = false;
@@ -145,10 +144,8 @@ export class MaskCompositor {
     const s = Math.min(1, WORK_MAX / Math.max(texW, texH));
     this.w = Math.max(1, Math.round(texW * s));
     this.h = Math.max(1, Math.round(texH * s));
+    // Only the committed result stays allocated; the working buffers come and go (memory).
     this.base = this.target(this.w, this.h);
-    this.live = this.target(this.w, this.h);
-    this.scratch = this.target(this.w, this.h);
-    this.mask = this.target(this.w, this.h);
   }
 
   /** Texture to show: the live composite while drawing, else the committed one. */
@@ -160,9 +157,13 @@ export class MaskCompositor {
   /** Re-render all committed strokes (after undo / redo / clear / switching image). */
   renderAll(strokes: Stroke[]) {
     if (!this.src || !this.base) return;
-    this.hasLive = false;
-    const out = this.composite(strokes, this.w, this.h, this.src, this.origW, this.origH, this.effects, this.base, this.scratch!, this.mask!);
-    if (out !== this.base) [this.base, this.scratch] = [out, this.base];
+    this.dropLive();
+    const scratch = this.target(this.w, this.h);
+    const mask = this.target(this.w, this.h, true);
+    const out = this.composite(strokes, this.w, this.h, this.src, this.origW, this.origH, this.effects, this.base, scratch, mask);
+    this.free(out === this.base ? scratch : this.base);
+    this.free(mask);
+    this.base = out;
     this.mip(this.base);
   }
 
@@ -170,10 +171,12 @@ export class MaskCompositor {
   renderLive(stroke: Stroke | null) {
     if (!this.src || !this.base) return;
     if (!stroke) {
-      this.hasLive = false;
+      this.dropLive();
       return;
     }
-    this.strokeRunInto(this.mask!, [stroke], this.w / this.origW);
+    this.mask ??= this.target(this.w, this.h, true);
+    this.live ??= this.target(this.w, this.h);
+    this.strokeRunInto(this.mask, [stroke], this.w / this.origW);
     this.blend(this.base, this.sourceFor(stroke, this.w, this.h, this.src, this.origW, this.origH, this.effects), this.mask!, this.live!);
     this.mip(this.live!);
     this.hasLive = true;
@@ -183,6 +186,14 @@ export class MaskCompositor {
   commitLive() {
     if (!this.hasLive) return;
     [this.base, this.live] = [this.live, this.base];
+    this.dropLive();
+  }
+
+  /** Free the in-progress stroke's buffers. */
+  private dropLive() {
+    this.free(this.live);
+    this.free(this.mask);
+    this.live = this.mask = null;
     this.hasLive = false;
   }
 
@@ -204,7 +215,7 @@ export class MaskCompositor {
     const effects = new Map<string, Target>();
     const a = this.target(texW, texH);
     const b = this.target(texW, texH);
-    const m = this.target(texW, texH);
+    const m = this.target(texW, texH, true);
     try {
       const out = this.composite(strokes, texW, texH, img.tex, img.width, img.height, effects, a, b, m);
       const px = new Uint8Array(texW * texH * 4);
@@ -340,8 +351,8 @@ export class MaskCompositor {
     bindTexture(this.gl, unit, t, loc);
   }
 
-  private target(w: number, h: number) {
-    return makeTarget(this.gl, w, h);
+  private target(w: number, h: number, red = false) {
+    return makeTarget(this.gl, w, h, red);
   }
 
   private free(t: Target | null) {
@@ -349,9 +360,9 @@ export class MaskCompositor {
   }
 
   private disposeImage() {
-    [this.base, this.live, this.scratch, this.mask, ...this.effects.values()].forEach((t) => this.free(t));
+    [this.base, this.live, this.mask, ...this.effects.values()].forEach((t) => this.free(t));
     this.effects.clear();
-    this.base = this.live = this.scratch = this.mask = null;
+    this.base = this.live = this.mask = null;
     this.hasLive = false;
   }
 }
