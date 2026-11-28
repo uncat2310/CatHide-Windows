@@ -8,7 +8,7 @@ import type { Stroke } from "./strokes";
 // 自动识别: OCR words and QR codes / barcodes come from Windows (detect.rs, all on this computer);
 // the rules below decide which of them are sensitive. Results are suggestions the user confirms.
 
-export type Kind = "phone" | "email" | "id" | "card" | "address" | "name" | "birth" | "plate" | "social" | "number" | "code";
+export type Kind = "phone" | "email" | "id" | "card" | "address" | "org" | "name" | "birth" | "plate" | "social" | "number" | "code";
 
 export const KIND_TITLE: Record<Kind, string> = {
   phone: "电话",
@@ -17,13 +17,14 @@ export const KIND_TITLE: Record<Kind, string> = {
   card: "银行卡",
   address: "地址",
   name: "姓名",
+  org: "单位",
   birth: "生日",
   plate: "车牌",
   social: "社交账号",
   number: "编号",
   code: "二维码",
 };
-export const KIND_ORDER: Kind[] = ["phone", "address", "name", "email", "id", "birth", "card", "plate", "social", "number", "code"];
+export const KIND_ORDER: Kind[] = ["phone", "address", "org", "name", "email", "id", "birth", "card", "plate", "social", "number", "code"];
 
 interface Rect {
   x: number;
@@ -198,6 +199,17 @@ const RULES: Rule[] = [
       },
     }),
   ),
+  // Family members in forms: 父亲 张建国 / 母亲 李秀英 (no colon needed).
+  {
+    kind: "name",
+    re: new RegExp(`(?:父亲|母亲|继父|继母|养父|养母|配偶|丈夫|妻子|爱人|儿子|女儿|哥哥|姐姐|弟弟|妹妹|祖父|祖母|外祖父|外祖母|爷爷|奶奶|外公|外婆|岳父|岳母|公公|婆婆)[:：]?\\s*(${CN_NAME})`, "g"),
+    group: 1,
+    check: (t) => (NOT_NAMES.has(t) ? null : t.replace(NAME_STOP, "") || null),
+  },
+  // Résumés list a referee after the school: …中学 毕业 王老五.
+  { kind: "name", re: new RegExp(`(?:毕业|肄业|结业)[.。，,、\\s]*(${CN_NAME})`, "g"), group: 1, check: (t) => (NOT_NAMES.has(t) ? null : t) },
+  // An 8-digit date right after a name is a date of birth: 张建国 19700101.
+  { kind: "birth", re: new RegExp(`(?:${CN_NAME})[:：]?\\s*((?:19|20)\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01]))(?!\\d)`, "g"), group: 1 },
   // 王先生 / 李老师 / 张总: surname + honorific, masked together.
   { kind: "name", re: new RegExp(`(?:${COMPOUND}|[${SURNAMES}])[${CJK}]?(?:先生|女士|小姐|老师|同学|经理|医生|律师|主任|阿姨|叔叔|老板|师傅)`, "g") },
   // 我是张三 / 我叫李四 / 本人王五 / 签名：赵六, and @张三 mentions.
@@ -219,6 +231,15 @@ const RULES: Rule[] = [
     ),
     check: (t) => t.replace(ADDRESS_LEAD, "") || null,
   },
+  // Schools, employers and other places tied to a person: 浙江省示例县示例镇中学, 示例大学.
+  {
+    kind: "org",
+    re: new RegExp(`[${CJK}]{2,}?(?:省|市|县|区|镇|乡)[${CJK}]*?(?:中心小学|小学|中学|学校|大学|学院|幼儿园|医院|卫生院|公司|集团|工厂|银行|政府|委员会|派出所|事务所)`, "g"),
+    check: (t) => t.replace(ADDRESS_LEAD, "").replace(/^(?:中共党员|共青团员|党员|团员|群众)/, "") || null,
+  },
+  { kind: "org", re: new RegExp(`(?<![${CJK}])[${CJK}]{2,6}(?:大学|学院|中学|小学)(?![${CJK}]{0,2}(?:毕业|考试|招生|教育|课程))`, "g"), check: (t) => (/^(?:这所|那所|一所|本|该|我们|你们|他们)/.test(t) ? null : t) },
+  // Province / city / county / town chains without a street: 浙江省杭州市示例区示例镇.
+  { kind: "address", re: new RegExp(`[${CJK}]{2,3}(?:省|市)[${CJK}]{1,6}?(?:市|县|区)(?:[${CJK}]{1,6}?(?:镇|乡|街道))?`, "g"), check: (t) => t.replace(ADDRESS_LEAD, "").replace(/^(?:中共党员|共青团员|党员|团员|群众)/, "") || null },
   // Street and building without the city: 示例路188号…, 7栋2单元1203室.
   { kind: "address", re: new RegExp(`[${CJK}]{2,}(?:路|街|大道|大街|巷|弄|胡同)\\d+(?:号|弄)[${CJK}A-Za-z0-9#\\-]*`, "g"), check: (t) => t.replace(ADDRESS_LEAD, "") || null },
   { kind: "address", re: /\d+(?:栋|幢|座|号楼)(?:\d+单元)?\d+(?:室|号|层)?/g },
@@ -247,7 +268,8 @@ const RULES: Rule[] = [
   {
     kind: "number",
     re: /(?<![A-Za-z0-9])[A-Za-z]{0,4}\d(?:[ -]?\d){9,}[A-Za-z]{0,2}(?![A-Za-z0-9])/g,
-    check: (t) => (/^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}/.test(t) ? null : t),
+    // Not dates: 2026-11-28, or periods like 200609-201208 in a résumé.
+    check: (t) => (/^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}/.test(t) || /^(?:19|20)\d{3,6}\s*-\s*(?:19|20)\d{3,6}$/.test(t) ? null : t),
   },
 ];
 
