@@ -246,6 +246,22 @@ fn write_pdf(request: Request) -> Result<(), String> {
     std::fs::write(&path, pdf::write_image_pdf(&out)).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
 }
 
+/// While the window is minimised, ask WebView2 to give back what memory it can (caches, GPU
+/// resources); back to normal when it is shown again.
+#[cfg(windows)]
+fn set_low_memory(window: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL};
+    use windows::core::Interface;
+    let _ = window.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
+            if let Ok(core) = core.cast::<ICoreWebView2_19>() {
+                let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+                let _ = core.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
 /// Files passed on the command line, e.g. by Explorer's "Open with" or dropping files onto the exe.
 #[tauri::command]
 fn launch_paths() -> Vec<String> {
@@ -269,6 +285,19 @@ pub fn run() {
             }
             // On Windows the window starts hidden so WebView2's white page never flashes; the page
             // shows it after its first frame. Fallback in case the page never gets that far.
+            #[cfg(windows)]
+            if let Some(w) = app.get_webview_window("main") {
+                let low = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let win = w.clone();
+                w.on_window_event(move |e| {
+                    if let tauri::WindowEvent::Resized(_) = e {
+                        let minimised = win.is_minimized().unwrap_or(false);
+                        if low.swap(minimised, std::sync::atomic::Ordering::Relaxed) != minimised {
+                            set_low_memory(&win, minimised);
+                        }
+                    }
+                });
+            }
             if let Some(w) = app.get_webview_window("main") {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));

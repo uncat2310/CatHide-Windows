@@ -609,3 +609,7 @@ button:disabled { cursor: default; }
 .switch-row .addon { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .switch-row .addon small, .switch-row .warn { margin: 0; }
 .switch-row .warn { color: var(--danger); }
+
+/* Loading an image or page usually takes a blink: only show the note when it takes longer. */
+.busy.loading { animation: busy-late 0.2s 0.35s both; }
+@keyframes busy-late { from { opacity: 0; } }

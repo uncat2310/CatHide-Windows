@@ -36,7 +36,7 @@ import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
-import { hasEdits, loadClipboard, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, pageTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { hasEdits, loadClipboard, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { closePdf, PdfPasswordError } from "./lib/pdf";
 import { PasswordDialog } from "./components/PasswordDialog";
 import { BRUSH_STEP, DEFAULT_BRUSH, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type ThemeMode, type Tool } from "./lib/model";
@@ -347,14 +347,14 @@ export default function App() {
   const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
   const goToPage = useCallback((i: number) => entry && select(entry.start + Math.max(0, Math.min(i, entry.end - entry.start - 1))), [entry, select]);
 
-  // ---- PDF pages: render the page on screen and its neighbours; free the rest ----
+  // ---- GPU memory: only the image / page on screen, the next one and one more stay loaded ----
   const rendering = useRef(new Set<string>());
   useEffect(() => {
-    if (!engine || !item?.doc) return;
-    for (const p of [images[curIndex], images[curIndex + 1], images[curIndex - 1]]) {
-      if (!p?.doc || p.tex || rendering.current.has(p.id)) continue;
+    if (!engine || !item) return;
+    for (const p of [images[curIndex], images[curIndex + 1]]) {
+      if (!p || p.tex || rendering.current.has(p.id)) continue;
       rendering.current.add(p.id);
-      pageTexture(engine.renderer, p)
+      itemTexture(engine.renderer, p)
         .then((tex) => {
           if (!imagesRef.current.some((q) => q.id === p.id && !q.tex)) return engine.renderer.deleteTexture(tex);
           setImages((prev) => prev.map((q) => (q.id === p.id ? { ...q, tex } : q)));
@@ -365,9 +365,11 @@ export default function App() {
   }, [engine, images, curIndex, item, say]);
   useEffect(() => {
     if (!engine) return;
-    const kept = images.map((p, i) => ({ p, i })).filter(({ p, i }) => p.doc && p.tex && Math.abs(i - curIndex) > 1);
-    if (kept.length <= 3) return;
-    const drop = kept.sort((a, b) => Math.abs(b.i - curIndex) - Math.abs(a.i - curIndex)).slice(0, kept.length - 3);
+    // Besides the one on screen and the next (preloaded), keep the closest other one, which is
+    // usually the previous: going back stays instant.
+    const kept = images.map((p, i) => ({ p, i })).filter(({ p, i }) => p.tex && i !== curIndex && i !== curIndex + 1);
+    if (kept.length <= 1) return;
+    const drop = kept.sort((a, b) => Math.abs(b.i - curIndex) - Math.abs(a.i - curIndex)).slice(0, kept.length - 1);
     drop.forEach(({ p }) => engine.renderer.deleteTexture(p.tex!));
     const ids = new Set(drop.map(({ p }) => p.id));
     setImages((prev) => prev.map((p) => (ids.has(p.id) ? { ...p, tex: null } : p)));
@@ -384,12 +386,12 @@ export default function App() {
       }
   }, [images]);
 
-  /** Run `f` with the item's pixels on the GPU, rendering a PDF page just for it when needed. */
+  /** Run `f` with the item's pixels on the GPU, loading them just for it when needed. */
   const withTex = useCallback(
     async <T,>(p: ImageItem, f: (q: ImageItem & { tex: WebGLTexture }) => Promise<T>): Promise<T> => {
       const live = imagesRef.current.find((q) => q.id === p.id) ?? p;
       if (live.tex) return f(live as ImageItem & { tex: WebGLTexture });
-      const tex = await pageTexture(engine!.renderer, live);
+      const tex = await itemTexture(engine!.renderer, live);
       try {
         return await f({ ...live, tex });
       } finally {
@@ -991,8 +993,8 @@ export default function App() {
               </div>
             )}
             {item && !item.tex && !busy && (
-              <div className="busy" aria-live="polite">
-                正在加载第 {curIndex - (entry?.start ?? 0) + 1} 页…
+              <div className="busy loading" aria-live="polite">
+                {item.doc ? `正在加载第 ${curIndex - (entry?.start ?? 0) + 1} 页…` : "正在加载图片…"}
               </div>
             )}
             {locked && (

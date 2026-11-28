@@ -118,7 +118,15 @@ mod imp {
         let count = doc.PageCount().map_err(|e| e.message())?;
         let mut pages = Vec::with_capacity(count as usize);
         for i in 0..count {
-            let s = doc.GetPage(i).and_then(|p| p.Size()).map_err(|e| e.message())?;
+            // Close each page object right away: Windows keeps its resources until then.
+            let s = doc
+                .GetPage(i)
+                .and_then(|p| {
+                    let size = p.Size();
+                    let _ = p.Close();
+                    size
+                })
+                .map_err(|e| e.message())?;
             pages.push(PageSize { w: s.Width, h: s.Height });
         }
         let id = {
@@ -148,6 +156,8 @@ mod imp {
             let got = input.ReadAsync(&buf, size, InputStreamOptions::None)?.join()?;
             let mut bytes = vec![0u8; got.Length()? as usize];
             DataReader::FromBuffer(&got)?.ReadBytes(&mut bytes)?;
+            let _ = page.Close();
+            let _ = stream.Close();
             Ok(bytes)
         };
         run().map_err(|e| format!("渲染第 {} 页失败：{}", index + 1, e.message()))
