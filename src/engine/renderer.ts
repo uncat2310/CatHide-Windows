@@ -1,6 +1,6 @@
 import { bindTexture, compileShader, freeTarget, linkProgram, makeTarget, makeTexture, type Program, type Target } from "./gl";
 import { FS_BLUR, FS_GLASS, FS_LENS, FS_SCENE, MAX_LENSES, MAX_SHAPES, VS } from "./shaders";
-import type { GlassParams, GlassShape, Lens, SceneImage, Theme, View } from "./types";
+import { visibleSize, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
 
 export interface Frame {
   image: SceneImage | null;
@@ -91,7 +91,12 @@ export class GlassRenderer {
     gl.uniform2f(u.uRes, W, H);
     this.bind(0, f.image ? f.image.tex : this.dummy, u.uImg);
     gl.uniform1f(u.uHasImg, f.image ? 1 : 0);
-    gl.uniform2f(u.uImgSize, f.image?.width ?? 1, f.image?.height ?? 1);
+    const [vw, vh] = f.image ? visibleSize(f.image) : [1, 1];
+    gl.uniform2f(u.uVis, vw, vh);
+    gl.uniform2f(u.uTex, f.image?.width ?? 1, f.image?.height ?? 1);
+    gl.uniform1f(u.uRot, f.image?.rot ?? 0);
+    const c = f.image?.crop ?? { x: 0, y: 0, w: 1, h: 1 };
+    gl.uniform4f(u.uCrop, c.x, c.y, c.w, c.h);
     gl.uniform2f(u.uPan, f.view.x * dpr, f.view.y * dpr);
     gl.uniform1f(u.uZoom, f.view.zoom * dpr);
     gl.uniform3fv(u.uBg, f.image ? f.theme.bg : f.theme.surface);

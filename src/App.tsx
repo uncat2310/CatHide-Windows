@@ -4,6 +4,8 @@ import { DropChoice } from "./components/DropChoice";
 import { EmptyState } from "./components/EmptyState";
 import { Filmstrip } from "./components/Filmstrip";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { CropOverlay, CropPill, type CropDraft } from "./components/Crop";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { Glass } from "./components/Glass";
 import { MaskTools } from "./components/MaskTools";
 import { TooltipLayer } from "./components/Tooltip";
@@ -23,14 +25,18 @@ import {
   writeFile,
 } from "./lib/export";
 import type { Stroke } from "./lib/strokes";
+import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
+import { extractExif } from "./lib/exif";
+import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
-import { IMAGE_EXTENSIONS, loadClipboard, loadFiles, loadPaths, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { hasEdits, IMAGE_EXTENSIONS, loadClipboard, loadFiles, loadPaths, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { BRUSH_STEP, DEFAULT_BRUSH, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type ThemeMode, type Tool } from "./lib/model";
 import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
 const THEME_KEY = "catHide.appearance";
+const STRIP_EXIF_KEY = "catHide.stripExifOnExport";
 /** How much of the app background stays painted over the Mica backdrop (1 = fully opaque). */
 const MICA_BACKDROP_ALPHA = 0.6;
 
@@ -67,6 +73,24 @@ export default function App() {
   const [zoomedIn, setZoomedIn] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(true);
   const [confirmHome, setConfirmHome] = useState(false);
+  const [cropping, setCropping] = useState<CropDraft | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const shortcuts = useShortcuts();
+  const [stripExif, setStripExifState] = useState(() => {
+    try {
+      return localStorage.getItem(STRIP_EXIF_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const setStripExif = (v: boolean) => {
+    setStripExifState(v);
+    try {
+      localStorage.setItem(STRIP_EXIF_KEY, String(v));
+    } catch {
+      /* this session only */
+    }
+  };
   const toastTimer = useRef(0);
 
   const hasImage = images.length > 0;
@@ -94,8 +118,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    engine?.setBottomInset(multi ? 162 : 74);
-  }, [engine, multi]);
+    engine?.setBottomInset(multi && !cropping ? 162 : 74);
+  }, [engine, multi, cropping]);
 
   useEffect(() => {
     if (!engine) return;
@@ -193,7 +217,7 @@ export default function App() {
   }, [images, engine]);
 
   // Like the Mac app: warn before throwing away edits that were never exported.
-  const unsaved = images.filter((p) => p.strokes.length > 0 && !p.exported).length;
+  const unsaved = images.filter((p) => hasEdits(p) && !p.exported).length;
   const closeToHome = useCallback(() => {
     if (unsaved > 0) setConfirmHome(true);
     else closeAll();
@@ -213,7 +237,7 @@ export default function App() {
   );
 
   const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
-  const notYet = useCallback((what: string) => say(`${what}还在移植中，下一步就做`), [say]);
+  useEffect(() => setCropping(null), [item?.id]);
 
   // ---- editing (MosaicDocumentState: commitStroke / undo / redo / clearAll) ----
   const compositor = useRef<MaskCompositor | null>(null);
@@ -243,6 +267,59 @@ export default function App() {
     say("已清空所有打码");
   }, [item, editCurrent, say]);
 
+  // ---- crop & rotate (beginCrop / applyCrop / cancelCrop / rotateClockwiseInCrop) ----
+  const beginCrop = useCallback(() => {
+    if (!item) return;
+    setComparing(false);
+    setCropping({ rot: item.rotation, draft: item.crop, preset: "free" });
+  }, [item]);
+  const cancelCrop = useCallback(() => setCropping(null), []);
+  const applyCrop = useCallback(() => {
+    if (!cropping || !item) return;
+    const changed = cropping.rot !== item.rotation || !sameCrop(cropping.draft, item.crop);
+    if (changed) editCurrent(() => ({ rotation: cropping.rot, crop: cropping.draft, exported: false }));
+    setCropping(null);
+    say("已应用裁剪");
+  }, [cropping, item, editCurrent, say]);
+  const cropSize = item && cropping ? rotatedSize(item.texWidth, item.texHeight, cropping.rot) : ([1, 1] as const);
+  const setCropPreset = useCallback(
+    (preset: AspectPreset) =>
+      setCropping((c) => {
+        if (!c || !item) return c;
+        const [rw, rh] = rotatedSize(item.texWidth, item.texHeight, c.rot);
+        const r = aspectRatio(preset, rw, rh);
+        return { ...c, preset, draft: r ? fittedCrop(FULL_CROP, r, rw, rh) : c.draft };
+      }),
+    [item],
+  );
+  const rotateInCrop = useCallback(() => setCropping((c) => c && { ...c, rot: ((c.rot + 1) % 4) as CropDraft["rot"], draft: rotateCropCW(c.draft), preset: "free" }), []);
+
+  /** EXIF of the source file, when the user keeps metadata and the image came from disk. */
+  const sourceExif = useCallback(
+    async (p: ImageItem) => {
+      if (stripExif || !p.path || !inTauri) return null;
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return extractExif(new Uint8Array(await invoke<ArrayBuffer>("read_image", { path: p.path })));
+      } catch {
+        return null;
+      }
+    },
+    [stripExif],
+  );
+
+  const copyResult = useCallback(async () => {
+    const c = compositor.current;
+    if (!item || !c) return;
+    try {
+      const bytes = await renderAndEncode(c, item, "png");
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": new Blob([bytes as BlobPart], { type: "image/png" }) })]);
+      say("已复制打码结果");
+    } catch (err) {
+      say(`复制失败：${String(err)}`);
+    }
+  }, [item, say]);
+
   // ---- export (exportImage / batchExportModified) ----
   const [busy, setBusy] = useState(false);
   const exportCurrent = useCallback(async () => {
@@ -265,7 +342,7 @@ export default function App() {
     }
     setBusy(true);
     try {
-      const bytes = await renderAndEncode(c, item, format);
+      const bytes = await renderAndEncode(c, item, format, await sourceExif(item));
       if (path) await writeFile(path, bytes);
       else download(bytes, `${exportBaseName(item)}.${extOf(format)}`, format);
     } catch (err) {
@@ -285,12 +362,12 @@ export default function App() {
         say(`已导出，已切换至下一张 (${next + 1}/${n})`);
       } else say("已导出（本批图片已全部完成）");
     } else say("已导出图片");
-  }, [item, busy, images, current, say]);
+  }, [item, busy, images, current, say, sourceExif]);
 
   const exportBatch = useCallback(async () => {
     const c = compositor.current;
     if (!c || busy) return;
-    const todo = images.filter((p) => p.strokes.length > 0);
+    const todo = images.filter(hasEdits);
     if (!todo.length) {
       say("当前没有已打码或编辑过的图片");
       return;
@@ -308,7 +385,7 @@ export default function App() {
     const done = new Set<string>();
     try {
       for (const p of todo) {
-        const bytes = await renderAndEncode(c, p, format);
+        const bytes = await renderAndEncode(c, p, format, await sourceExif(p));
         if (dir) await writeFile(await uniquePath(dir, exportBaseName(p), extOf(format)), bytes);
         else download(bytes, `${exportBaseName(p)}.${extOf(format)}`, format);
         done.add(p.id);
@@ -320,7 +397,7 @@ export default function App() {
       setImages((prev) => prev.map((p) => (done.has(p.id) ? { ...p, exported: true } : p)));
     }
     if (done.size === todo.length) say(`已批量导出 ${done.size} 张图片`);
-  }, [images, item, busy, say]);
+  }, [images, item, busy, say, sourceExif]);
 
   // ---- drag & drop ----
   useEffect(() => {
@@ -378,58 +455,71 @@ export default function App() {
     };
   }, [engine, incoming]);
 
-  // ---- paste & shortcuts (Mac defaults with ⌘ → Ctrl) ----
+  // ---- keyboard: customisable shortcuts (Settings → 快捷键); Ctrl+, opens settings ----
   useEffect(() => {
     if (!engine) return;
-    const paste = (e: ClipboardEvent) => {
-      if ((e.target as HTMLElement)?.closest?.("input")) return;
-      const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
-      if (!files.length) return;
-      e.preventDefault();
-      void loadFiles(engine.renderer, files).then((r) => applyLoaded(r, hasImage));
-    };
     const keydown = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.closest?.("input")) return;
-      const mod = e.ctrlKey || e.metaKey;
-      const k = e.key.toLowerCase();
-      const run = (f: () => void) => {
+      if (settingsOpen || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
-        f();
+        setSettingsOpen(true);
+        return;
+      }
+      if (cropping) {
+        if (e.key === "Enter") applyCrop();
+        else if (e.key === "Escape" || matches(e, shortcuts.combo("toggleCrop"))) cancelCrop();
+        else return;
+        e.preventDefault();
+        return;
+      }
+      if (hasImage && e.key === "\\") {
+        e.preventDefault();
+        setComparing(true);
+        return;
+      }
+      const handlers: Partial<Record<Action, () => void>> = {
+        openImage: openImages,
+        pasteImage: () => void pasteClipboard(),
+        ...(hasImage && {
+          toolMosaic: () => setTool("mosaic"),
+          toolRectangle: () => setTool("rectangle"),
+          toolEraser: () => setTool("eraser"),
+          toggleCrop: beginCrop,
+          brushSmaller: () => setBrushSize((v) => Math.max(MIN_BRUSH, v - BRUSH_STEP)),
+          brushLarger: () => setBrushSize((v) => Math.min(MAX_BRUSH, v + BRUSH_STEP)),
+          removeCurrentImage: () => multi && removeAt(current),
+          closeToHome,
+          exportCurrent: () => void exportCurrent(),
+          batchExport: () => void exportBatch(),
+          undo,
+          redo,
+          clearAll,
+          copyResult: () => void copyResult(),
+          previousImage: () => select(current - 1),
+          nextImage: () => select(current + 1),
+          zoomIn: () => engine.zoomIn(),
+          zoomOut: () => engine.zoomOut(),
+          zoomFit: () => engine.fit(),
+          zoomActual: () => engine.zoomAt(1),
+        }),
       };
-      if (mod && !e.shiftKey && k === "o") return run(openImages);
-      if (!hasImage) return;
-      if (mod && e.shiftKey && k === "w") return run(closeToHome);
-      if (mod && (k === "=" || k === "+")) return run(() => engine.zoomIn());
-      if (mod && k === "-") return run(() => engine.zoomOut());
-      if (mod && k === "0") return run(() => engine.fit());
-      if (mod && k === "1") return run(() => engine.zoomAt(1));
-      if (mod && k === "arrowleft") return run(() => select(current - 1));
-      if (mod && k === "arrowright") return run(() => select(current + 1));
-      if (mod && (k === "delete" || k === "backspace") && multi) return run(() => removeAt(current));
-      if (mod && e.shiftKey && k === "s") return run(() => void exportBatch());
-      if (mod && k === "s") return run(() => void exportCurrent());
-      if (mod && !e.shiftKey && k === "z") return run(undo);
-      if (mod && (k === "y" || (e.shiftKey && k === "z"))) return run(redo);
-      if (mod && e.shiftKey && k === "k") return run(clearAll);
-      if (mod) return;
-      if (k === "b") return run(() => setTool("mosaic"));
-      if (k === "r") return run(() => setTool("rectangle"));
-      if (k === "e") return run(() => setTool("eraser"));
-      if (k === "c") return run(() => notYet("裁剪"));
-      if (k === "[") return run(() => setBrushSize((s) => Math.max(MIN_BRUSH, s - BRUSH_STEP)));
-      if (k === "]") return run(() => setBrushSize((s) => Math.min(MAX_BRUSH, s + BRUSH_STEP)));
-      if (k === "\\") return run(() => setComparing(true));
+      for (const a of ACTIONS) {
+        const run = handlers[a.id];
+        if (run && matches(e, shortcuts.combo(a.id))) {
+          e.preventDefault();
+          run();
+          return;
+        }
+      }
     };
     const keyup = (e: KeyboardEvent) => e.key === "\\" && setComparing(false);
-    window.addEventListener("paste", paste);
     window.addEventListener("keydown", keydown);
     window.addEventListener("keyup", keyup);
     return () => {
-      window.removeEventListener("paste", paste);
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, multi, current, openImages, closeToHome, select, removeAt, applyLoaded, notYet, exportCurrent, exportBatch, undo, redo, clearAll]);
+  }, [engine, hasImage, multi, current, cropping, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeAt, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? { name: item.name, ext: item.ext, dims: `${item.width} × ${item.height}`, position: multi ? `${current + 1}/${images.length}` : null }
@@ -452,8 +542,11 @@ export default function App() {
               title={title}
               multi={multi}
               theme={theme}
-              canUndo={!!item?.strokes.length}
-              canRedo={!!item?.redo.length}
+              canUndo={!cropping && !!item?.strokes.length}
+              canRedo={!cropping && !!item?.redo.length}
+              cropActive={!!cropping || (!!item && (item.rotation !== 0 || !sameCrop(item.crop, FULL_CROP)))}
+              sc={shortcuts.label}
+              onSettings={() => setSettingsOpen(true)}
               comparing={comparing}
               onBack={closeToHome}
               onOpen={openImages}
@@ -461,7 +554,7 @@ export default function App() {
               onUndo={undo}
               onRedo={redo}
               onClear={clearAll}
-              onCrop={() => notYet("裁剪")}
+              onCrop={cropping ? cancelCrop : beginCrop}
               onCompare={setComparing}
               onTheme={(t) => {
                 setTheme(t);
@@ -477,9 +570,22 @@ export default function App() {
               granularity={granularity}
               brushSize={brushSize}
               comparing={comparing}
+              rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
+              crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
+              disabled={!!cropping}
               onCommit={commitStrokes}
               compositorRef={compositor}
             />
+
+            {cropping && item && (
+              <CropOverlay
+                crop={cropping.draft}
+                rw={cropSize[0]}
+                rh={cropSize[1]}
+                ratio={aspectRatio(cropping.preset, cropSize[0], cropSize[1])}
+                onChange={(draft) => setCropping((c) => c && { ...c, draft })}
+              />
+            )}
 
             {!hasImage && <EmptyState dropping={dropping} onOpen={openImages} onPaste={pasteClipboard} />}
 
@@ -489,7 +595,17 @@ export default function App() {
                   {toast}
                 </Glass>
               )}
-              {hasImage && (
+              {hasImage && cropping && (
+                <CropPill
+                  draft={cropping}
+                  onPreset={setCropPreset}
+                  onRotate={rotateInCrop}
+                  onReset={() => setCropping((c) => c && { ...c, draft: FULL_CROP, preset: "free" })}
+                  onCancel={cancelCrop}
+                  onApply={applyCrop}
+                />
+              )}
+              {hasImage && !cropping && (
                 <ControlPill
                   tool={tool}
                   effect={effect}
@@ -502,7 +618,7 @@ export default function App() {
                   onZoomScrubbing={() => {}}
                 />
               )}
-              {multi && (
+              {multi && !cropping && (
                 <Filmstrip
                   images={images}
                   current={current}
@@ -527,6 +643,7 @@ export default function App() {
               />
             )}
             {busy && <div className="busy" aria-live="polite">正在导出…</div>}
+            {settingsOpen && <SettingsDialog shortcuts={shortcuts} stripExif={stripExif} onStripExif={setStripExif} onClose={() => setSettingsOpen(false)} />}
 
             {pending && (
               <DropChoice

@@ -26,13 +26,21 @@ export const MAX_LENSES = 4;
 // Image on the canvas mat, drawn like the Mac canvas: soft drop shadow (blur 18, 4px down,
 // black 24%), 8px checkerboard under transparent pixels, and a hairline border.
 export const FS_SCENE = HEAD + /* glsl */ `
-uniform sampler2D uImg; uniform vec2 uImgSize, uPan; uniform float uZoom, uHasImg, uDpr, uDark, uBgA; uniform vec3 uBg;
+uniform sampler2D uImg; uniform vec2 uVis, uTex, uPan; uniform vec4 uCrop; uniform float uZoom, uHasImg, uDpr, uDark, uBgA, uRot; uniform vec3 uBg;
+// visible (rotated, cropped) pixel → unrotated texture uv
+vec2 sourceUV(vec2 q){
+  bool odd = mod(uRot, 2.0) > 0.5;
+  vec2 rd = odd ? uTex.yx : uTex;
+  vec2 r = q + uCrop.xy * rd;
+  vec2 s = uRot < 0.5 ? r : uRot < 1.5 ? vec2(r.y, uTex.y - r.x) : uRot < 2.5 ? uTex - r : vec2(uTex.x - r.y, r.x);
+  return s / uTex;
+}
 void main(){
   vec2 p = P();
   vec3 c = uBg;
   float a = uBgA; // background opacity: < 1 lets the Mica window backdrop through
   if (uHasImg > 0.5) {
-    vec2 half_ = uImgSize * uZoom * 0.5;
+    vec2 half_ = uVis * uZoom * 0.5;
     vec2 center = uPan + half_;
     float ds = max(sdRB(p - center - vec2(0.0, 4.0 * uDpr), half_, 0.0), 0.0);
     float sigma = 9.0 * uDpr;
@@ -42,7 +50,7 @@ void main(){
     float d = sdRB(p - center, half_, 0.0);
     if (d < 0.0) {
       a = 1.0;
-      vec2 uv = (p - uPan) / uZoom / uImgSize;
+      vec2 uv = sourceUV((p - uPan) / uZoom);
       vec2 q = floor((p - uPan) / (8.0 * uDpr));
       vec3 chk = mod(q.x + q.y, 2.0) < 0.5 ? vec3(0.86) : vec3(0.94);
       vec4 t = texture(uImg, uv);

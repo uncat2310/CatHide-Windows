@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { GlassRenderer } from "../engine/renderer";
 import { inTauri } from "./platform";
+import { FULL_CROP, isFullCrop, type CropRect, type Rotation } from "./crop";
 import type { Stroke } from "./strokes";
 
 export interface ImageItem {
@@ -23,7 +24,13 @@ export interface ImageItem {
   exported: boolean;
   /** Renamed by the user: export keeps the name instead of adding "_cathide". */
   customName: boolean;
+  /** Non-destructive rotation (clockwise quarter turns) and crop of the rotated image. */
+  rotation: Rotation;
+  crop: CropRect;
 }
+
+/** Anything to export? (MosaicQueueItem.hasEdits) */
+export const hasEdits = (p: ImageItem) => p.strokes.length > 0 || p.rotation !== 0 || !isFullCrop(p.crop);
 
 export interface LoadResult {
   items: ImageItem[];
@@ -57,6 +64,8 @@ async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, pat
     redo: [],
     exported: false,
     customName: false,
+    rotation: 0,
+    crop: FULL_CROP,
   };
 }
 

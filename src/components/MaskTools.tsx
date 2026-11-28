@@ -3,6 +3,7 @@ import { useEngine } from "../engine/EngineContext";
 import { MaskCompositor } from "../engine/mask";
 import type { ImageItem } from "../lib/images";
 import type { Effect, Granularity, Tool } from "../lib/model";
+import type { CropRect, Rotation } from "../lib/crop";
 import { brushDiameter, type Stroke } from "../lib/strokes";
 
 interface Props {
@@ -12,6 +13,11 @@ interface Props {
   granularity: Granularity;
   brushSize: number;
   comparing: boolean;
+  /** Rotation and crop to show (while cropping: the draft rotation and the full image). */
+  rot: Rotation;
+  crop: CropRect;
+  /** Cropping: no drawing, no brush ring. */
+  disabled: boolean;
   /** A stroke was finished: the new full stroke list for the current image. */
   onCommit: (strokes: Stroke[]) => void;
   compositorRef: React.MutableRefObject<MaskCompositor | null>;
@@ -61,7 +67,7 @@ export function MaskTools(p: Props) {
     c.setSource(item.tex, item.texWidth, item.texHeight, item.width, item.height);
     c.renderAll(item.strokes);
     shown.current = { id: item.id, strokes: item.strokes };
-    engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight });
+    engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight, rot: p.rot, crop: p.crop });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, p.item?.id]);
 
@@ -78,6 +84,11 @@ export function MaskTools(p: Props) {
   }, [p.item?.strokes]);
 
   useEffect(show, [p.comparing]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Rotation / crop changed (applied, or entering / leaving crop mode): refit.
+  useEffect(() => {
+    if (p.item) engine.setTransform(p.rot, p.crop);
+  }, [engine, p.item, p.rot, p.crop]);
 
   // Pointer → strokes.
   useEffect(() => {
@@ -100,8 +111,8 @@ export function MaskTools(p: Props) {
     const placeRing = (e: PointerEvent | null) => {
       const el = ring.current;
       if (!el) return;
-      const { item, tool } = latest.current;
-      if (!e || !item || tool === "rectangle") {
+      const { item, tool, disabled } = latest.current;
+      if (!e || !item || tool === "rectangle" || disabled) {
         el.style.opacity = "0";
         return;
       }
@@ -124,9 +135,9 @@ export function MaskTools(p: Props) {
 
     engine.setTool({
       down(e) {
-        const { item, tool, effect, granularity, brushSize } = latest.current;
+        const { item, tool, effect, granularity, brushSize, disabled } = latest.current;
         const pt = toImage(e);
-        if (!item || !pt) return false;
+        if (!item || !pt || disabled) return false;
         const d = brushDiameter(brushSize, item.width, item.height);
         const pad = tool === "rectangle" ? 0 : d / 2;
         if (pt[0] < -pad || pt[1] < -pad || pt[0] > item.width + pad || pt[1] > item.height + pad) return false;
@@ -185,10 +196,10 @@ export function MaskTools(p: Props) {
   // Cursor over the canvas: ring for brushes, crosshair for rectangles.
   useEffect(() => {
     const c = engine.canvasEl;
-    c.classList.toggle("tool-brush", !!p.item && p.tool !== "rectangle");
-    c.classList.toggle("tool-rect", !!p.item && p.tool === "rectangle");
+    c.classList.toggle("tool-brush", !!p.item && !p.disabled && p.tool !== "rectangle");
+    c.classList.toggle("tool-rect", !!p.item && !p.disabled && p.tool === "rectangle");
     if (p.tool === "rectangle" && ring.current) ring.current.style.opacity = "0";
-  }, [engine, p.tool, p.item]);
+  }, [engine, p.tool, p.item, p.disabled]);
 
   return <div className="brush-ring" ref={ring} aria-hidden="true" />;
 }

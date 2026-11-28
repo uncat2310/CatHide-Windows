@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { MaskCompositor } from "../engine/mask";
+import { rotatedSize } from "./crop";
+import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
 
 export type ExportFormat = "png" | "jpeg";
@@ -39,23 +41,36 @@ export function exportBaseName(item: ImageItem) {
  * Render the masked image at full size and encode it. Re-encoding through a canvas writes only
  * pixels, so EXIF / GPS / camera metadata from the source never reaches the exported file.
  */
-export async function renderAndEncode(c: MaskCompositor, item: ImageItem, format: ExportFormat): Promise<Uint8Array> {
+export async function renderAndEncode(c: MaskCompositor, item: ImageItem, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
   const w = item.texWidth;
   const h = item.texHeight;
   const px = c.renderFull(item, item.strokes);
-  const canvas = new OffscreenCanvas(w, h);
-  canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), w, h), 0, 0);
-  let out: OffscreenCanvas = canvas;
+  const full = new OffscreenCanvas(w, h);
+  full.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), w, h), 0, 0);
+
+  // Rotate, then crop (both non-destructive until here).
+  const [rw, rh] = rotatedSize(w, h, item.rotation);
+  const cx = Math.round(item.crop.x * rw);
+  const cy = Math.round(item.crop.y * rh);
+  const cw = Math.max(1, Math.min(rw - cx, Math.round(item.crop.w * rw)));
+  const ch = Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)));
+  const out = new OffscreenCanvas(cw, ch);
+  const g = out.getContext("2d")!;
   if (format === "jpeg") {
     // JPEG has no alpha: flatten onto white instead of black.
-    out = new OffscreenCanvas(w, h);
-    const g = out.getContext("2d")!;
     g.fillStyle = "#fff";
-    g.fillRect(0, 0, w, h);
-    g.drawImage(canvas, 0, 0);
+    g.fillRect(0, 0, cw, ch);
   }
+  g.translate(-cx, -cy);
+  g.rotate((item.rotation * Math.PI) / 2);
+  const [ox, oy] = ([[0, 0], [0, -h], [-w, -h], [-w, 0]] as const)[item.rotation];
+  g.drawImage(full, ox, oy);
+
+  // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
+  // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
   const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
-  return new Uint8Array(await blob.arrayBuffer());
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return exif ? embedExif(bytes, format, exif) : bytes;
 }
 
 export async function writeFile(path: string, bytes: Uint8Array) {
