@@ -1,3 +1,5 @@
+import { rotatedSize, type CropRect, type Rotation } from "../lib/crop";
+
 /** A glass panel, in CSS pixels. Radius is clamped to the half-size by the renderer. */
 export interface GlassShape {
   cx: number;
@@ -61,8 +63,19 @@ export interface View {
 
 export interface SceneImage {
   tex: WebGLTexture;
+  /** Texture size, unrotated. */
   width: number;
   height: number;
+  /** Clockwise quarter turns applied when showing. */
+  rot: Rotation;
+  /** Visible part of the rotated image, normalised. */
+  crop: CropRect;
+}
+
+/** Size on screen (before zoom) of the rotated, cropped image. */
+export function visibleSize(img: SceneImage): [number, number] {
+  const [rw, rh] = rotatedSize(img.width, img.height, img.rot);
+  return [rw * img.crop.w, rh * img.crop.h];
 }
 
 export interface Theme {

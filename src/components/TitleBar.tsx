@@ -1,7 +1,8 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
+import type { Action } from "../lib/shortcuts";
 import appIcon from "../assets/app-icon.png";
 import { customCaption, inTauri, isMac, MOD } from "../lib/platform";
 import { Glass } from "./Glass";
@@ -22,6 +23,11 @@ interface Props {
   canUndo: boolean;
   canRedo: boolean;
   comparing: boolean;
+  /** Cropping now, or the image has a crop / rotation applied. */
+  cropActive: boolean;
+  /** Current shortcut for an action, for tooltips. */
+  sc: (a: Action) => string;
+  onSettings: () => void;
   onBack: () => void;
   onOpen: () => void;
   onExport: (batch: boolean) => void;
@@ -54,6 +60,7 @@ function MacTitleBar(p: Props) {
           <BackButton {...p} />
           <OpenButton {...p} />
           <ExportButton {...p} />
+          <SettingsButton {...p} />
         </Glass>
       )}
       {p.hasImage && p.title && (
@@ -101,12 +108,16 @@ function WinTitleBar(p: Props) {
             <ExportButton {...p} />
             <span className="cap-gap" aria-hidden="true" />
             {themeBtn}
+            <SettingsButton {...p} />
           </Glass>
         ) : (
           <Glass className="capsule theme-pill" shadow={0.6}>
             <button onClick={() => p.onTheme(THEME_NEXT[p.theme])} data-tip={themeTitle(p.theme)} aria-label="外观主题">
               <ThemeIcon theme={p.theme} size={15} />
               <span>{THEME_SHORT[p.theme]}</span>
+            </button>
+            <button onClick={p.onSettings} data-tip="设置 (Ctrl+,)" aria-label="设置">
+              <Settings size={15} strokeWidth={1.9} />
             </button>
           </Glass>
         )}
@@ -130,9 +141,17 @@ function WinTitleBar(p: Props) {
   );
 }
 
+function SettingsButton(p: Props) {
+  return (
+    <button className="tbtn" onClick={p.onSettings} data-tip={`设置 (${MOD},)`} aria-label="设置">
+      <Settings size={17} strokeWidth={1.75} />
+    </button>
+  );
+}
+
 function BackButton(p: Props) {
   return (
-    <button className="tbtn" onClick={p.onBack} data-tip={`关闭图片并返回主界面 (${MOD}Shift+W)`} aria-label="返回">
+    <button className="tbtn" onClick={p.onBack} data-tip={`关闭图片并返回主界面 (${p.sc("closeToHome")})`} aria-label="返回">
       <ChevronLeft {...ICON} strokeWidth={2} />
     </button>
   );
@@ -140,7 +159,7 @@ function BackButton(p: Props) {
 
 function OpenButton(p: Props) {
   return (
-    <button className="tbtn" onClick={p.onOpen} data-tip={`打开图片或文件夹 (${MOD}O)`} aria-label="打开">
+    <button className="tbtn" onClick={p.onOpen} data-tip={`打开图片或文件夹 (${p.sc("openImage")})`} aria-label="打开">
       <Folder {...ICON} />
     </button>
   );
@@ -153,7 +172,7 @@ function ExportButton(p: Props) {
       <button
         className="tbtn"
         onClick={() => (p.multi ? setOpen((v) => !v) : p.onExport(false))}
-        data-tip={p.multi ? `导出当前图 (${MOD}S) 或批量导出 (${MOD}Shift+S)` : `导出图片 (${MOD}S)`}
+        data-tip={p.multi ? `导出当前图 (${p.sc("exportCurrent")}) 或批量导出 (${p.sc("batchExport")})` : `导出图片 (${p.sc("exportCurrent")})`}
         aria-label="导出"
         aria-haspopup={p.multi ? "menu" : undefined}
         aria-expanded={p.multi ? open : undefined}
@@ -177,17 +196,17 @@ function ExportButton(p: Props) {
 function EditButtons(p: Props & { grouped?: boolean }) {
   return (
     <>
-      <button className="tbtn" onClick={p.onUndo} disabled={!p.canUndo} data-tip={`撤销上一笔 (${MOD}Z)`} aria-label="撤销">
+      <button className="tbtn" onClick={p.onUndo} disabled={!p.canUndo} data-tip={`撤销上一笔 (${p.sc("undo")})`} aria-label="撤销">
         <Undo2 {...ICON} />
       </button>
-      <button className="tbtn" onClick={p.onRedo} disabled={!p.canRedo} data-tip={`重做 (${MOD}${isMac ? "Shift+Z" : "Y"})`} aria-label="重做">
+      <button className="tbtn" onClick={p.onRedo} disabled={!p.canRedo} data-tip={`重做 (${p.sc("redo")})`} aria-label="重做">
         <Redo2 {...ICON} />
       </button>
-      <button className="tbtn" onClick={p.onClear} disabled={!p.canUndo} data-tip={`清空所有打码 (${MOD}Shift+K)`} aria-label="清空">
+      <button className="tbtn" onClick={p.onClear} disabled={!p.canUndo} data-tip={`清空所有打码 (${p.sc("clearAll")})`} aria-label="清空">
         <RotateCcw {...ICON} />
       </button>
       {p.grouped && <span className="cap-gap" aria-hidden="true" />}
-      <button className="tbtn strong" onClick={p.onCrop} data-tip="裁剪与旋转 (C)" aria-label="裁剪">
+      <button className={p.cropActive ? "tbtn strong active" : "tbtn strong"} onClick={p.onCrop} data-tip={`裁剪与旋转 (${p.sc("toggleCrop")})`} aria-label="裁剪" aria-pressed={p.cropActive}>
         <Crop {...ICON} />
       </button>
       <button

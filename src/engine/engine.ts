@@ -1,6 +1,7 @@
 import { GlassRenderer } from "./renderer";
 import { clamp, stepSprings } from "./spring";
-import { DEFAULT_GLASS, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
+import { rotatedSize, rotatedToSource, type CropRect, type Rotation } from "../lib/crop";
+import { DEFAULT_GLASS, visibleSize, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
 
 export interface SurfaceOptions {
   /** Corner radius in CSS px, or "capsule" for fully rounded ends. */
@@ -118,10 +119,26 @@ export class GlassEngine {
     return this.canvas;
   }
 
-  /** Screen point → image (texture) pixels. */
+  /** Screen point → unrotated texture pixels (undoing the crop and rotation shown). */
   viewToImage(clientX: number, clientY: number) {
     const r = this.canvas.getBoundingClientRect();
-    return { x: (clientX - r.left - this.view.x) / this.view.zoom, y: (clientY - r.top - this.view.y) / this.view.zoom };
+    const qx = (clientX - r.left - this.view.x) / this.view.zoom;
+    const qy = (clientY - r.top - this.view.y) / this.view.zoom;
+    const img = this.image;
+    if (!img) return { x: qx, y: qy };
+    const [rw, rh] = rotatedSize(img.width, img.height, img.rot);
+    const [x, y] = rotatedToSource(qx + img.crop.x * rw, qy + img.crop.y * rh, img.rot, img.width, img.height);
+    return { x, y };
+  }
+
+  /** Show a different rotation / crop of the current image and refit. */
+  setTransform(rot: Rotation, crop: CropRect) {
+    if (!this.image) return;
+    const c = this.image.crop;
+    if (this.image.rot === rot && c.x === crop.x && c.y === crop.y && c.w === crop.w && c.h === crop.h) return;
+    this.image = { ...this.image, rot, crop };
+    this.fit();
+    this.force = true;
   }
 
   // ---- image & view ----
@@ -160,7 +177,7 @@ export class GlassEngine {
     if (!this.image) {
       this.view = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
     } else {
-      const { width: iw, height: ih } = this.image;
+      const [iw, ih] = visibleSize(this.image);
       this.view = { zoom: fit, fit, mode: "fit", x: (W - iw * fit) / 2, y: TOP_INSET + (vh - ih * fit) / 2 };
     }
     this.emitView();
@@ -200,7 +217,8 @@ export class GlassEngine {
     if (!this.image) return 1;
     const availW = Math.max(80, this.canvas.clientWidth - 48);
     const availH = Math.max(80, this.viewportHeight() - 28);
-    return Math.min(availW / Math.max(1, this.image.width), availH / Math.max(1, this.image.height), MAX_FIT);
+    const [iw, ih] = visibleSize(this.image);
+    return Math.min(availW / Math.max(1, iw), availH / Math.max(1, ih), MAX_FIT);
   }
 
   private emitView() {

@@ -124,7 +124,7 @@ button:disabled { cursor: default; }
 }
 .ui { position: fixed; inset: 0; pointer-events: none; }
 /* The overlay lets the canvas get the mouse; only real controls opt back in. */
-.titlebar, .bottom > *, .home > *, .scrim, .fatal { pointer-events: auto; }
+.titlebar, .bottom > *, .home > *, .scrim, .fatal, .crop-area { pointer-events: auto; }
 
 .divider { width: 1px; height: 16px; background: var(--fg-16); flex: none; }
 
@@ -443,3 +443,79 @@ button:disabled { cursor: default; }
   .tbtn::before, .tbtn svg { transition: none; }
   .toast, .home-icon, .title-btn .pencil, .seg-item { animation: none; transition: none; }
 }
+
+/* ================= crop & rotate ================= */
+/* The box's huge shadow dims everything outside it; the area clips it to the image. */
+.crop-area { position: absolute; overflow: hidden; z-index: 3; }
+.crop-box {
+  position: absolute; cursor: move; touch-action: none;
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.52); outline: 1.5px solid rgba(255, 255, 255, 0.96);
+}
+.crop-box .third { position: absolute; background: rgba(255, 255, 255, 0.35); pointer-events: none; }
+.crop-box .third.v1, .crop-box .third.v2 { top: 0; bottom: 0; width: 0.75px; }
+.crop-box .third.h1, .crop-box .third.h2 { left: 0; right: 0; height: 0.75px; }
+.crop-box .third.v1 { left: 33.333%; } .crop-box .third.v2 { left: 66.667%; }
+.crop-box .third.h1 { top: 33.333%; } .crop-box .third.h2 { top: 66.667%; }
+/* Grips: L-shaped corners and short edge bars, with a generous hit area. */
+.grip { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; touch-action: none; }
+.grip::before, .grip::after { content: ""; position: absolute; background: #fff; border-radius: 2px; box-shadow: 0 0 2px rgba(0, 0, 0, 0.4); }
+.grip.tl { left: 0; top: 0; cursor: nwse-resize; } .grip.br { left: 100%; top: 100%; cursor: nwse-resize; }
+.grip.tr { left: 100%; top: 0; cursor: nesw-resize; } .grip.bl { left: 0; top: 100%; cursor: nesw-resize; }
+.grip.t { left: 50%; top: 0; cursor: ns-resize; } .grip.b { left: 50%; top: 100%; cursor: ns-resize; }
+.grip.l { left: 0; top: 50%; cursor: ew-resize; } .grip.r { left: 100%; top: 50%; cursor: ew-resize; }
+.grip.tl::before, .grip.tr::before, .grip.bl::before, .grip.br::before { width: 18px; height: 3px; }
+.grip.tl::after, .grip.tr::after, .grip.bl::after, .grip.br::after { width: 3px; height: 18px; }
+.grip.tl::before, .grip.tl::after { left: 13px; top: 13px; }
+.grip.tr::before { right: 13px; top: 13px; } .grip.tr::after { left: 12px; top: 13px; }
+.grip.bl::before { left: 13px; bottom: 13px; } .grip.bl::after { left: 13px; top: -3px; }
+.grip.br::before { right: 13px; bottom: 13px; } .grip.br::after { left: 12px; top: -3px; }
+.grip.t::before, .grip.b::before { width: 16px; height: 3px; left: 6px; top: 12.5px; }
+.grip.l::before, .grip.r::before { width: 3px; height: 16px; left: 12.5px; top: 6px; }
+.grip.t::after, .grip.b::after, .grip.l::after, .grip.r::after { display: none; }
+
+.pill-btn {
+  display: flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; text-shadow: var(--halo); cursor: default;
+}
+.pill-btn:hover:not(:disabled) { background: var(--fg-08); }
+.pill-btn:disabled { color: var(--fg-30); }
+.pill-btn.muted { color: var(--fg-78); }
+.pill-btn.primary { background: var(--accent); color: #fff; text-shadow: none; padding: 0 14px; }
+.pill-btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+
+/* ================= settings ================= */
+.dialog.settings { width: min(560px, calc(100% - 48px)); max-height: calc(100% - 96px); overflow-y: auto; text-align: left; gap: 14px; padding: 18px 22px 20px; scrollbar-width: thin; }
+.settings-head { display: flex; align-items: center; justify-content: space-between; }
+.settings-head h2 { font-size: 16px; }
+.settings-sec { display: grid; gap: 8px; }
+.settings-sec h3 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--fg-65); }
+.sec-head { display: flex; align-items: center; justify-content: space-between; }
+.settings-sec .hint, .settings-sec .note { margin: 0; font-size: 12px; color: var(--fg-65); }
+.settings-sec .note { color: var(--accent); }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 12px; border-radius: 10px; background: var(--fg-08); font-size: 13px; font-weight: 500; }
+.switch-row small { display: block; margin-top: 3px; font-size: 11.5px; font-weight: 400; color: var(--fg-65); line-height: 1.45; }
+.switch-row input {
+  appearance: none; flex: none; width: 38px; height: 22px; border-radius: 999px; background: var(--fg-16); position: relative; cursor: default; transition: background 0.15s;
+}
+.switch-row input::after {
+  content: ""; position: absolute; left: 2px; top: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+.switch-row input:checked { background: var(--accent); }
+.switch-row input:checked::after { transform: translateX(16px); }
+.sc-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 22px; }
+.sc-group h4 { margin: 6px 0 4px; font-size: 11.5px; font-weight: 700; color: var(--fg-65); }
+.sc-row { display: flex; align-items: center; gap: 6px; min-height: 30px; font-size: 12.5px; }
+.sc-row > span { flex: 1; min-width: 0; }
+.kbd {
+  min-width: 92px; height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--fg-16); background: var(--fg-08);
+  font: 600 12px var(--ui); font-variant-numeric: tabular-nums; color: var(--fg); cursor: default;
+}
+.kbd:hover { border-color: var(--accent); }
+.kbd.recording { border-color: var(--accent); color: var(--accent); background: var(--accent-06); }
+.icon-btn { width: 26px; height: 26px; border: 0; border-radius: 7px; background: transparent; color: var(--fg-65); display: grid; place-items: center; cursor: default; flex: none; }
+.icon-btn:hover:not(:disabled) { background: var(--fg-08); color: var(--fg); }
+.icon-btn:disabled { opacity: 0.3; }
+.btn.small { height: 26px; padding: 0 12px; font-size: 12px; border-radius: 7px; }
+.theme-pill button + button { padding: 0 11px; }
+@media (max-width: 640px) { .sc-list { grid-template-columns: 1fr; } }
