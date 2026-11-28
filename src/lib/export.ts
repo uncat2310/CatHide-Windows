@@ -4,6 +4,28 @@ import { rotatedSize } from "./crop";
 import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
 
+/** Pixel size of an export: the texture after rotation and crop. */
+export function outputSize(item: ImageItem): [number, number] {
+  const [rw, rh] = rotatedSize(item.texWidth, item.texHeight, item.rotation);
+  const cx = Math.round(item.crop.x * rw);
+  const cy = Math.round(item.crop.y * rh);
+  return [Math.max(1, Math.min(rw - cx, Math.round(item.crop.w * rw))), Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)))];
+}
+
+/** A PDF of page images (see write_pdf in lib.rs): page sizes keep the original paper size. */
+export async function writePdf(path: string, pages: { jpeg: Uint8Array; w: number; h: number; ptPerPx: number }[]) {
+  const meta = new TextEncoder().encode(JSON.stringify(pages.map((p) => ({ len: p.jpeg.length, w: p.w, h: p.h, pt_w: p.w * p.ptPerPx, pt_h: p.h * p.ptPerPx }))));
+  const body = new Uint8Array(4 + meta.length + pages.reduce((n, p) => n + p.jpeg.length, 0));
+  new DataView(body.buffer).setUint32(0, meta.length, true);
+  body.set(meta, 4);
+  let at = 4 + meta.length;
+  for (const p of pages) {
+    body.set(p.jpeg, at);
+    at += p.jpeg.length;
+  }
+  await invoke("write_pdf", body, { headers: { "x-path": encodeURIComponent(path) } });
+}
+
 export type ExportFormat = "png" | "jpeg";
 const FORMAT_KEY = "catHide.lastExportFormat";
 const DIR_KEY = "catHide.lastExportDirectory";
@@ -41,7 +63,7 @@ export function exportBaseName(item: ImageItem) {
  * Render the masked image at full size and encode it. Re-encoding through a canvas writes only
  * pixels, so EXIF / GPS / camera metadata from the source never reaches the exported file.
  */
-export async function renderAndEncode(c: MaskCompositor, item: ImageItem, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
+export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
   const w = item.texWidth;
   const h = item.texHeight;
   const px = c.renderFull(item, item.strokes);

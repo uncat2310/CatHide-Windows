@@ -3,6 +3,7 @@ import type { GlassRenderer } from "../engine/renderer";
 import { inTauri } from "./platform";
 import { FULL_CROP, isFullCrop, type CropRect, type Rotation } from "./crop";
 import type { Stroke } from "./strokes";
+import { openPdf, pagePixels, PdfPasswordError, renderPage, type DocRef } from "./pdf";
 
 export interface ImageItem {
   id: string;
@@ -14,7 +15,8 @@ export interface ImageItem {
   /** Original pixel size (the texture may be downscaled to fit the GPU). */
   width: number;
   height: number;
-  tex: WebGLTexture;
+  /** GPU copy at texWidth × texHeight; null for a PDF page that isn't rendered right now. */
+  tex: WebGLTexture | null;
   texWidth: number;
   texHeight: number;
   thumb: string;
@@ -27,6 +29,8 @@ export interface ImageItem {
   /** Non-destructive rotation (clockwise quarter turns) and crop of the rotated image. */
   rotation: Rotation;
   crop: CropRect;
+  /** Set for the pages of a PDF (they share name, path and thumbnail). */
+  doc?: DocRef;
 }
 
 /** Anything to export? (MosaicQueueItem.hasEdits) */
@@ -35,9 +39,71 @@ export const hasEdits = (p: ImageItem) => p.strokes.length > 0 || p.rotation !==
 export interface LoadResult {
   items: ImageItem[];
   failed: string[];
+  /** PDFs that need a password (full paths). */
+  locked?: string[];
 }
 
 export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
+export const OPEN_EXTENSIONS = [...IMAGE_EXTENSIONS, "pdf"];
+const isPdf = (p: string) => /\.pdf$/i.test(p);
+
+let docSeq = 0;
+/** Thumbnail URL per open document (shared by its pages). */
+const docThumbs = new Map<string, string>();
+
+/** Every page of a PDF as list items. Pages stay unrendered (tex null) until they are shown. */
+export async function loadPdf(renderer: GlassRenderer, path: string, password?: string): Promise<ImageItem[]> {
+  const pdf = await openPdf(path, password);
+  if (!pdf.pages.length) throw new Error("PDF 没有页面");
+  const docId = `doc-${++docSeq}`;
+  const first = pdf.pages[0];
+  const [tw, th] = pagePixels(first, 1000);
+  const small = await renderPage(pdf.id, 0, Math.max(1, Math.round((tw * 240) / Math.max(tw, th))), Math.max(1, Math.round((th * 240) / Math.max(tw, th))));
+  const thumb = await thumbnail(small, "top");
+  small.close();
+  docThumbs.set(docId, thumb);
+  const { name, ext } = splitName(baseName(path));
+  return pdf.pages.map((pg, page) => {
+    const [w, h] = pagePixels(pg, renderer.maxTextureSize);
+    return {
+      id: `img-${++seq}`,
+      name,
+      ext,
+      path,
+      width: w,
+      height: h,
+      tex: null,
+      texWidth: w,
+      texHeight: h,
+      thumb,
+      strokes: [],
+      redo: [],
+      exported: false,
+      customName: false,
+      rotation: 0,
+      crop: FULL_CROP,
+      doc: { id: docId, pdf: pdf.id, page, ptPerPx: ((pg.w * 72) / 96) / w },
+    };
+  });
+}
+
+/** Render a PDF page into a new texture (the caller owns it). */
+export async function pageTexture(renderer: GlassRenderer, item: ImageItem): Promise<WebGLTexture> {
+  if (!item.doc) throw new Error("not a PDF page");
+  const bmp = await renderPage(item.doc.pdf, item.doc.page, item.texWidth, item.texHeight);
+  try {
+    return renderer.createImageTexture(bmp);
+  } finally {
+    bmp.close();
+  }
+}
+
+/** A document left the list: free its thumbnail. */
+export function releaseDoc(docId: string) {
+  const url = docThumbs.get(docId);
+  if (url) URL.revokeObjectURL(url);
+  docThumbs.delete(docId);
+}
 
 let seq = 0;
 const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
@@ -69,34 +135,38 @@ async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, pat
   };
 }
 
-/** Load images from file paths (Tauri). Folders are expanded; files are read and decoded 4 at a time. */
+/** Load images and PDFs from file paths (Tauri). Folders are expanded; files are read 4 at a time. */
 export async function loadPaths(renderer: GlassRenderer, paths: string[]): Promise<LoadResult> {
   const files = await invoke<string[]>("expand_image_paths", { paths });
   if (!files.length) return { items: [], failed: paths.map(baseName) };
-  const results: (ImageItem | null)[] = new Array(files.length).fill(null);
+  const results: (ImageItem[] | null | "locked")[] = new Array(files.length).fill(null);
   let next = 0;
   const worker = async () => {
     while (next < files.length) {
       const i = next++;
       try {
-        const bytes = await invoke<ArrayBuffer>("read_image", { path: files[i] });
-        results[i] = await toItem(renderer, new Blob([bytes]), baseName(files[i]), files[i]);
-      } catch {
-        results[i] = null;
+        if (isPdf(files[i])) results[i] = await loadPdf(renderer, files[i]);
+        else {
+          const bytes = await invoke<ArrayBuffer>("read_image", { path: files[i] });
+          results[i] = [await toItem(renderer, new Blob([bytes]), baseName(files[i]), files[i])];
+        }
+      } catch (err) {
+        results[i] = err instanceof PdfPasswordError ? "locked" : null;
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker));
   return {
-    items: results.filter((r): r is ImageItem => !!r),
+    items: results.flatMap((r) => (Array.isArray(r) ? r : [])),
     failed: files.filter((_, i) => !results[i]).map(baseName),
+    locked: files.filter((_, i) => results[i] === "locked"),
   };
 }
 
-/** Free an image's GPU texture and thumbnail URL when it leaves the list. */
+/** Free an image's GPU texture and thumbnail URL when it leaves the list (PDFs: see releaseDoc). */
 export function releaseItem(renderer: GlassRenderer, item: ImageItem) {
-  renderer.deleteTexture(item.tex);
-  URL.revokeObjectURL(item.thumb);
+  if (item.tex) renderer.deleteTexture(item.tex);
+  if (!item.doc) URL.revokeObjectURL(item.thumb);
 }
 
 /** Load images from File objects (browser dev mode, drag from a browser, or paste). */
@@ -158,13 +228,15 @@ function shrinkToFit(bmp: ImageBitmap, max: number): ImageBitmap | OffscreenCanv
   return c;
 }
 
-/** Square, centre-cropped thumbnail at 2× the 54pt tile. */
-async function thumbnail(src: ImageBitmap | OffscreenCanvas): Promise<string> {
+/** Square thumbnail at 2× the 54pt tile, centre-cropped (pages: their top, where the heading is). */
+async function thumbnail(src: ImageBitmap | OffscreenCanvas, align: "center" | "top" = "center"): Promise<string> {
   const S = 108;
   const c = new OffscreenCanvas(S, S);
   const g = c.getContext("2d")!;
   g.imageSmoothingQuality = "high";
   const s = Math.max(S / src.width, S / src.height);
-  g.drawImage(src, (S - src.width * s) / 2, (S - src.height * s) / 2, src.width * s, src.height * s);
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, S, S);
+  g.drawImage(src, (S - src.width * s) / 2, align === "top" ? 0 : (S - src.height * s) / 2, src.width * s, src.height * s);
   return URL.createObjectURL(await c.convertToBlob({ type: "image/jpeg", quality: 0.85 }));
 }

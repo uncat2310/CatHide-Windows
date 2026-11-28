@@ -54,7 +54,7 @@ declare global {
 export const canDetect = inTauri || (import.meta.env.DEV && typeof window !== "undefined");
 
 /** Read the image (unmasked, at texture size) and return what looks sensitive. */
-export async function findSensitive(c: MaskCompositor, item: ImageItem): Promise<Suggestion[]> {
+export async function findSensitive(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }): Promise<Suggestion[]> {
   const w = item.texWidth;
   const h = item.texHeight;
   let found: Detection;
@@ -121,16 +121,22 @@ const RULES: Rule[] = [
   { kind: "phone", re: /(?<![\d+][ -]?)(?:\+?65[ -]?)?[3689]\d{3}[ -]?\d{4}(?![ -]?\d)/g },
   { kind: "phone", re: /\+\d{1,3}[ -]?\d(?:[ -]?\d){6,13}(?!\d)/g },
   { kind: "phone", re: /(?<!\d)0\d{2,3}-\d{7,8}(?!\d)/g },
-  // After a label: 收件人 张三 / Name: Tan Ah Kow.
-  {
-    kind: "name",
-    re: new RegExp(`(?:收件人|收货人|寄件人|联系人|姓名|客户|户名|Name|Recipient)\\s*[:：]?\\s*([${CJK}·]{2,8}|[A-Z][A-Za-z'.-]+(?: [A-Z][A-Za-z'.-]+){0,3})`, "g"),
-    group: 1,
-    check: (t) => {
-      const v = t.replace(NAME_STOP, "");
-      return v.length >= 2 ? v.slice(0, /[A-Za-z]/.test(v) ? undefined : 4) : null;
-    },
-  },
+  // After a label: 收件人 张三 / Name: Tan Ah Kow. Words that also appear in running text
+  // (甲方, 房东…) count only when a colon follows (OCR sometimes reads it as 。).
+  ...[
+    "(?:收件人|收货人|寄件人|联系人|姓名|户名|开户名|持卡人|Name|Recipient)[)）]?\\s*[:：。]?",
+    "(?:出租人|承租人|房东|租客|业主|甲方|乙方|客户|申请人|借款人|担保人|Tenant|Landlord)[)）]?\\s*[:：。]",
+  ].map(
+    (label): Rule => ({
+      kind: "name",
+      re: new RegExp(`${label}\\s*([${CJK}·]{2,8}|[A-Z][A-Za-z'.-]+(?: [A-Z][A-Za-z'.-]+){0,3})`, "g"),
+      group: 1,
+      check: (t) => {
+        const v = t.replace(NAME_STOP, "");
+        return v.length >= 2 ? v.slice(0, /[A-Za-z]/.test(v) ? undefined : 4) : null;
+      },
+    }),
+  ),
   // A short Chinese name right before a mobile number, as on parcel labels: 林小满 13912345678.
   { kind: "name", re: new RegExp(`(?<![${CJK}])([${CJK}]{2,3})\\s*(?=(?:\\+?86)?1[3-9]\\d{9}(?!\\d))`, "g"), group: 1, check: (t) => t.replace(NAME_STOP, "") || null },
   // Chinese addresses: …省/市/区/县 … 路/街/号/幢/室…
@@ -175,9 +181,13 @@ function lineText(words: Detection["lines"][number]["words"]) {
   const glyphs: (Glyph | null)[] = [];
   words.forEach((w, i) => {
     const chars = Array.from(w.text);
-    // Windows OCR often splits a number into pieces ("1 39 1234 5678"): keep digits together.
+    // A space only where the page shows one: Windows OCR also splits inside words and numbers
+    // ("1 39 1234 5678", "demo1 1@example.com", "+ 65"). Digits always stay together.
     const prev = text[text.length - 1];
-    if (i > 0 && isAsciiWord(prev) && isAsciiWord(chars[0]) && !(/\d/.test(prev) && /\d/.test(chars[0]))) {
+    const before = words[i - 1];
+    const gap = before ? w.rect.x - (before.rect.x + before.rect.w) : 0;
+    const spaced = before && gap > 0.22 * Math.max(w.rect.h, before.rect.h);
+    if (i > 0 && isAsciiWord(prev) && isAsciiWord(chars[0]) && spaced && !(/\d/.test(prev) && /\d/.test(chars[0]))) {
       text += " ";
       glyphs.push(null);
     }
