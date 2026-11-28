@@ -1,0 +1,327 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ChevronLeft, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
+import appIcon from "../assets/app-icon.png";
+import { customCaption, inTauri, isMac, MOD } from "../lib/platform";
+import { Glass } from "./Glass";
+import { useDismiss } from "./useDismiss";
+
+export interface TitleInfo {
+  name: string;
+  ext: string;
+  dims: string;
+  position: string | null;
+}
+
+interface Props {
+  hasImage: boolean;
+  title: TitleInfo | null;
+  multi: boolean;
+  theme: ThemeMode;
+  canUndo: boolean;
+  canRedo: boolean;
+  comparing: boolean;
+  onBack: () => void;
+  onOpen: () => void;
+  onExport: (batch: boolean) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onClear: () => void;
+  onCrop: () => void;
+  onCompare: (on: boolean) => void;
+  onTheme: (t: ThemeMode) => void;
+  onRename: (stem: string) => void;
+}
+
+const ICON = { size: 17, strokeWidth: 1.75 };
+
+/**
+ * The 52px bar the Mac app gets from its transparent window toolbar: navigation group on the
+ * left, file name in the middle, edit group and appearance on the right. On Windows it is also
+ * the window's drag region and carries the caption buttons.
+ */
+export function TitleBar(p: Props) {
+  return isMac ? <MacTitleBar {...p} /> : <WinTitleBar {...p} />;
+}
+
+/** Mac: same arrangement as the SwiftUI toolbar (traffic lights, nav group, centred title, edit group). */
+function MacTitleBar(p: Props) {
+  return (
+    <header className="titlebar mac" data-tauri-drag-region>
+      {p.hasImage && (
+        <Glass className="capsule" role="toolbar" aria-label="文件">
+          <BackButton {...p} />
+          <OpenButton {...p} />
+          <ExportButton {...p} />
+        </Glass>
+      )}
+      {p.hasImage && p.title && (
+        <div className="tb-center" data-tauri-drag-region>
+          <Glass className="capsule tb-title">
+            <TitleContent info={p.title} onRename={p.onRename} />
+          </Glass>
+        </div>
+      )}
+      <div className="tb-right">
+        {p.hasImage && (
+          <Glass className="capsule" role="toolbar" aria-label="编辑">
+            <EditButtons {...p} />
+          </Glass>
+        )}
+        <ThemeButton {...p} />
+      </div>
+    </header>
+  );
+}
+
+/**
+ * Windows: the two toolbars hug the centred file name — [file · theme] [name] [edit] — so the
+ * middle reads as one balanced group, while the corners hold the app icon (left) and the
+ * caption buttons (right), as in other Windows apps. The theme toggle lives in the left toolbar,
+ * or next to the app name on the home screen.
+ */
+function WinTitleBar(p: Props) {
+  const themeBtn = (
+    <button className="tbtn" onClick={() => p.onTheme(THEME_NEXT[p.theme])} data-tip={themeTitle(p.theme)} aria-label="外观主题">
+      <ThemeIcon theme={p.theme} />
+    </button>
+  );
+  return (
+    <header className="titlebar win" data-tauri-drag-region>
+      <div className={p.hasImage ? "tb-side left" : "tb-side left at-home"} data-tauri-drag-region>
+        <div className="app-id" data-tauri-drag-region>
+          <img src={appIcon} alt="" width={20} height={20} draggable={false} data-tauri-drag-region />
+          <span data-tauri-drag-region>猫猫藏藏</span>
+        </div>
+        {p.hasImage ? (
+          <Glass className="capsule" role="toolbar" aria-label="文件">
+            <BackButton {...p} />
+            <OpenButton {...p} />
+            <ExportButton {...p} />
+            <span className="cap-gap" aria-hidden="true" />
+            {themeBtn}
+          </Glass>
+        ) : (
+          <Glass className="capsule theme-pill" shadow={0.6}>
+            <button onClick={() => p.onTheme(THEME_NEXT[p.theme])} data-tip={themeTitle(p.theme)} aria-label="外观主题">
+              <ThemeIcon theme={p.theme} size={15} />
+              <span>{THEME_SHORT[p.theme]}</span>
+            </button>
+          </Glass>
+        )}
+      </div>
+      <div className="tb-center" data-tauri-drag-region>
+        {p.hasImage && p.title && (
+          <Glass className="capsule tb-title">
+            <TitleContent info={p.title} onRename={p.onRename} />
+          </Glass>
+        )}
+      </div>
+      <div className="tb-side right" data-tauri-drag-region>
+        {p.hasImage && (
+          <Glass className="capsule" role="toolbar" aria-label="编辑">
+            <EditButtons {...p} grouped />
+          </Glass>
+        )}
+        {customCaption && <WindowControls />}
+      </div>
+    </header>
+  );
+}
+
+function BackButton(p: Props) {
+  return (
+    <button className="tbtn" onClick={p.onBack} data-tip={`关闭图片并返回主界面 (${MOD}Shift+W)`} aria-label="返回">
+      <ChevronLeft {...ICON} strokeWidth={2} />
+    </button>
+  );
+}
+
+function OpenButton(p: Props) {
+  return (
+    <button className="tbtn" onClick={p.onOpen} data-tip={`打开图片或文件夹 (${MOD}O)`} aria-label="打开">
+      <Folder {...ICON} />
+    </button>
+  );
+}
+
+function ExportButton(p: Props) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="menu-anchor">
+      <button
+        className="tbtn"
+        onClick={() => (p.multi ? setOpen((v) => !v) : p.onExport(false))}
+        data-tip={p.multi ? `导出当前图 (${MOD}S) 或批量导出 (${MOD}Shift+S)` : `导出图片 (${MOD}S)`}
+        aria-label="导出"
+        aria-haspopup={p.multi ? "menu" : undefined}
+        aria-expanded={p.multi ? open : undefined}
+      >
+        <Share {...ICON} />
+      </button>
+      {open && (
+        <Menu onClose={() => setOpen(false)} align={isMac ? "left" : "right"}>
+          <button role="menuitem" onClick={() => (setOpen(false), p.onExport(false))}>
+            导出当前图
+          </button>
+          <button role="menuitem" onClick={() => (setOpen(false), p.onExport(true))}>
+            批量导出
+          </button>
+        </Menu>
+      )}
+    </div>
+  );
+}
+
+function EditButtons(p: Props & { grouped?: boolean }) {
+  return (
+    <>
+      <button className="tbtn" onClick={p.onUndo} disabled={!p.canUndo} data-tip={`撤销上一笔 (${MOD}Z)`} aria-label="撤销">
+        <Undo2 {...ICON} />
+      </button>
+      <button className="tbtn" onClick={p.onRedo} disabled={!p.canRedo} data-tip={`重做 (${MOD}${isMac ? "Shift+Z" : "Y"})`} aria-label="重做">
+        <Redo2 {...ICON} />
+      </button>
+      <button className="tbtn" onClick={p.onClear} disabled={!p.canUndo} data-tip={`清空所有打码 (${MOD}Shift+K)`} aria-label="清空">
+        <RotateCcw {...ICON} />
+      </button>
+      {p.grouped && <span className="cap-gap" aria-hidden="true" />}
+      <button className="tbtn strong" onClick={p.onCrop} data-tip="裁剪与旋转 (C)" aria-label="裁剪">
+        <Crop {...ICON} />
+      </button>
+      <button
+        className={p.comparing ? "tbtn strong active" : "tbtn strong"}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          p.onCompare(true);
+        }}
+        onPointerUp={() => p.onCompare(false)}
+        onPointerCancel={() => p.onCompare(false)}
+        data-tip="按住对比原图（或按住 \ 键）"
+        aria-label="按住对比原图"
+        aria-pressed={p.comparing}
+      >
+        <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />
+      </button>
+    </>
+  );
+}
+
+function ThemeIcon({ theme, size = 17 }: { theme: ThemeMode; size?: number }) {
+  const props = { size, strokeWidth: 1.75 };
+  return theme === "light" ? <Sun {...props} /> : theme === "dark" ? <MoonStar {...props} /> : <Contrast {...props} />;
+}
+
+const THEME_SHORT: Record<ThemeMode, string> = { system: "跟随系统", light: "白天", dark: "黑夜" };
+
+function themeTitle(theme: ThemeMode) {
+  return `外观：${THEME_TITLE[theme]}（点击切换为${THEME_TITLE[THEME_NEXT[theme]]}）`;
+}
+
+/** Mac: glass circle at the far right, like the SwiftUI toolbar item. */
+function ThemeButton(p: Props) {
+  return (
+    <Glass className="capsule round">
+      <button className="tbtn" onClick={() => p.onTheme(THEME_NEXT[p.theme])} data-tip={themeTitle(p.theme)} aria-label="外观主题">
+        <ThemeIcon theme={p.theme} />
+      </button>
+    </Glass>
+  );
+}
+
+/** File name (click to rename), position badge and pixel size. */
+function TitleContent({ info, onRename }: { info: TitleInfo; onRename: (stem: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (editing) input.current?.select();
+  }, [editing]);
+  const commit = () => {
+    if (draft.trim()) onRename(draft.trim());
+    setEditing(false);
+  };
+  return (
+    <>
+      {editing ? (
+        <div className="rename">
+          <input
+            ref={input}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commit();
+              if (e.key === "Escape") setEditing(false);
+            }}
+            onBlur={commit}
+            aria-label="输入新文件名"
+            placeholder="输入新文件名"
+          />
+          {info.ext && <span className="ext">.{info.ext}</span>}
+        </div>
+      ) : (
+        <button
+          className="title-btn"
+          onClick={() => {
+            setDraft(info.name);
+            setEditing(true);
+          }}
+          data-tip="点击重命名文件"
+        >
+          {info.position && <span className="badge">{info.position}</span>}
+          <span className="fname">
+            {info.name}
+            {info.ext && `.${info.ext}`}
+          </span>
+          {info.dims && (
+            <>
+              <span className="dot">·</span>
+              <span className="dims">{info.dims}</span>
+            </>
+          )}
+          <Pencil size={11} strokeWidth={2.2} className="pencil" />
+        </button>
+      )}
+    </>
+  );
+}
+
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    if (!inTauri) return;
+    const w = getCurrentWindow();
+    let un: (() => void) | undefined;
+    w.isMaximized().then(setMaximized);
+    w.onResized(() => w.isMaximized().then(setMaximized)).then((u) => (un = u));
+    return () => un?.();
+  }, []);
+  const act = (f: (w: ReturnType<typeof getCurrentWindow>) => Promise<void>) => () => {
+    if (inTauri) void f(getCurrentWindow());
+  };
+  return (
+    <div className="caption" role="group" aria-label="窗口">
+      <button onClick={act((w) => w.minimize())} aria-label="最小化" data-tip="最小化">
+        <Minus size={15} strokeWidth={1.4} />
+      </button>
+      <button onClick={act((w) => w.toggleMaximize())} aria-label={maximized ? "还原" : "最大化"} data-tip={maximized ? "还原" : "最大化"}>
+        {maximized ? <Copy size={12} strokeWidth={1.4} /> : <Square size={12} strokeWidth={1.4} />}
+      </button>
+      <button className="close" onClick={act((w) => w.close())} aria-label="关闭" data-tip="关闭">
+        <X size={16} strokeWidth={1.4} />
+      </button>
+    </div>
+  );
+}
+
+/** Small glass popover menu that closes on outside click or Escape. */
+export function Menu({ children, onClose, align, up }: { children: React.ReactNode; onClose: () => void; align: "left" | "center" | "right"; up?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(ref, onClose, { includeParent: true });
+  return (
+    <Glass ref={ref} radius={12} frost={0.34} className={`menu ${align} ${up ? "up" : "down"}`} role="menu">
+      {children}
+    </Glass>
+  );
+}

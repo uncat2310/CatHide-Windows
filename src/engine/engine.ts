@@ -1,0 +1,354 @@
+import { GlassRenderer } from "./renderer";
+import { clamp, stepSprings } from "./spring";
+import { DEFAULT_GLASS, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
+
+export interface SurfaceOptions {
+  /** Corner radius in CSS px, or "capsule" for fully rounded ends. */
+  radius: number | "capsule";
+  /** Extra frosting for legibility of the content on top (0–0.5). */
+  frost?: number;
+  /** Extra width (CSS px) added symmetrically, e.g. while the Dock magnifies. */
+  extraWidth?: () => number;
+  /** Drop shadow strength, 0–1 (default 1). */
+  shadow?: number;
+}
+
+export interface LensProvider {
+  /** Called once per frame; returns the lens to draw or null. */
+  update(): Lens | null;
+}
+
+type Ticker = (dt: number) => void;
+
+/** Drawing tools get the left button; panning is right/middle drag or Space + drag. */
+export interface CanvasTool {
+  /** Return true to take the gesture (the pointer is then captured until up). */
+  down(e: PointerEvent): boolean;
+  move(e: PointerEvent): void;
+  up(e: PointerEvent): void;
+  /** Pointer position for the brush cursor, or null when it leaves the canvas. */
+  hover(e: PointerEvent | null): void;
+}
+type ViewListener = (v: View) => void;
+
+// Same limits as MosaicDocumentState / MosaicCanvasView on the Mac.
+export const MIN_ZOOM = 0.1;
+export const MAX_ZOOM = 8;
+const MAX_FIT = 2;
+const ZOOM_STEP = 1.25;
+const TOP_INSET = 54;
+
+/**
+ * Drives the frame loop: steps springs, lets controls update, gathers glass shapes from
+ * registered DOM elements, and re-renders only when something visible changed.
+ */
+export class GlassEngine {
+  readonly renderer: GlassRenderer;
+  params: GlassParams = { ...DEFAULT_GLASS };
+  view: View = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
+  image: SceneImage | null = null;
+  /** Opacity of the app background around the image (< 1 lets a Mica window backdrop show through). */
+  backdropAlpha = 1;
+
+  private surfaces = new Map<HTMLElement, SurfaceOptions>();
+  private lenses = new Set<LensProvider>();
+  private tickers = new Set<Ticker>();
+  private viewListeners = new Set<ViewListener>();
+  private theme: Theme;
+  private lastKey = "";
+  private force = true;
+  private raf = 0;
+  private last = performance.now();
+  private bottomInset = 74;
+  private cleanup: (() => void)[] = [];
+  private tool: CanvasTool | null = null;
+  private spaceDown = false;
+
+  constructor(private canvas: HTMLCanvasElement, readonly overlay: HTMLElement) {
+    this.renderer = new GlassRenderer(canvas);
+    this.theme = readTheme();
+    this.resize();
+
+    const ro = new ResizeObserver(() => this.resize());
+    ro.observe(canvas);
+    const mo = new MutationObserver(() => this.refreshTheme());
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    const mq = matchMedia("(prefers-color-scheme: dark)");
+    const onScheme = () => this.refreshTheme();
+    mq.addEventListener("change", onScheme);
+    this.cleanup.push(() => ro.disconnect(), () => mo.disconnect(), () => mq.removeEventListener("change", onScheme));
+    this.attachPanZoom();
+
+    const loop = (now: number) => {
+      this.frame(now);
+      this.raf = requestAnimationFrame(loop);
+    };
+    this.raf = requestAnimationFrame(loop);
+  }
+
+  destroy() {
+    cancelAnimationFrame(this.raf);
+    this.cleanup.forEach((f) => f());
+  }
+
+  // ---- registration ----
+  addSurface(el: HTMLElement, opts: SurfaceOptions) {
+    this.surfaces.set(el, opts);
+    return () => void this.surfaces.delete(el);
+  }
+  addLens(p: LensProvider) {
+    this.lenses.add(p);
+    return () => void this.lenses.delete(p);
+  }
+  addTicker(fn: Ticker) {
+    this.tickers.add(fn);
+    return () => void this.tickers.delete(fn);
+  }
+  onView(fn: ViewListener) {
+    this.viewListeners.add(fn);
+    fn(this.view);
+    return () => void this.viewListeners.delete(fn);
+  }
+
+  setTool(tool: CanvasTool | null) {
+    this.tool = tool;
+  }
+
+  get canvasEl() {
+    return this.canvas;
+  }
+
+  /** Screen point → image (texture) pixels. */
+  viewToImage(clientX: number, clientY: number) {
+    const r = this.canvas.getBoundingClientRect();
+    return { x: (clientX - r.left - this.view.x) / this.view.zoom, y: (clientY - r.top - this.view.y) / this.view.zoom };
+  }
+
+  // ---- image & view ----
+  /** Swap the texture shown (composite / original) without refitting the view. */
+  setSceneTexture(tex: WebGLTexture) {
+    if (!this.image || this.image.tex === tex) {
+      this.force = true;
+      return;
+    }
+    this.image = { ...this.image, tex };
+    this.force = true;
+  }
+
+  setImage(img: SceneImage | null) {
+    this.image = img;
+    this.fit();
+    this.force = true;
+  }
+
+  /** Space reserved under the image for the floating controls (162 with the filmstrip, 74 without). */
+  setBottomInset(px: number) {
+    if (px === this.bottomInset) return;
+    this.bottomInset = px;
+    if (this.view.mode === "fit") this.fit();
+  }
+
+  get isZoomedBeyondFit() {
+    return this.view.mode === "custom" && this.view.zoom > this.view.fit * 1.04;
+  }
+
+  /** Fit the image in the open area between the title bar and the bottom controls (max 2×). */
+  fit() {
+    const fit = this.fitScale();
+    const W = this.canvas.clientWidth;
+    const vh = this.viewportHeight();
+    if (!this.image) {
+      this.view = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
+    } else {
+      const { width: iw, height: ih } = this.image;
+      this.view = { zoom: fit, fit, mode: "fit", x: (W - iw * fit) / 2, y: TOP_INSET + (vh - ih * fit) / 2 };
+    }
+    this.emitView();
+  }
+
+  zoomIn() {
+    this.zoomAt(this.view.zoom * ZOOM_STEP);
+  }
+  zoomOut() {
+    this.zoomAt(this.view.zoom / ZOOM_STEP);
+  }
+
+  /** Zoom to `zoom` (image px → CSS px) keeping the screen point (cx, cy) fixed. */
+  zoomAt(zoom: number, cx = this.canvas.clientWidth / 2, cy = TOP_INSET + this.viewportHeight() / 2) {
+    if (!this.image) return;
+    const v = this.view;
+    const z = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+    v.x = cx - ((cx - v.x) * z) / v.zoom;
+    v.y = cy - ((cy - v.y) * z) / v.zoom;
+    v.zoom = z;
+    v.mode = "custom";
+    this.emitView();
+  }
+
+  panBy(dx: number, dy: number) {
+    if (!this.image || this.view.mode === "fit") return;
+    this.view.x += dx;
+    this.view.y += dy;
+    this.emitView();
+  }
+
+  private viewportHeight() {
+    return Math.max(80, this.canvas.clientHeight - TOP_INSET - this.bottomInset);
+  }
+
+  private fitScale() {
+    if (!this.image) return 1;
+    const availW = Math.max(80, this.canvas.clientWidth - 48);
+    const availH = Math.max(80, this.viewportHeight() - 28);
+    return Math.min(availW / Math.max(1, this.image.width), availH / Math.max(1, this.image.height), MAX_FIT);
+  }
+
+  private emitView() {
+    for (const fn of this.viewListeners) fn(this.view);
+  }
+
+  // ---- internals ----
+  private resize() {
+    this.renderer.resize(this.canvas.clientWidth, this.canvas.clientHeight, window.devicePixelRatio);
+    if (this.view.mode === "fit") this.fit();
+    else this.view.fit = this.fitScale();
+    this.force = true;
+  }
+
+  private refreshTheme() {
+    this.theme = readTheme();
+    this.force = true;
+  }
+
+  private attachPanZoom() {
+    const c = this.canvas;
+    let pan: { x: number; y: number } | null = null;
+    let drawing = false;
+    const panCursor = () => c.classList.toggle("pan-ready", this.spaceDown && this.view.mode === "custom");
+    const down = (e: PointerEvent) => {
+      if (e.button === 0 && !this.spaceDown && this.tool?.down(e)) {
+        c.setPointerCapture(e.pointerId);
+        drawing = true;
+        return;
+      }
+      // Right / middle drag, or Space + left drag, pans a zoomed-in image (fit mode stays centred).
+      if (this.view.mode === "fit" || !(e.button === 1 || e.button === 2 || (e.button === 0 && this.spaceDown))) return;
+      e.preventDefault();
+      c.setPointerCapture(e.pointerId);
+      pan = { x: e.clientX, y: e.clientY };
+      c.classList.add("panning");
+    };
+    const move = (e: PointerEvent) => {
+      if (drawing) {
+        this.tool?.move(e);
+      } else if (pan) {
+        this.panBy(e.clientX - pan.x, e.clientY - pan.y);
+        pan = { x: e.clientX, y: e.clientY };
+      }
+      this.tool?.hover(this.spaceDown || pan ? null : e);
+    };
+    const up = (e: PointerEvent) => {
+      if (drawing) {
+        drawing = false;
+        this.tool?.up(e);
+      }
+      pan = null;
+      c.classList.remove("panning");
+    };
+    const leave = () => this.tool?.hover(null);
+    const wheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (!this.image) return;
+      // Pinch on a precision touchpad arrives as ctrl+wheel with small deltas.
+      const k = e.ctrlKey ? 0.01 : 0.0015;
+      this.zoomAt(this.view.zoom * Math.exp(-e.deltaY * k), e.clientX, e.clientY);
+    };
+    const menu = (e: MouseEvent) => e.preventDefault();
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== " " || (e.target as HTMLElement)?.closest?.("input, textarea, button")) return;
+      e.preventDefault();
+      this.spaceDown = e.type === "keydown";
+      panCursor();
+    };
+    c.addEventListener("pointerdown", down);
+    c.addEventListener("pointermove", move);
+    c.addEventListener("pointerup", up);
+    c.addEventListener("pointercancel", up);
+    c.addEventListener("pointerleave", leave);
+    c.addEventListener("wheel", wheel, { passive: false });
+    c.addEventListener("contextmenu", menu);
+    window.addEventListener("keydown", key);
+    window.addEventListener("keyup", key);
+    this.cleanup.push(() => {
+      c.removeEventListener("pointerdown", down);
+      c.removeEventListener("pointermove", move);
+      c.removeEventListener("pointerup", up);
+      c.removeEventListener("pointercancel", up);
+      c.removeEventListener("pointerleave", leave);
+      c.removeEventListener("wheel", wheel);
+      c.removeEventListener("contextmenu", menu);
+      window.removeEventListener("keydown", key);
+      window.removeEventListener("keyup", key);
+    });
+  }
+
+  private collectShapes(): GlassShape[] {
+    const out: GlassShape[] = [];
+    for (const [el, o] of this.surfaces) {
+      if (!el.isConnected) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      const half = Math.min(r.width, r.height) / 2;
+      out.push({
+        cx: r.left + r.width / 2,
+        cy: r.top + r.height / 2,
+        hw: r.width / 2 + (o.extraWidth?.() ?? 0) / 2,
+        hh: r.height / 2,
+        radius: o.radius === "capsule" ? half : Math.min(o.radius, half),
+        frost: o.frost ?? 0,
+        shadow: o.shadow ?? 1,
+      });
+    }
+    return out;
+  }
+
+  private frame(now: number) {
+    const dt = Math.min(0.05, (now - this.last) / 1000);
+    this.last = now;
+    stepSprings(dt);
+    for (const t of this.tickers) t(dt);
+
+    const lenses: Lens[] = [];
+    for (const p of this.lenses) {
+      const L = p.update();
+      if (L) lenses.push(L);
+    }
+    const shapes = this.collectShapes();
+    const v = this.view;
+    const key =
+      shapes.map((s) => `${s.cx.toFixed(1)},${s.cy.toFixed(1)},${s.hw.toFixed(1)},${s.hh.toFixed(1)}`).join(";") +
+      "|" + lenses.map((L) => `${L.cx.toFixed(1)},${L.cy.toFixed(1)},${L.hw.toFixed(1)},${L.hh.toFixed(1)},${L.amt.toFixed(3)}`).join(";") +
+      "|" + `${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zoom.toFixed(4)}` +
+      "|" + Object.values(this.params).join(",");
+    if (!this.force && key === this.lastKey) return;
+    this.lastKey = key;
+    this.force = false;
+    this.renderer.render({ image: this.image, view: v, shapes, lenses, params: this.params, theme: this.theme, backdropAlpha: this.backdropAlpha });
+  }
+}
+
+function rgb(v: string, fallback: string): [number, number, number] {
+  const hex = (v.trim() || fallback).replace("#", "");
+  const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+  const n = parseInt(full, 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function readTheme(): Theme {
+  const cs = getComputedStyle(document.documentElement);
+  return {
+    dark: cs.getPropertyValue("--dark").trim() === "1",
+    bg: rgb(cs.getPropertyValue("--canvas"), "f6f7f9"),
+    surface: rgb(cs.getPropertyValue("--surface"), "fbfbfd"),
+  };
+}
