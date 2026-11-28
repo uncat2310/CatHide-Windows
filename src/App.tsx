@@ -615,7 +615,6 @@ export default function App() {
                   onEffect={setEffect}
                   onGranularity={setGranularity}
                   onBrushSize={setBrushSize}
-                  onZoomScrubbing={() => {}}
                 />
               )}
               {multi && !cropping && (

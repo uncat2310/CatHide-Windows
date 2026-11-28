@@ -152,7 +152,7 @@ button:disabled { cursor: default; }
 .cap-gap { width: 6px; flex: none; }
 .app-id {
   display: flex; align-items: center; gap: 8px; padding-left: 8px; height: 100%; flex: none;
-  font-size: 12.5px; font-weight: 600; color: var(--fg-88); letter-spacing: 0.02em; white-space: nowrap;
+  font-size: 12.5px; font-weight: 600; color: var(--fg-88); letter-spacing: 0.02em; white-space: nowrap; text-shadow: var(--halo);
 }
 .app-id img { display: block; filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.12)); }
 .capsule { height: 36px; display: flex; align-items: center; padding: 0 2px; border-radius: 999px; }
@@ -184,12 +184,12 @@ button:disabled { cursor: default; }
   max-width: 100%; min-width: 0; cursor: default; border-radius: 999px;
 }
 .title-btn .badge {
-  font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg-78);
+  font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg-88);
   padding: 1px 6px; border-radius: 999px; background: var(--fg-08); flex: none;
 }
 .title-btn .fname { font-size: 13px; font-weight: 650; text-shadow: var(--halo); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .title-btn .dot { color: var(--fg-35); flex: none; }
-.title-btn .dims { font-size: 12px; color: var(--fg-65); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.title-btn .dims { font-size: 12px; color: var(--fg-78); text-shadow: var(--halo); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
 .title-btn .pencil { color: var(--fg-65); opacity: 0; transition: opacity 0.14s; flex: none; }
 .title-btn:hover .pencil { opacity: 1; }
 .rename { display: flex; align-items: center; gap: 3px; padding: 0 12px; height: 36px; }
@@ -204,6 +204,7 @@ button:disabled { cursor: default; }
 .caption button {
   width: 46px; height: 100%; border: 0; background: transparent; display: grid; place-items: center; color: var(--fg-88); padding: 0;
 }
+.caption svg { filter: drop-shadow(0 0 3px var(--canvas)); }
 .caption button:hover { background: var(--caption-hover); }
 .caption button.close:hover { background: #c42b1c; color: #fff; }
 

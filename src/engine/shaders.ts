@@ -55,6 +55,9 @@ void main(){
       vec3 chk = mod(q.x + q.y, 2.0) < 0.5 ? vec3(0.86) : vec3(0.94);
       vec4 t = texture(uImg, uv);
       c = mix(chk, t.rgb, t.a);
+      // Zoomed in, the image runs under the title bar: fade its top edge toward the canvas colour so
+      // the app name and caption buttons (which have no glass) stay readable, like Photos does.
+      c = mix(c, uBg, 0.7 * smoothstep(84.0 * uDpr, 0.0, p.y));
       if (-d < uDpr) c = mix(c, mix(vec3(0.0), vec3(1.0), uDark), mix(0.10, 0.12, uDark));
     }
   }

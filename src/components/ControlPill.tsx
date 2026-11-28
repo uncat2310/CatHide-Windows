@@ -43,7 +43,6 @@ interface Props {
   onEffect: (e: Effect) => void;
   onGranularity: (g: Granularity) => void;
   onBrushSize: (n: number) => void;
-  onZoomScrubbing: (active: boolean) => void;
 }
 
 /** The floating glass capsule above the filmstrip: tool, brush, style, strength and zoom. */
@@ -66,7 +65,7 @@ export function ControlPill(p: Props) {
         />
       </div>
       <Divider />
-      <ZoomScrubControl onActive={p.onZoomScrubbing} />
+      <ZoomScrubControl />
     </Glass>
   );
 }
@@ -176,14 +175,12 @@ function EffectMenu({ effect, onChange }: { effect: Effect; onChange: (e: Effect
   );
 }
 
-function ZoomScrubControl({ onActive }: { onActive: (a: boolean) => void }) {
+function ZoomScrubControl() {
   const engine = useEngine();
   const el = useRef<HTMLDivElement>(null);
-  const cb = useRef(onActive);
-  cb.current = onActive;
   const icons = useMemo(() => ({ minus: iconHtml(ZoomOutIcon, 13, 2.1), plus: iconHtml(ZoomInIcon, 13, 2.1) }), []);
   useEffect(() => {
-    const z = new ZoomScrub(engine, el.current!, icons, (a) => cb.current(a));
+    const z = new ZoomScrub(engine, el.current!, icons);
     return () => z.destroy();
   }, [engine, icons]);
   return <div ref={el} />;

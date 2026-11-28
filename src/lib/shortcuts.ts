@@ -52,7 +52,7 @@ const STORAGE = "catHide.customShortcuts.v1";
 const DEFAULTS = Object.fromEntries(ACTIONS.map((a) => [a.id, a.def])) as Record<Action, Combo>;
 const MODIFIERS = new Set(["control", "shift", "alt", "meta", "os", "capslock", "tab", "escape"]);
 
-export const sameCombo = (a: Combo, b: Combo) => a.key === b.key && !!a.ctrl === !!b.ctrl && !!a.shift === !!b.shift && !!a.alt === !!b.alt;
+const sameCombo = (a: Combo, b: Combo) => a.key === b.key && !!a.ctrl === !!b.ctrl && !!a.shift === !!b.shift && !!a.alt === !!b.alt;
 
 /** Combo for a key press, or null for a bare modifier / reserved key. Ctrl+, opens settings. */
 export function comboFromEvent(e: KeyboardEvent): Combo | null {
