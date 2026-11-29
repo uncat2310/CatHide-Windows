@@ -115,7 +115,17 @@ void main(){
     float l = dot(g, vec3(0.299, 0.587, 0.114));
     g = clamp(mix(vec3(l), g, uSat), 0.0, 1.0);
     // Look approved in the web prototype: white frost (charcoal in dark), bright rim, soft inner glow.
-    g = mix(g, uTintColor, clamp((uTint + fr) * mix(1.0, 1.5, uDark), 0.0, 0.92));
+    float tint = clamp((uTint + fr) * mix(1.0, 1.5, uDark), 0.0, 0.92);
+    // Legibility, like the system glass: where the backdrop is too dark for dark text (light
+    // theme) or too bright for light text (dark theme), panels with text frost more, just enough
+    // to bring the backdrop to a readable brightness. Over suitable content nothing changes.
+    if (fr > 0.001) {
+      float tl = dot(uTintColor, vec3(0.299, 0.587, 0.114));
+      float needLight = (0.74 - l) / max(tl - l, 1e-3);
+      float needDark = (l - 0.30) / max(l - tl, 1e-3);
+      tint = max(tint, clamp(mix(needLight, needDark, uDark), 0.0, 0.9) * smoothstep(0.0, 0.08, fr));
+    }
+    g = mix(g, uTintColor, tint);
     g += mix(0.10, 0.05, uDark) * pow(1.0 - x, 4.0) * uSpec * 2.0;
     vec2 L = normalize(vec2(-0.5, -0.86));
     float ln = dot(n, L);

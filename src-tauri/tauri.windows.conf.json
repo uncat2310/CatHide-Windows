@@ -19,7 +19,8 @@
           "effects": [
             "acrylic"
           ]
-        }
+        },
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-component-update --disable-background-networking --no-pings"
       }
     ]
   }

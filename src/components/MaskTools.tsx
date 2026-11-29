@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useEngine } from "../engine/EngineContext";
 import { MaskCompositor } from "../engine/mask";
 import type { ImageItem } from "../lib/images";
-import type { Effect, Granularity, Tool } from "../lib/model";
+import { inkPixels, isInkTool, type Effect, type Granularity, type InkColor, type InkWidth, type Tool } from "../lib/model";
 import type { CropRect, Rotation } from "../lib/crop";
 import { brushDiameter, type Stroke } from "../lib/strokes";
 
@@ -12,6 +12,8 @@ interface Props {
   effect: Effect;
   granularity: Granularity;
   brushSize: number;
+  inkColor: InkColor;
+  inkWidth: InkWidth;
   comparing: boolean;
   /** Rotation and crop to show (while cropping: the draft rotation and the full image). */
   rot: Rotation;
@@ -25,7 +27,7 @@ interface Props {
 
 /**
  * Connects canvas input to the GPU compositor: brush and eraser strokes, rectangle selection,
- * live preview while drawing, and the brush ring that follows the pointer.
+ * pen and arrow ink, live preview while drawing, and the brush ring that follows the pointer.
  */
 export function MaskTools(p: Props) {
   const engine = useEngine();
@@ -114,7 +116,7 @@ export function MaskTools(p: Props) {
       const el = ring.current;
       if (!el) return;
       const { item, tool, disabled } = latest.current;
-      if (!e || !item || tool === "rectangle" || disabled) {
+      if (!e || !item || tool === "rectangle" || isInkTool(tool) || disabled) {
         el.style.opacity = "0";
         return;
       }
@@ -137,13 +139,19 @@ export function MaskTools(p: Props) {
 
     engine.setTool({
       down(e) {
-        const { item, tool, effect, granularity, brushSize, disabled } = latest.current;
+        const { item, tool, effect, granularity, brushSize, inkColor, inkWidth, disabled } = latest.current;
         const pt = toImage(e);
         if (!item || !pt || disabled) return false;
-        const d = brushDiameter(brushSize, item.width, item.height);
+        const d = isInkTool(tool) ? inkPixels(inkWidth, item.width, item.height) : brushDiameter(brushSize, item.width, item.height);
         const pad = tool === "rectangle" ? 0 : d / 2;
         if (pt[0] < -pad || pt[1] < -pad || pt[0] > item.width + pad || pt[1] > item.height + pad) return false;
-        if (tool === "rectangle") {
+        if (tool === "arrow") {
+          start = pt;
+          stroke = { tool, diameter: d, points: [pt, pt], effect, granularity, color: inkColor };
+        } else if (tool === "pen") {
+          stroke = { tool, diameter: d, points: [pt], effect, granularity, color: inkColor };
+          dirty = true;
+        } else if (tool === "rectangle") {
           start = [Math.min(Math.max(pt[0], 0), item.width), Math.min(Math.max(pt[1], 0), item.height)];
           stroke = { tool, diameter: 0, points: [], rect: { x: start[0], y: start[1], w: 0, h: 0 }, effect, granularity };
         } else {
@@ -156,7 +164,9 @@ export function MaskTools(p: Props) {
         const item = latest.current.item;
         const pt = toImage(e);
         if (!stroke || !pt || !item) return;
-        if (stroke.rect && start) {
+        if (stroke.tool === "arrow" && start) {
+          stroke = { ...stroke, points: [start, pt] };
+        } else if (stroke.rect && start) {
           const x = Math.min(Math.max(pt[0], 0), item.width);
           const y = Math.min(Math.max(pt[1], 0), item.height);
           stroke = { ...stroke, rect: { x: Math.min(start[0], x), y: Math.min(start[1], y), w: Math.abs(x - start[0]), h: Math.abs(y - start[1]) } };
@@ -173,15 +183,22 @@ export function MaskTools(p: Props) {
         start = null;
         const c = latest.current.compositorRef.current;
         if (!s || !c) return;
-        if (s.rect && (s.rect.w < 2 || s.rect.h < 2)) {
+        const tooShortArrow = s.tool === "arrow" && Math.hypot(s.points[1][0] - s.points[0][0], s.points[1][1] - s.points[0][1]) < Math.max(4, s.diameter);
+        if ((s.rect && (s.rect.w < 2 || s.rect.h < 2)) || tooShortArrow) {
           c.renderLive(null);
           show();
           return;
         }
         dirty = false;
-        c.renderLive(s);
-        c.commitLive();
         const next = [...latest.current.item!.strokes, s];
+        if (c.canCommitLive(s)) {
+          c.renderLive(s);
+          c.commitLive();
+        } else {
+          // Ink has to stay above all masking: rebuild the whole stack.
+          c.renderAll(next);
+          show();
+        }
         committed.current = next;
         latest.current.onCommit(next);
       },
@@ -198,9 +215,10 @@ export function MaskTools(p: Props) {
   // Cursor over the canvas: ring for brushes, crosshair for rectangles.
   useEffect(() => {
     const c = engine.canvasEl;
-    c.classList.toggle("tool-brush", !!p.item && !p.disabled && p.tool !== "rectangle");
-    c.classList.toggle("tool-rect", !!p.item && !p.disabled && p.tool === "rectangle");
-    if (p.tool === "rectangle" && ring.current) ring.current.style.opacity = "0";
+    const precise = p.tool === "rectangle" || isInkTool(p.tool);
+    c.classList.toggle("tool-brush", !!p.item && !p.disabled && !precise);
+    c.classList.toggle("tool-rect", !!p.item && !p.disabled && precise);
+    if (precise && ring.current) ring.current.style.opacity = "0";
   }, [engine, p.tool, p.item, p.disabled]);
 
   return <div className="brush-ring" ref={ring} aria-hidden="true" />;

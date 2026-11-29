@@ -3,8 +3,8 @@ import { useCallback, useState } from "react";
 // Same actions and defaults as AppShortcutAction in ShortcutPreferences.swift (⌘ → Ctrl).
 
 export type Action =
-  | "toolMosaic" | "toolRectangle" | "toolEraser" | "toggleCrop" | "autoDetect" | "brushSmaller" | "brushLarger"
-  | "openImage" | "removeCurrentImage" | "closeToHome" | "exportCurrent" | "batchExport"
+  | "toolMosaic" | "toolRectangle" | "toolEraser" | "toolPen" | "toolArrow" | "toggleCrop" | "autoDetect" | "brushSmaller" | "brushLarger"
+  | "openImage" | "removeCurrentImage" | "closeToHome" | "exportCurrent" | "batchExport" | "smartCompress"
   | "undo" | "redo" | "clearAll" | "copyResult" | "pasteImage"
   | "previousImage" | "nextImage" | "zoomIn" | "zoomOut" | "zoomFit" | "zoomActual";
 
@@ -27,6 +27,8 @@ export const ACTIONS: { id: Action; title: string; group: (typeof GROUPS)[number
   { id: "toolMosaic", title: "涂抹打码", group: "tools", def: { key: "b" } },
   { id: "toolRectangle", title: "框选打码", group: "tools", def: { key: "r" } },
   { id: "toolEraser", title: "橡皮擦", group: "tools", def: { key: "e" } },
+  { id: "toolPen", title: "画笔", group: "tools", def: { key: "p" } },
+  { id: "toolArrow", title: "箭头", group: "tools", def: { key: "l" } },
   { id: "toggleCrop", title: "裁剪图片", group: "tools", def: { key: "c" } },
   { id: "autoDetect", title: "自动识别敏感信息", group: "tools", def: { key: "a" } },
   { id: "brushSmaller", title: "减小笔刷", group: "tools", def: { key: "[" } },
@@ -36,6 +38,7 @@ export const ACTIONS: { id: Action; title: string; group: (typeof GROUPS)[number
   { id: "closeToHome", title: "返回主界面", group: "file", def: { key: "w", ctrl: true, shift: true } },
   { id: "exportCurrent", title: "导出当前文件", group: "file", def: { key: "s", ctrl: true } },
   { id: "batchExport", title: "批量导出", group: "file", def: { key: "s", ctrl: true, shift: true } },
+  { id: "smartCompress", title: "智能压缩", group: "file", def: { key: "s", ctrl: true, alt: true } },
   { id: "undo", title: "撤销", group: "edit", def: { key: "z", ctrl: true } },
   { id: "redo", title: "重做", group: "edit", def: { key: "y", ctrl: true } },
   { id: "clearAll", title: "清空打码", group: "edit", def: { key: "k", ctrl: true, shift: true } },

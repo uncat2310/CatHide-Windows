@@ -194,7 +194,7 @@ export async function loadFiles(renderer: GlassRenderer, files: File[]): Promise
       continue;
     }
     try {
-      items.push(await toItem(renderer, f, f.name && f.name !== "image.png" ? f.name : pastedName()));
+      items.push(await toItem(renderer, f, f.name && f.name !== "image.png" ? f.name : stampedName("粘贴的图片")));
     } catch {
       failed.push(f.name);
     }
@@ -212,7 +212,7 @@ export async function loadClipboard(renderer: GlassRenderer): Promise<ImageItem 
       const rgba = await img.rgba();
       const c = new OffscreenCanvas(width, height);
       c.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
-      return await toItem(renderer, await c.convertToBlob({ type: "image/png" }), pastedName());
+      return await toItem(renderer, await c.convertToBlob({ type: "image/png" }), stampedName("粘贴的图片"));
     } catch {
       return null;
     }
@@ -220,7 +220,7 @@ export async function loadClipboard(renderer: GlassRenderer): Promise<ImageItem 
   try {
     for (const entry of await navigator.clipboard.read()) {
       const type = entry.types.find((t) => t.startsWith("image/"));
-      if (type) return await toItem(renderer, await entry.getType(type), pastedName());
+      if (type) return await toItem(renderer, await entry.getType(type), stampedName("粘贴的图片"));
     }
   } catch {
     /* no permission or no image */
@@ -228,10 +228,11 @@ export async function loadClipboard(renderer: GlassRenderer): Promise<ImageItem 
   return null;
 }
 
-function pastedName() {
+/** "粘贴的图片 2026-11-30 14.05.09.png" */
+export function stampedName(prefix: string) {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
-  return `粘贴的图片 ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.${p(d.getSeconds())}.png`;
+  return `${prefix} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.${p(d.getSeconds())}.png`;
 }
 
 function shrinkToFit(bmp: ImageBitmap, max: number): ImageBitmap | OffscreenCanvas {

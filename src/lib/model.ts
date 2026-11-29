@@ -1,11 +1,36 @@
 // Names, labels and limits mirror MosaicCore/MosaicModels.swift and MosaicDocumentState.swift.
 
-export type Tool = "mosaic" | "rectangle" | "eraser";
+export type Tool = "mosaic" | "rectangle" | "eraser" | "pen" | "arrow";
 export type Effect = "mosaic" | "blur" | "solid";
 export type Granularity = "fine" | "medium" | "coarse";
 export type ThemeMode = "system" | "light" | "dark";
 
-export const TOOL_TITLE: Record<Tool, string> = { mosaic: "涂抹", rectangle: "框选", eraser: "橡皮" };
+export const TOOL_TITLE: Record<Tool, string> = { mosaic: "涂抹", rectangle: "框选", eraser: "橡皮", pen: "画笔", arrow: "箭头" };
+
+/** Pen and arrow draw ink on top of the picture; the others paint or remove masking. */
+export const isInkTool = (t: Tool) => t === "pen" || t === "arrow";
+
+/** A few everyday ink colours for the pen and arrow (InkColor in MosaicModels.swift). */
+export type InkColor = "red" | "yellow" | "green" | "blue" | "black" | "white";
+export const INK_COLORS: { id: InkColor; title: string; rgb: [number, number, number] }[] = [
+  { id: "red", title: "红", rgb: [1.0, 0.23, 0.19] },
+  { id: "yellow", title: "黄", rgb: [1.0, 0.8, 0.0] },
+  { id: "green", title: "绿", rgb: [0.2, 0.78, 0.35] },
+  { id: "blue", title: "蓝", rgb: [0.0, 0.48, 1.0] },
+  { id: "black", title: "黑", rgb: [0.11, 0.11, 0.12] },
+  { id: "white", title: "白", rgb: [1.0, 1.0, 1.0] },
+];
+export const inkRgb = (c: InkColor | undefined) => (INK_COLORS.find((x) => x.id === c) ?? INK_COLORS[0]).rgb;
+
+/** 细 / 中 / 粗, scaled to the picture so lines look the same on a screenshot and a photo. */
+export type InkWidth = "thin" | "medium" | "thick";
+export const INK_WIDTH_TITLE: Record<InkWidth, string> = { thin: "细", medium: "中", thick: "粗" };
+export function inkPixels(width: InkWidth, w: number, h: number) {
+  const m = Math.max(w, h);
+  if (width === "thin") return Math.max(3, Math.round(m / 400));
+  if (width === "medium") return Math.max(4, Math.round(m / 220));
+  return Math.max(6, Math.round(m / 120));
+}
 export const EFFECT_TITLE: Record<Effect, string> = { mosaic: "马赛克", blur: "高斯模糊", solid: "纯色遮挡" };
 export const EFFECT_SHORT: Record<Effect, string> = { mosaic: "马赛克", blur: "模糊", solid: "纯色" };
 

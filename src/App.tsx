@@ -23,11 +23,14 @@ import {
   rememberFormat,
   outputSize,
   renderAndEncode,
+  renderOutput,
   uniquePath,
   writeFile,
   writePdf,
 } from "./lib/export";
 import type { Stroke } from "./lib/strokes";
+import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
+import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
 import { canDetect, findSensitive, suggestionStroke } from "./lib/sensitive";
@@ -36,10 +39,10 @@ import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
-import { hasEdits, loadClipboard, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
+import { hasEdits, loadClipboard, stampedName, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { closePdf, PdfPasswordError } from "./lib/pdf";
 import { PasswordDialog } from "./components/PasswordDialog";
-import { BRUSH_STEP, DEFAULT_BRUSH, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type ThemeMode, type Tool } from "./lib/model";
+import { BRUSH_STEP, DEFAULT_BRUSH, INK_COLORS, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type InkColor, type InkWidth, type ThemeMode, type Tool } from "./lib/model";
 import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
 const THEME_KEY = "catHide.appearance";
@@ -61,6 +64,59 @@ function readThemeMode(): ThemeMode {
 
 type Pending = { kind: "paths"; paths: string[] } | { kind: "files"; files: File[] };
 
+/** A setting kept in localStorage (the ink colour and width are remembered, as on the Mac). */
+function useStoredState<T extends string>(key: string, fallback: T, valid: (v: string) => boolean): [T, (v: T) => void] {
+  const [value, setValue] = useState<T>(() => {
+    try {
+      const v = localStorage.getItem(key);
+      return v && valid(v) ? (v as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  });
+  const set = useCallback(
+    (v: T) => {
+      setValue(v);
+      try {
+        localStorage.setItem(key, v);
+      } catch {
+        /* storage unavailable */
+      }
+    },
+    [key],
+  );
+  return [value, set];
+}
+
+/** A mark drawn in the screenshot overlay, in the capture's pixels (snip.rs PixelMark). */
+interface CaptureMark {
+  kind: "pen" | "arrow" | "blur";
+  points: [number, number][];
+  width: number;
+}
+
+/**
+ * A screenshot waiting on the Rust side (精修), as a file to load, and its quick marks as editor
+ * strokes: undoable one by one, hidden while comparing with the original.
+ */
+async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  const png = await invoke<ArrayBuffer>("take_capture");
+  if (!png.byteLength) return null;
+  let marks: CaptureMark[] = [];
+  try {
+    marks = JSON.parse(await invoke<string>("take_capture_marks"));
+  } catch {
+    /* no marks */
+  }
+  const strokes: Stroke[] = marks.map((m) =>
+    m.kind === "blur"
+      ? { tool: "mosaic", diameter: m.width, points: m.points, effect: "blur", granularity: "medium" }
+      : { tool: m.kind, diameter: m.width, points: m.points, effect: "mosaic", granularity: "fine", color: "red" },
+  );
+  return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes };
+}
+
 export default function App() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
@@ -74,6 +130,8 @@ export default function App() {
   const [effect, setEffect] = useState<Effect>("blur");
   const [granularity, setGranularity] = useState<Granularity>("medium");
   const [brushSize, setBrushSize] = useState(DEFAULT_BRUSH);
+  const [inkColor, setInkColor] = useStoredState<InkColor>("catHide.inkColor", "red", (v) => INK_COLORS.some((c) => c.id === v));
+  const [inkWidth, setInkWidth] = useStoredState<InkWidth>("catHide.inkWidth", "medium", (v) => v === "thin" || v === "medium" || v === "thick");
   const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
   const [comparing, setComparing] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -83,8 +141,10 @@ export default function App() {
   const [zoomedIn, setZoomedIn] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(true);
   const [confirmHome, setConfirmHome] = useState(false);
+  const [confirmQuit, setConfirmQuit] = useState(false);
   const [cropping, setCropping] = useState<CropDraft | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [compressOpen, setCompressOpen] = useState(false);
   // 自动识别: suggested boxes waiting for the user to confirm.
   const [suggest, setSuggest] = useState<SuggestState | null>(null);
   /** PDFs waiting for a password, and whether they join the open list. */
@@ -253,9 +313,10 @@ export default function App() {
   );
 
   const load = useCallback(
-    async (src: Pending, append: boolean) => {
+    async (src: Pending, append: boolean, strokes?: Stroke[]) => {
       if (!engine) return;
       const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
+      if (strokes?.length && r.items[0]) r.items[0] = { ...r.items[0], strokes };
       applyLoaded(r, append);
     },
     [engine, applyLoaded],
@@ -297,6 +358,8 @@ export default function App() {
     void import("@tauri-apps/api/core").then(async ({ invoke }) => {
       const paths = await invoke<string[]>("launch_paths");
       if (paths.length) void load({ kind: "paths", paths }, false);
+      const shot = await takeCapture();
+      if (shot) void load(shot.src, paths.length > 0, shot.strokes);
     });
   }, [engine, load]);
 
@@ -327,6 +390,26 @@ export default function App() {
 
   // Like the Mac app: warn before throwing away edits that were never exported.
   const unsaved = entries.filter((e) => images.slice(e.start, e.end).some((p) => hasEdits(p) && !p.exported)).length;
+  // Tell the Rust side what is open: closing the window then only hides it while images are
+  // open (as on the Mac), and 退出 from the tray asks first when edits are unexported.
+  useEffect(() => {
+    if (!inTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke("report_work", { images: images.length > 0, unexported: unsaved }));
+  }, [images.length, unsaved]);
+  useEffect(() => {
+    if (!inTauri) return;
+    let off: (() => void) | undefined;
+    let gone = false;
+    void import("@tauri-apps/api/event").then(({ listen }) =>
+      listen("quit-requested", () => setConfirmQuit(true)).then((u) => (gone ? u() : (off = u))),
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, []);
+  const quitNow = useCallback(() => void import("@tauri-apps/api/core").then(({ invoke }) => invoke("quit_app")), []);
+
   const closeToHome = useCallback(() => {
     if (unsaved > 0) setConfirmHome(true);
     else closeAll();
@@ -348,9 +431,46 @@ export default function App() {
   const goToPage = useCallback((i: number) => entry && select(entry.start + Math.max(0, Math.min(i, entry.end - entry.start - 1))), [entry, select]);
 
   // ---- GPU memory: only the image / page on screen, the next one and one more stay loaded ----
+  // While the window is hidden (closed to the tray) or minimised, nothing stays on the GPU: the
+  // images keep their encoded source and edits, and the one on screen reloads on return.
+  const [asleep, setAsleep] = useState(false);
+  useEffect(() => {
+    let t = 0;
+    let hiddenToTray = false;
+    const update = () => {
+      clearTimeout(t);
+      if (hiddenToTray || document.visibilityState === "hidden") t = window.setTimeout(() => setAsleep(true), 1500);
+      else setAsleep(false);
+    };
+    document.addEventListener("visibilitychange", update);
+    const offs: (() => void)[] = [];
+    let gone = false;
+    if (inTauri) {
+      void import("@tauri-apps/api/event").then(({ listen }) =>
+        Promise.all([
+          listen("window-hidden", () => ((hiddenToTray = true), update())),
+          listen("window-shown", () => ((hiddenToTray = false), update())),
+        ]).then((us) => (gone ? us.forEach((u) => u()) : offs.push(...us))),
+      );
+    }
+    return () => {
+      gone = true;
+      clearTimeout(t);
+      document.removeEventListener("visibilitychange", update);
+      offs.forEach((u) => u());
+    };
+  }, []);
+  useEffect(() => {
+    if (!asleep || !engine) return;
+    compositor.current?.setSource(null, 1, 1, 1, 1);
+    engine.setImage(null);
+    const loaded = imagesRef.current.filter((p) => p.tex);
+    loaded.forEach((p) => engine.renderer.deleteTexture(p.tex!));
+    if (loaded.length) setImages((prev) => prev.map((p) => (p.tex ? { ...p, tex: null } : p)));
+  }, [asleep, engine]);
   const rendering = useRef(new Set<string>());
   useEffect(() => {
-    if (!engine || !item) return;
+    if (!engine || !item || asleep) return;
     for (const p of [images[curIndex], images[curIndex + 1]]) {
       if (!p || p.tex || rendering.current.has(p.id)) continue;
       rendering.current.add(p.id);
@@ -362,7 +482,7 @@ export default function App() {
         .catch((err) => say(String(err)))
         .finally(() => rendering.current.delete(p.id));
     }
-  }, [engine, images, curIndex, item, say]);
+  }, [engine, images, curIndex, item, say, asleep]);
   useEffect(() => {
     if (!engine) return;
     // Besides the one on screen and the next (preloaded), keep the closest other one, which is
@@ -643,6 +763,49 @@ export default function App() {
   }, [item, busy, images, entries, entry, entryIndex, curIndex, say, sourceExif, withTex, exportDoc]);
 
   /** Everything edited: images as image files, each edited PDF as one PDF (all its pages). */
+  // ---- 智能压缩 ----
+  const compressedName = (r: CompressResult) => `${(item?.name ?? "").trim() || "图片"}（压缩）.${formatExt(r.format)}`;
+  const copyCompressed = async (r: CompressResult) => {
+    try {
+      if (inTauri) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("copy_compressed", r.bytes, { headers: { "x-name": encodeURIComponent(compressedName(r)) } });
+      } else {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": new Blob([r.bytes as BlobPart], { type: "image/png" }) })]);
+      }
+      setCompressOpen(false);
+      say(`已复制压缩后的图片（${formatBytes(r.bytes.length)}）`);
+    } catch (err) {
+      say(`复制失败：${String(err)}`);
+    }
+  };
+  const saveCompressed = async (r: CompressResult) => {
+    if (!item) return;
+    const name = compressedName(r);
+    const ext = formatExt(r.format);
+    try {
+      if (inTauri) {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const dir = lastDir(item);
+        const path = await save({
+          title: "保存压缩后的图片",
+          defaultPath: dir ? `${dir}\\${name}` : name,
+          filters: [{ name: ext === "jpg" ? "JPEG 图片" : "PNG 图片", extensions: [ext] }],
+        });
+        if (!path) return;
+        rememberDir(dirOf(path));
+        await writeFile(path, r.bytes);
+      } else {
+        download(r.bytes, name, ext === "jpg" ? "jpeg" : "png");
+      }
+      setImages((prev) => prev.map((p) => (p.id === item.id ? { ...p, exported: true } : p)));
+      setCompressOpen(false);
+      say(`已保存（${formatBytes(r.bytes.length)}）`);
+    } catch (err) {
+      say(`保存失败：${String(err)}`);
+    }
+  };
+
   const exportBatch = useCallback(async () => {
     const c = compositor.current;
     if (!c || busy) return;
@@ -704,9 +867,20 @@ export default function App() {
           })
           .then((u) => (cancelled ? u() : (unlisten = u))),
       );
+      // Files from a second launch (e.g. "Open with" while CatHide sits in the tray), and
+      // screenshots sent to the editor (added to what is open, no question asked).
+      const unlistenMore: (() => void)[] = [];
+      import("@tauri-apps/api/event").then(({ listen }) =>
+        Promise.all([
+          listen<string[]>("open-paths", (e) => e.payload.length && incoming({ kind: "paths", paths: e.payload })),
+          // New screenshots are added to the list, never replacing what is open.
+          listen("capture-ready", () => void takeCapture().then((shot) => shot && load(shot.src, true, shot.strokes))),
+        ]).then((us) => (cancelled ? us.forEach((u) => u()) : unlistenMore.push(...us))),
+      );
       return () => {
         cancelled = true;
         unlisten?.();
+        unlistenMore.forEach((u) => u());
       };
     }
     let depth = 0;
@@ -739,7 +913,7 @@ export default function App() {
       window.removeEventListener("dragleave", leave);
       window.removeEventListener("drop", drop);
     };
-  }, [engine, incoming]);
+  }, [engine, incoming, load]);
 
   // ---- keyboard: customisable shortcuts (Settings → 快捷键); Ctrl+, opens settings ----
   useEffect(() => {
@@ -749,7 +923,7 @@ export default function App() {
         if (e.key === "Escape") cancelBusy.current = true;
         return;
       }
-      if (settingsOpen || locked || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
+      if (settingsOpen || compressOpen || locked || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
@@ -786,6 +960,8 @@ export default function App() {
           toolMosaic: () => setTool("mosaic"),
           toolRectangle: () => setTool("rectangle"),
           toolEraser: () => setTool("eraser"),
+          toolPen: () => setTool("pen"),
+          toolArrow: () => setTool("arrow"),
           toggleCrop: beginCrop,
           autoDetect: () => void autoDetect(),
           brushSmaller: () => setBrushSize((v) => Math.max(MIN_BRUSH, v - BRUSH_STEP)),
@@ -794,6 +970,7 @@ export default function App() {
           closeToHome,
           exportCurrent: () => void exportCurrent(),
           batchExport: () => void exportBatch(),
+          smartCompress: () => item?.tex && !cropping && setCompressOpen(true),
           undo,
           redo,
           clearAll,
@@ -822,7 +999,7 @@ export default function App() {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? {
@@ -837,7 +1014,7 @@ export default function App() {
   return (
     <>
       <canvas ref={canvas} className="stage" aria-hidden="true" />
-      <div ref={overlay} className={settingsOpen || confirmHome || pending || locked ? "ui modal" : "ui"}>
+      <div ref={overlay} className={settingsOpen || compressOpen || confirmHome || confirmQuit || pending || locked ? "ui modal" : "ui"}>
         {glError && (
           <div className="fatal" role="alert">
             无法启动显卡渲染（WebGL2）。请更新显卡驱动或 WebView2 运行时后重试。
@@ -860,6 +1037,9 @@ export default function App() {
               onBack={closeToHome}
               onOpen={openImages}
               onExport={(batch) => void (batch ? exportBatch() : exportCurrent())}
+              onCompress={() => item && setCompressOpen(true)}
+              isPdf={!!item?.doc}
+              batchCount={entries.filter((e) => images.slice(e.start, e.end).some(hasEdits)).length}
               onUndo={undo}
               onRedo={redo}
               onClear={clearAll}
@@ -886,6 +1066,8 @@ export default function App() {
               effect={effect}
               granularity={granularity}
               brushSize={brushSize}
+              inkColor={inkColor}
+              inkWidth={inkWidth}
               comparing={comparing}
               rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
               crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
@@ -952,6 +1134,10 @@ export default function App() {
                   effect={effect}
                   granularity={granularity}
                   brushSize={brushSize}
+                  inkColor={inkColor}
+                  inkWidth={inkWidth}
+                  onInkColor={setInkColor}
+                  onInkWidth={setInkWidth}
                   onTool={setTool}
                   onEffect={setEffect}
                   onGranularity={setGranularity}
@@ -987,6 +1173,16 @@ export default function App() {
                 onCancel={() => setConfirmHome(false)}
               />
             )}
+            {confirmQuit && (
+              <ConfirmDialog
+                title={`还有 ${unsaved} 个已编辑的图片或 PDF 未导出`}
+                message="退出猫猫藏藏后，未导出的打码修改将会丢失。关掉窗口则会保留它们。"
+                confirmLabel="仍然退出"
+                danger
+                onConfirm={quitNow}
+                onCancel={() => setConfirmQuit(false)}
+              />
+            )}
             {busy && (
               <div className="busy" aria-live="polite">
                 {busy}
@@ -1003,6 +1199,14 @@ export default function App() {
                 error={locked.error}
                 onSubmit={(pw) => void unlock(pw)}
                 onCancel={() => setLocked(locked.paths.length > 1 ? { ...locked, paths: locked.paths.slice(1), error: undefined } : null)}
+              />
+            )}
+            {compressOpen && item && (
+              <SmartCompressDialog
+                render={() => withTex(item, async (q) => renderOutput(compositor.current!, q))}
+                onClose={() => setCompressOpen(false)}
+                onCopy={(r) => void copyCompressed(r)}
+                onSave={(r) => void saveCompressed(r)}
               />
             )}
             {settingsOpen && <SettingsDialog shortcuts={shortcuts} stripExif={stripExif} onStripExif={setStripExif} enhanced={enhanced} onClose={() => setSettingsOpen(false)} />}

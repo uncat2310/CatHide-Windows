@@ -168,6 +168,11 @@ mod imp {
             m.remove(&id);
         }
     }
+
+    /// Every open document, e.g. when the window that used them is gone.
+    pub fn close_all() {
+        *DOCS.lock().unwrap() = None;
+    }
 }
 
 #[cfg(not(windows))]
@@ -180,6 +185,7 @@ mod imp {
         Err("这个平台暂不支持 PDF".into())
     }
     pub fn close(_: u32) {}
+    pub fn close_all() {}
 }
 
-pub use imp::{close, open, render};
+pub use imp::{close, close_all, open, render};

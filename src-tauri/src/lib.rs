@@ -6,6 +6,8 @@ pub mod detect;
 #[cfg(windows)]
 mod paddle;
 mod pdf;
+#[cfg(windows)]
+mod snip;
 
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 
@@ -263,8 +265,7 @@ fn set_low_memory(window: &tauri::WebviewWindow, low: bool) {
 }
 
 /// Files passed on the command line, e.g. by Explorer's "Open with" or dropping files onto the exe.
-#[tauri::command]
-fn launch_paths() -> Vec<String> {
+fn arg_paths() -> Vec<String> {
     std::env::args()
         .skip(1)
         .filter(|a| !a.starts_with('-'))
@@ -272,42 +273,532 @@ fn launch_paths() -> Vec<String> {
         .collect()
 }
 
+/// Files waiting for the window: the launch arguments, then any a later launch hands over.
+static PENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The files to open, each handed out once (a window reopened from the tray starts empty).
+#[tauri::command]
+fn launch_paths() -> Vec<String> {
+    std::mem::take(&mut *PENDING.lock().unwrap())
+}
+
+/// What the page has open, as it last reported: closing the window then only hides it (the
+/// images and their edits stay, as on the Mac), and 退出 asks first when edits are unexported.
+static HAS_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNEXPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The window was closed to the tray (hidden, not gone).
+static HIDDEN_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn report_work(images: bool, unexported: u32) {
+    HAS_IMAGES.store(images, std::sync::atomic::Ordering::Relaxed);
+    UNEXPORTED.store(unexported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 退出 from the tray: straight away, or via the page's confirmation when edits are unexported.
+fn request_quit(app: &AppHandle) {
+    match app.get_webview_window("main") {
+        Some(w) if UNEXPORTED.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
+            open_main(app);
+            let _ = w.emit("quit-requested", ());
+        }
+        _ => app.exit(0),
+    }
+}
+
+/// The page confirmed 退出.
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+/// Hidden to the tray: the page frees its GPU memory and stops drawing until shown again
+/// (App.tsx), and the WebView is told it is not visible.
+#[cfg(windows)]
+fn set_webview_visible(window: &tauri::WebviewWindow, visible: bool) {
+    let _ = window.emit(if visible { "window-shown" } else { "window-hidden" }, ());
+    let _ = window.with_webview(move |wv| unsafe {
+        let _ = wv.controller().SetIsVisible(visible);
+    });
+}
+
+/// Opens the main window, or brings it forward if it is already open (or hidden to the tray).
+/// Closed with nothing open, the window and its WebView are gone; it is rebuilt from the config.
+fn open_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        HIDDEN_TO_TRAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(windows)]
+        if !w.is_visible().unwrap_or(true) {
+            set_webview_visible(&w, true);
+            set_low_memory(&w, false);
+        }
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    // Building a WebView from an event handler can deadlock on Windows; build it off the main thread.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some(conf) = app.config().app.windows.first().cloned() else { return };
+        if let Ok(w) = tauri::WebviewWindowBuilder::from_config(&app, &conf).and_then(|b| b.build()) {
+            watch_main(&w);
+        }
+    });
+}
+
+/// Window hooks: low-memory mode while minimised, a fallback show, and giving memory back once
+/// the window (and its WebView) is gone.
+fn watch_main(w: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        let low = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let win = w.clone();
+        w.on_window_event(move |e| match e {
+            tauri::WindowEvent::Resized(_) => {
+                let minimised = win.is_minimized().unwrap_or(false);
+                if low.swap(minimised, std::sync::atomic::Ordering::Relaxed) != minimised {
+                    set_low_memory(&win, minimised);
+                }
+            }
+            // With images open, closing only hides the window: everything stays for the next
+            // screenshot or tray click. Without, the WebView goes and CatHide idles at ~1 MB.
+            tauri::WindowEvent::CloseRequested { api, .. } if HAS_IMAGES.load(std::sync::atomic::Ordering::Relaxed) => {
+                api.prevent_close();
+                HIDDEN_TO_TRAY.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = win.hide();
+                set_webview_visible(&win, false);
+                set_low_memory(&win, true);
+                trim_memory_soon();
+            }
+            tauri::WindowEvent::Destroyed => {
+                HAS_IMAGES.store(false, std::sync::atomic::Ordering::Relaxed);
+                UNEXPORTED.store(0, std::sync::atomic::Ordering::Relaxed);
+                // Nothing on the Rust side is needed until the window comes back.
+                pdf::close_all();
+                paddle::unload();
+                trim_memory_soon();
+            }
+            _ => {}
+        });
+    }
+    // On Windows the window starts hidden so WebView2's white page never flashes; the page
+    // shows it after its first frame. Fallback in case the page never gets that far.
+    let w = w.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if !w.is_visible().unwrap_or(true) && !HIDDEN_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = w.show();
+        }
+    });
+}
+
+/// Once the WebView has shut down, hand the pages the process no longer touches back to Windows,
+/// so the resident tray process stays small.
+#[cfg(windows)]
+fn trim_memory_soon() {
+    std::thread::spawn(|| {
+        for secs in [2, 10] {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            unsafe {
+                let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+            }
+        }
+    });
+}
+
+/// One resident copy per exe: a second launch signals the first to open its window, then exits.
+/// Returns false when another copy is already running.
+#[cfg(windows)]
+fn claim_single_instance(app_for_signal: impl Fn(Vec<String>) + Send + 'static) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in exe.bytes() {
+        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let name = HSTRING::from(format!("Local\\CatHide-open-{hash:016x}"));
+    // The files a later launch wants opened, one path per line.
+    let handover = std::env::temp_dir().join(format!("CatHide-open-{hash:016x}.txt"));
+    unsafe {
+        if let Ok(other) = OpenEventW(EVENT_MODIFY_STATE, false, &name) {
+            let paths = arg_paths();
+            if !paths.is_empty() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&handover) {
+                    let _ = f.write_all((paths.join("\n") + "\n").as_bytes());
+                }
+            }
+            let _ = SetEvent(other);
+            return false;
+        }
+        let _ = std::fs::remove_file(&handover);
+        let Ok(event) = CreateEventW(None, false, false, &name) else { return true };
+        let event = event.0 as usize;
+        std::thread::spawn(move || loop {
+            let h = windows::Win32::Foundation::HANDLE(event as *mut _);
+            if WaitForSingleObject(h, INFINITE).0 != 0 {
+                return;
+            }
+            let text = std::fs::read_to_string(&handover).unwrap_or_default();
+            let _ = std::fs::remove_file(&handover);
+            app_for_signal(text.lines().filter(|l| !l.is_empty()).map(String::from).collect());
+        });
+    }
+    true
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open = MenuItem::with_id(app, "open", "打开猫猫藏藏", true, None::<&str>)?;
+    let shot = MenuItem::with_id(app, "shot", "截图", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出猫猫藏藏", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &shot, &quit])?;
+    let _ = SHOT_ITEM.set(shot);
+    let mut tray = TrayIconBuilder::with_id("main").tooltip("猫猫藏藏").menu(&menu).show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.on_menu_event(|app, e| match e.id.as_ref() {
+        "open" => open_main(app),
+        #[cfg(windows)]
+        "shot" => snip::trigger(),
+        "quit" => request_quit(app),
+        _ => {}
+    })
+    .on_tray_icon_event(|tray, e| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            open_main(tray.app_handle());
+        }
+    })
+    .build(app)?;
+    Ok(())
+}
+
+/// The last screenshot sent to the editor (PNG), until the page takes it.
+static CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+/// Its quick marks (pen, arrow, mosaic in image pixels), JSON, taken with the picture.
+static CAPTURE_MARKS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The waiting screenshot as PNG bytes; empty when there is none.
+#[tauri::command]
+fn take_capture() -> Response {
+    Response::new(CAPTURE.lock().unwrap().take().unwrap_or_default())
+}
+
+/// The marks drawn on the waiting screenshot, as JSON ("[]" when none).
+#[tauri::command]
+fn take_capture_marks() -> String {
+    let marks = std::mem::take(&mut *CAPTURE_MARKS.lock().unwrap());
+    if marks.is_empty() { "[]".into() } else { marks }
+}
+
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// "截图 2026-11-30 14.05.09.png"
+#[cfg(windows)]
+fn shot_name() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("截图 {}-{:02}-{:02} {:02}.{:02}.{:02}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Where screenshots were last saved (the desktop until then).
+fn shot_dir_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("screenshot-dir.txt"))
+}
+
+/// What happens after a region is picked; runs on the screenshot thread.
+#[cfg(windows)]
+fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous: windows::Win32::Foundation::HWND) {
+    match action {
+        snip::Action::Edit => {
+            let Ok(png) = encode_png(shot.width, shot.height, &shot.rgba) else { return };
+            *CAPTURE_MARKS.lock().unwrap() = serde_json::to_string(&shot.marks).unwrap_or_default();
+            drop(shot);
+            *CAPTURE.lock().unwrap() = Some(png);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("capture-ready", ());
+            }
+            open_main(app);
+        }
+        snip::Action::Copy => {
+            use tauri_plugin_clipboard_manager::ClipboardExt;
+            let image = tauri::image::Image::new_owned(shot.rgba, shot.width, shot.height);
+            let _ = app.clipboard().write_image(&image);
+            snip::give_back_focus(previous);
+        }
+        snip::Action::Save => {
+            use tauri_plugin_dialog::DialogExt;
+            let mut dialog = app.dialog().file().set_title("保存截图").set_file_name(shot_name()).add_filter("PNG 图片", &["png"]);
+            let last = shot_dir_file(app).and_then(|f| std::fs::read_to_string(f).ok()).map(PathBuf::from).filter(|d| d.is_dir());
+            if let Some(dir) = last.or_else(|| app.path().desktop_dir().ok()) {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
+                if let (Some(f), Some(dir)) = (shot_dir_file(app), path.parent()) {
+                    if let Some(d) = f.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+                }
+                if let Ok(png) = encode_png(shot.width, shot.height, &shot.rgba) {
+                    let _ = std::fs::write(path, png);
+                }
+            }
+            snip::give_back_focus(previous);
+        }
+    }
+    if app.get_webview_window("main").is_none() {
+        trim_memory_soon();
+    }
+}
+
+/// Folder for the file 智能压缩 puts on the clipboard; replaced each time, removed on exit.
+fn compressed_dir() -> PathBuf {
+    std::env::temp_dir().join("CatHide-compressed")
+}
+
+/// 智能压缩 → 复制: writes the compressed file to a temporary folder and puts it on the
+/// clipboard as a file (chat apps paste the small file itself), plus the PNG data for apps that
+/// only take pictures. Body: the file; header x-name: its file name.
+#[tauri::command]
+fn copy_compressed(request: Request<'_>) -> Result<(), String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("没有收到文件".into()) };
+    let name = request
+        .headers()
+        .get("x-name")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode)
+        .filter(|n| !n.is_empty() && !n.starts_with('.') && !n.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']))
+        .ok_or("文件名无效")?;
+    let dir = compressed_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(&name);
+    std::fs::write(&path, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
+    #[cfg(windows)]
+    clipboard_file(&path, name.to_ascii_lowercase().ends_with(".png").then_some(bytes.as_slice()))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_HDROP: u32 = 15;
+    /// DROPFILES followed by the path list (wide, double-NUL terminated).
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt: [i32; 2],
+        f_nc: i32,
+        f_wide: i32,
+    }
+    unsafe fn global(bytes: &[u8]) -> Result<HANDLE, String> {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?;
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            return Err("剪贴板内存不足".into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(h);
+        Ok(HANDLE(h.0))
+    }
+    let mut list: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    list.extend([0, 0]);
+    let header = DropFiles { p_files: std::mem::size_of::<DropFiles>() as u32, pt: [0, 0], f_nc: 0, f_wide: 1 };
+    let mut drop = unsafe { std::slice::from_raw_parts(&header as *const DropFiles as *const u8, std::mem::size_of::<DropFiles>()) }.to_vec();
+    drop.extend(list.iter().flat_map(|c| c.to_le_bytes()));
+    unsafe {
+        OpenClipboard(None).map_err(|_| "剪贴板正被其他程序占用，请稍后再试".to_string())?;
+        let result = (|| {
+            EmptyClipboard().map_err(|e| e.to_string())?;
+            SetClipboardData(CF_HDROP, Some(global(&drop)?)).map_err(|e| e.to_string())?;
+            if let Some(png) = png {
+                let format = RegisterClipboardFormatW(w!("PNG"));
+                if format != 0 {
+                    let _ = SetClipboardData(format, Some(global(png)?));
+                }
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// The screenshot hotkey, saved next to the app's other local data. Default F1, like the Mac app.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Hotkey {
+    /// RegisterHotKey modifier bits: 1 Alt, 2 Ctrl, 4 Shift, 8 Win.
+    mods: u32,
+    /// Windows virtual-key code; 0 = no hotkey.
+    vk: u32,
+    /// What the user sees, e.g. "Ctrl+Shift+A".
+    label: String,
+}
+
+impl Hotkey {
+    fn file(app: &AppHandle) -> Option<PathBuf> {
+        app.path().app_local_data_dir().ok().map(|d| d.join("hotkey.json"))
+    }
+
+    fn load(app: &AppHandle) -> Hotkey {
+        Self::file(app)
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Hotkey { mods: 0, vk: 0x70, label: "F1".into() })
+    }
+
+    fn save(&self, app: &AppHandle) {
+        if let Some(f) = Self::file(app) {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, serde_json::to_vec(self).unwrap_or_default());
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct HotkeyState {
+    label: String,
+    enabled: bool,
+    /// Registered with Windows (false: another program owns this combination).
+    ok: bool,
+}
+
+static SHOT_ITEM: std::sync::OnceLock<tauri::menu::MenuItem<tauri::Wry>> = std::sync::OnceLock::new();
+
+/// Tray menu label and tooltip for the current hotkey.
+#[cfg(windows)]
+fn show_hotkey(app: &AppHandle, key: &Hotkey, ok: bool) {
+    if let Some(item) = SHOT_ITEM.get() {
+        let _ = item.set_text(if key.vk != 0 && ok { format!("截图\t{}", key.label) } else { "截图".into() });
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let tip = if key.vk != 0 && !ok { format!("猫猫藏藏（截图快捷键 {} 已被其他程序占用）", key.label) } else { "猫猫藏藏".into() };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+#[tauri::command]
+fn snip_hotkey(app: AppHandle) -> Option<HotkeyState> {
+    #[cfg(windows)]
+    {
+        let key = Hotkey::load(&app);
+        return Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || snip::hotkey_registered(), label: key.label });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Sets the hotkey. `save` false only pauses it (while the settings record a new one) or
+/// restores the saved one (`vk` = None).
+#[tauri::command]
+fn set_snip_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, save: bool) -> Option<HotkeyState> {
+    #[cfg(windows)]
+    {
+        let key = match vk {
+            Some(vk) => Hotkey { mods, vk, label },
+            None => Hotkey::load(&app),
+        };
+        let ok = snip::set_hotkey(key.mods, key.vk);
+        if save {
+            key.save(&app);
+        }
+        show_hotkey(&app, &key, ok);
+        return Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || ok, label: key.label });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, mods, vk, label, save);
+        None
+    }
+}
+
+/// WebView2 runs with its component updater off (see tauri.windows.conf.json), so the optional
+/// Edge components it fetched before (ad-block lists, speech models) and its local metrics files
+/// are dead weight: remove them before the WebView starts. Caches that make start-up fast stay.
+#[cfg(windows)]
+fn clean_webview_folder() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    let dir = PathBuf::from(local).join("com.local.cathide").join("EBWebView");
+    for sub in ["Subresource Filter", "Speech Recognition", "component_crx_cache", "BrowserMetrics", "Crashpad\\reports"] {
+        let _ = std::fs::remove_dir_all(dir.join(sub));
+    }
+}
+
+/// Set once in setup, for the single-instance signal that arrives on its own thread.
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    #[cfg(windows)]
+    if !claim_single_instance(|paths| {
+        let Some(app) = APP.get() else { return };
+        // An open window takes the files straight away; a closed one picks them up when it loads.
+        match app.get_webview_window("main") {
+            Some(w) if !paths.is_empty() => {
+                let _ = w.emit("open-paths", paths);
+            }
+            _ => PENDING.lock().unwrap().extend(paths),
+        }
+        open_main(app);
+    }) {
+        return;
+    }
+    *PENDING.lock().unwrap() = arg_paths();
+    #[cfg(windows)]
+    clean_webview_folder();
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey])
         .setup(|app| {
+            let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
             if let Some(dir) = addon_dir(app.handle()) {
                 paddle::remove_pending(&dir);
             }
-            // On Windows the window starts hidden so WebView2's white page never flashes; the page
-            // shows it after its first frame. Fallback in case the page never gets that far.
+            build_tray(app)?;
             #[cfg(windows)]
-            if let Some(w) = app.get_webview_window("main") {
-                let low = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let win = w.clone();
-                w.on_window_event(move |e| {
-                    if let tauri::WindowEvent::Resized(_) = e {
-                        let minimised = win.is_minimized().unwrap_or(false);
-                        if low.swap(minimised, std::sync::atomic::Ordering::Relaxed) != minimised {
-                            set_low_memory(&win, minimised);
-                        }
-                    }
-                });
+            {
+                let key = Hotkey::load(app.handle());
+                let handle = app.handle().clone();
+                let ok = snip::start(key.mods, key.vk, move |action, shot, previous| handle_shot(&handle, action, shot, previous));
+                show_hotkey(app.handle(), &key, ok);
             }
             if let Some(w) = app.get_webview_window("main") {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    if !w.is_visible().unwrap_or(true) {
-                        let _ = w.show();
-                    }
-                });
+                watch_main(&w);
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running CatHide");
+    // Closing the last window keeps CatHide in the tray; only 退出 (or a real exit code) ends it.
+    app.run(|_, e| match e {
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        tauri::RunEvent::Exit => {
+            let _ = std::fs::remove_dir_all(compressed_dir());
+        }
+        _ => {}
+    });
 }

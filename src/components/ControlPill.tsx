@@ -1,4 +1,4 @@
-import { Eraser as EraserIcon, Paintbrush as PaintbrushIcon, SquareDashed as SquareDashedIcon, ZoomIn as ZoomInIcon, ZoomOut as ZoomOutIcon } from "lucide";
+import { ArrowUpRight as ArrowIcon, Eraser as EraserIcon, Paintbrush as PaintbrushIcon, Pencil as PencilIcon, SquareDashed as SquareDashedIcon, ZoomIn as ZoomInIcon, ZoomOut as ZoomOutIcon } from "lucide";
 import { Check, ChevronDown, Droplet, Grid3x3, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Slider } from "../controls/slider";
@@ -8,11 +8,16 @@ import {
   EFFECT_SHORT,
   EFFECT_TITLE,
   granularityTitle,
+  INK_COLORS,
+  INK_WIDTH_TITLE,
+  isInkTool,
   MAX_BRUSH,
   MIN_BRUSH,
   TOOL_TITLE,
   type Effect,
   type Granularity,
+  type InkColor,
+  type InkWidth,
   type Tool,
 } from "../lib/model";
 import { Divider, Glass } from "./Glass";
@@ -24,7 +29,15 @@ const TOOL_OPTIONS: readonly SegmentOption<Tool>[] = [
   { value: "mosaic", html: `<span class="lbl">${iconHtml(PaintbrushIcon, 11, 2.2)}${TOOL_TITLE.mosaic}</span>` },
   { value: "rectangle", html: `<span class="lbl">${iconHtml(SquareDashedIcon, 11, 2.2)}${TOOL_TITLE.rectangle}</span>` },
   { value: "eraser", html: `<span class="lbl">${iconHtml(EraserIcon, 11, 2.2)}${TOOL_TITLE.eraser}</span>` },
+  { value: "pen", html: `<span class="lbl">${iconHtml(PencilIcon, 11, 2.2)}${TOOL_TITLE.pen}</span>` },
+  { value: "arrow", html: `<span class="lbl">${iconHtml(ArrowIcon, 11, 2.4)}${TOOL_TITLE.arrow}</span>` },
 ];
+
+const INK_WIDTHS: InkWidth[] = ["thin", "medium", "thick"];
+const INK_WIDTH_OPTIONS: readonly SegmentOption<InkWidth>[] = INK_WIDTHS.map((w) => ({
+  value: w,
+  html: `<span class="lbl ink-w"><i style="height:${w === "thin" ? 1.5 : w === "medium" ? 3 : 5}px"></i>${INK_WIDTH_TITLE[w]}</span>`,
+}));
 
 const GRANULARITY: Granularity[] = ["fine", "medium", "coarse"];
 const GRANULARITY_OPTIONS: Record<"solid" | "other", readonly SegmentOption<Granularity>[]> = {
@@ -39,20 +52,60 @@ interface Props {
   effect: Effect;
   granularity: Granularity;
   brushSize: number;
+  inkColor: InkColor;
+  inkWidth: InkWidth;
   onTool: (t: Tool) => void;
+  onInkColor: (c: InkColor) => void;
+  onInkWidth: (w: InkWidth) => void;
   onEffect: (e: Effect) => void;
   onGranularity: (g: Granularity) => void;
   onBrushSize: (n: number) => void;
 }
 
-/** The floating glass capsule above the filmstrip: tool, brush, style, strength and zoom. */
+/**
+ * The floating glass capsule above the filmstrip: tool, then brush, style and strength — or, for
+ * 画笔 / 箭头, colour and line width — and zoom.
+ */
 export function ControlPill(p: Props) {
+  const ink = isInkTool(p.tool);
   return (
     <Glass className="pill" role="toolbar" aria-label="打码工具">
-      <SegmentedControl options={TOOL_OPTIONS} value={p.tool} onChange={p.onTool} ariaLabel="工具" width={170} />
+      <SegmentedControl options={TOOL_OPTIONS} value={p.tool} onChange={p.onTool} ariaLabel="工具" width={280} />
       <Divider />
-      <BrushSize size={p.brushSize} eraser={p.tool === "eraser"} disabled={p.tool === "rectangle"} onChange={p.onBrushSize} />
+      {/* Both sets stay mounted in one grid cell and cross-fade, so the capsule keeps its width
+          and nothing under the pointer jumps while the tool switcher is being dragged. */}
+      <div className="swap">
+        <div className={ink ? "swap-pane" : "swap-pane on"} aria-hidden={ink} inert={ink}>
+          <BrushSize size={p.brushSize} eraser={p.tool === "eraser"} disabled={p.tool === "rectangle"} onChange={p.onBrushSize} />
+          <Divider />
+          <EffectControls {...p} />
+        </div>
+        <div className={ink ? "swap-pane on" : "swap-pane"} aria-hidden={!ink} inert={!ink} role="group" aria-label="标注样式">
+          <div className="swatches" data-tip="颜色">
+            {INK_COLORS.map((c) => (
+              <button
+                key={c.id}
+                className={c.id === p.inkColor ? "swatch on" : "swatch"}
+                style={{ "--c": `rgb(${c.rgb.map((v) => Math.round(v * 255)).join(",")})` } as React.CSSProperties}
+                onClick={() => p.onInkColor(c.id)}
+                aria-label={c.title}
+                aria-pressed={c.id === p.inkColor}
+                data-tip={c.title}
+              />
+            ))}
+          </div>
+          <Divider />
+          <SegmentedControl options={INK_WIDTH_OPTIONS} value={p.inkWidth} onChange={p.onInkWidth} ariaLabel="线条粗细" title="线条粗细" width={132} />
+        </div>
+      </div>
       <Divider />
+      <ZoomScrubControl />
+    </Glass>
+  );
+}
+
+function EffectControls(p: Props) {
+  return (
       <div className="fx">
         <EffectMenu effect={p.effect} onChange={p.onEffect} />
         <SegmentedControl
@@ -64,9 +117,6 @@ export function ControlPill(p: Props) {
           width={86}
         />
       </div>
-      <Divider />
-      <ZoomScrubControl />
-    </Glass>
   );
 }
 

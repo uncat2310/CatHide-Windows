@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, Folder, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Layers, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -33,6 +33,12 @@ interface Props {
   onBack: () => void;
   onOpen: () => void;
   onExport: (batch: boolean) => void;
+  /** 智能压缩 of the current image. */
+  onCompress: () => void;
+  /** The current item is a PDF page (导出 writes the whole PDF). */
+  isPdf: boolean;
+  /** Files with edits, for 批量导出. */
+  batchCount: number;
   onUndo: () => void;
   onRedo: () => void;
   onClear: () => void;
@@ -173,28 +179,49 @@ function OpenButton(p: Props) {
   );
 }
 
+/** 导出: 当前文件, 批量 (with several files open) and 智能压缩, as the Mac app's ExportChooser. */
 function ExportButton(p: Props) {
   const [open, setOpen] = useState(false);
+  const pick = (f: () => void) => () => {
+    setOpen(false);
+    f();
+  };
   return (
     <div className="menu-anchor">
-      <button
-        className="tbtn"
-        onClick={() => (p.multi ? setOpen((v) => !v) : p.onExport(false))}
-        data-tip={p.multi ? `导出当前文件 (${p.sc("exportCurrent")}) 或批量导出 (${p.sc("batchExport")})` : `导出 (${p.sc("exportCurrent")})`}
-        aria-label="导出"
-        aria-haspopup={p.multi ? "menu" : undefined}
-        aria-expanded={p.multi ? open : undefined}
-      >
+      <button className="tbtn" onClick={() => setOpen((v) => !v)} data-tip="导出" aria-label="导出" aria-haspopup="menu" aria-expanded={open}>
         <Share {...ICON} />
       </button>
       {open && (
         <Menu onClose={() => setOpen(false)} align={isMac ? "left" : "right"}>
-          <button role="menuitem" onClick={() => (setOpen(false), p.onExport(false))}>
-            导出当前文件
-          </button>
-          <button role="menuitem" onClick={() => (setOpen(false), p.onExport(true))}>
-            批量导出
-          </button>
+          <div className="export-menu">
+            <button role="menuitem" onClick={pick(() => p.onExport(false))}>
+              {p.isPdf ? <FileText size={16} strokeWidth={1.9} /> : <ImageIcon size={16} strokeWidth={1.9} />}
+              <span className="mi">
+                <b>{p.isPdf ? "导出当前 PDF…" : "导出当前图片…"}</b>
+                <small>原分辨率，可选 PNG / JPEG{p.isPdf ? " / PDF" : ""}</small>
+              </span>
+              <kbd>{p.sc("exportCurrent")}</kbd>
+            </button>
+            {p.multi && (
+              <button role="menuitem" disabled={!p.batchCount} onClick={pick(() => p.onExport(true))}>
+                <Layers size={16} strokeWidth={1.9} />
+                <span className="mi">
+                  <b>批量导出…</b>
+                  <small>{p.batchCount ? `已修改的 ${p.batchCount} 个文件一次导出` : "还没有修改过的文件"}</small>
+                </span>
+                <kbd>{p.sc("batchExport")}</kbd>
+              </button>
+            )}
+            <span className="mi-sep" />
+            <button role="menuitem" onClick={pick(p.onCompress)}>
+              <Minimize2 size={16} strokeWidth={1.9} />
+              <span className="mi">
+                <b>智能压缩…</b>
+                <small>自动选格式和质量，复制或保存更小的图</small>
+              </span>
+              <kbd>{p.sc("smartCompress")}</kbd>
+            </button>
+          </div>
         </Menu>
       )}
     </div>
