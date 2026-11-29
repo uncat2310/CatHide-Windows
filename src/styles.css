@@ -324,6 +324,29 @@ button:disabled { cursor: default; }
 .fx-btn:hover { background: var(--fg-08); }
 .fx-btn .chev { opacity: 0.8; }
 
+/* brush + style ⇄ ink colour + width: stacked in one cell, cross-faded */
+.swap { display: grid; align-items: center; justify-items: center; flex: none; }
+.swap-pane {
+  grid-area: 1 / 1; display: flex; align-items: center; gap: 10px;
+  opacity: 0; transform: scale(0.96); filter: blur(3px); pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.32s cubic-bezier(0.2, 0.9, 0.25, 1), filter 0.18s ease;
+}
+.swap-pane.on { opacity: 1; transform: none; filter: none; pointer-events: auto; transition-delay: 0.04s; }
+@media (prefers-reduced-motion: reduce) { .swap-pane { transition: opacity 0.12s; transform: none; filter: none; } }
+
+/* ink colour swatches + 细 / 中 / 粗 (InkControls) */
+.swatches { display: flex; align-items: center; gap: 3px; padding: 0 2px; }
+.swatch {
+  width: 21px; height: 21px; padding: 0; border: 0; border-radius: 50%; cursor: default; flex: none;
+  background: radial-gradient(circle, var(--c) 0 7.2px, transparent 7.7px);
+  box-shadow: inset 0 0 0 2px transparent;
+}
+.swatch::after { content: ""; display: block; width: 16px; height: 16px; margin: 2.5px; border-radius: 50%; box-shadow: inset 0 0 0 0.8px var(--fg-16); }
+.swatch:hover { box-shadow: inset 0 0 0 2px var(--fg-16); }
+.swatch.on { box-shadow: inset 0 0 0 2px var(--accent); }
+.ink-w { display: inline-flex; align-items: center; gap: 4px; }
+.ink-w i { display: inline-block; width: 12px; border-radius: 999px; background: currentColor; }
+
 /* zoom capsule (LiquidGlassZoomControl) */
 .zscrub {
   position: relative; width: 104px; height: 28px; border-radius: 999px; flex: none; touch-action: none; cursor: default;
@@ -609,7 +632,49 @@ button:disabled { cursor: default; }
 .switch-row .addon { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .switch-row .addon small, .switch-row .warn { margin: 0; }
 .switch-row .warn { color: var(--danger); }
+.snip-key { display: flex; align-items: center; gap: 4px; flex: none; }
 
 /* Loading an image or page usually takes a blink: only show the note when it takes longer. */
 .busy.loading { animation: busy-late 0.2s 0.35s both; }
 @keyframes busy-late { from { opacity: 0; } }
+
+/* ================= 智能压缩 ================= */
+.dialog.compress { width: min(460px, calc(100% - 48px)); text-align: left; gap: 14px; padding: 18px 20px 16px; }
+.compress-title { display: flex; align-items: center; gap: 8px; font-size: 15px !important; }
+.compress-title svg { color: var(--accent); }
+.compress-summary { display: grid; gap: 8px; min-height: 104px; padding: 12px 14px; border-radius: 12px; background: var(--fg-08); align-content: start; }
+.compress-summary.working { place-items: center start; align-content: center; color: var(--fg-78); font-size: 12.5px; }
+.compress-summary small { color: var(--fg-78); font-size: 11.5px; line-height: 1.5; }
+.compress-sizes { display: flex; align-items: center; gap: 8px; font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.compress-sizes .was { color: var(--fg-78); font-weight: 500; }
+.compress-sizes svg { color: var(--fg-78); }
+.compress-sizes .saved { margin-left: 4px; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 650; color: #fff; background: #2fa463; }
+.compress-summary dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 0; font-size: 12.5px; }
+.compress-summary dt { color: var(--fg-78); }
+.compress-summary dd { margin: 0; font-weight: 550; }
+.spin-row { display: inline-flex; align-items: center; gap: 8px; }
+.spin-row::before {
+  content: ""; width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--fg-16); border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.check-row { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; font-weight: 550; cursor: default; }
+.check-row input { margin: 2px 0 0; width: 15px; height: 15px; accent-color: var(--accent); flex: none; }
+.check-row small { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 400; color: var(--fg-78); line-height: 1.45; }
+.compress-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.compress-foot > small { font-size: 11.5px; color: var(--fg-78); }
+.compress-foot .dialog-buttons { display: flex; gap: 6px; flex: none; }
+.compress-foot .btn { min-width: 64px; }
+
+/* export chooser (ExportChooser) */
+.export-menu { display: grid; gap: 1px; width: 300px; }
+.menu .export-menu button { height: auto; padding: 7px 10px; gap: 10px; white-space: normal; }
+.menu .export-menu button:disabled { opacity: 0.45; }
+.menu .export-menu button:disabled:hover { background: transparent; color: inherit; }
+.export-menu button > svg { flex: none; color: var(--accent); }
+.export-menu button:hover:not(:disabled) > svg { color: #fff; }
+.export-menu .mi { display: grid; gap: 1px; flex: 1; min-width: 0; }
+.export-menu .mi b { font-weight: 600; font-size: 13px; }
+.export-menu .mi small { font-size: 11.5px; opacity: 0.72; }
+.export-menu kbd { flex: none; font: 500 11.5px var(--ui); opacity: 0.6; }
+.export-menu .mi-sep { height: 1px; margin: 4px 8px; background: var(--fg-16); }

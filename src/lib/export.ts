@@ -64,6 +64,16 @@ export function exportBaseName(item: ImageItem) {
  * pixels, so EXIF / GPS / camera metadata from the source never reaches the exported file.
  */
 export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
+  const out = renderOutput(c, item, format === "jpeg");
+  // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
+  // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
+  const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return exif ? embedExif(bytes, format, exif) : bytes;
+}
+
+/** The masked image at full size, rotated and cropped, on a canvas (`white`: no transparency). */
+export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false): OffscreenCanvas {
   const w = item.texWidth;
   const h = item.texHeight;
   const px = c.renderFull(item, item.strokes);
@@ -78,7 +88,7 @@ export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex
   const ch = Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)));
   const out = new OffscreenCanvas(cw, ch);
   const g = out.getContext("2d")!;
-  if (format === "jpeg") {
+  if (white) {
     // JPEG has no alpha: flatten onto white instead of black.
     g.fillStyle = "#fff";
     g.fillRect(0, 0, cw, ch);
@@ -87,12 +97,7 @@ export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex
   g.rotate((item.rotation * Math.PI) / 2);
   const [ox, oy] = ([[0, 0], [0, -h], [-w, -h], [-w, 0]] as const)[item.rotation];
   g.drawImage(full, ox, oy);
-
-  // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
-  // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
-  const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  return exif ? embedExif(bytes, format, exif) : bytes;
+  return out;
 }
 
 export async function writeFile(path: string, bytes: Uint8Array) {

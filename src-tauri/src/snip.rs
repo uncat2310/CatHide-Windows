@@ -1,0 +1,1489 @@
+//! Snipaste-style screenshots, matching the Mac app: a global hotkey freezes the whole desktop,
+//! the user drags a region (or clicks a window), marks it up (画笔 / 箭头 / 模糊 / 橡皮擦), then
+//! copies, saves or sends it to the editor. Plain Win32 + GDI/GDI+ on its own thread, so it pops
+//! up instantly and costs nothing while idle — no WebView is involved.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus as gp;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// What the user chose for the selected area.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Copy,
+    Save,
+    Edit,
+}
+
+/// A mark handed to the editor, in the captured image's pixels (top-left origin), so it stays
+/// editable there.
+#[derive(serde::Serialize, Clone)]
+pub struct PixelMark {
+    /// "pen", "arrow" or "blur".
+    pub kind: &'static str,
+    pub points: Vec<[f32; 2]>,
+    /// Line width (or blur brush width) in pixels.
+    pub width: f32,
+}
+
+/// The chosen region, RGBA, top row first. For `Edit` the pixels are the clean capture and the
+/// marks travel separately; otherwise the marks are already burned in and `marks` is empty.
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub marks: Vec<PixelMark>,
+}
+
+const WM_APP_SNIP: u32 = WM_APP + 1;
+const WM_APP_HOTKEY: u32 = WM_APP + 2;
+static THREAD: AtomicU32 = AtomicU32::new(0);
+static HOTKEY: AtomicBool = AtomicBool::new(false);
+/// Bumped by the hotkey thread after each (re)registration, so `set_hotkey` can wait for it.
+static DONE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the current hotkey is registered (another program may own the combination).
+pub fn hotkey_registered() -> bool {
+    HOTKEY.load(Ordering::Relaxed)
+}
+
+/// Modifier bits as RegisterHotKey takes them: 1 Alt, 2 Ctrl, 4 Shift, 8 Win.
+unsafe fn register(mods: u32, vk: u32) -> bool {
+    let _ = UnregisterHotKey(None, 1);
+    vk != 0 && RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok()
+}
+
+/// Starts the screenshot thread with the hotkey (`vk` 0 = none). `handler` runs on that thread
+/// after each finished capture, with the window that was in front before it.
+pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // create the message queue
+        THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        let mut token = 0usize;
+        let input = gp::GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let _ = gp::GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+        let ok = register(mods, vk);
+        HOTKEY.store(ok, Ordering::Relaxed);
+        let _ = tx.send(ok);
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            match msg.message {
+                WM_HOTKEY | WM_APP_SNIP => {
+                    let previous = GetForegroundWindow();
+                    match run_overlay() {
+                        Some((action, shot)) => handler(action, shot, previous),
+                        None => give_back_focus(previous),
+                    }
+                }
+                WM_APP_HOTKEY => {
+                    HOTKEY.store(register(msg.wParam.0 as u32, msg.lParam.0 as u32), Ordering::Relaxed);
+                    DONE.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    });
+    rx.recv().unwrap_or(false)
+}
+
+/// The app that was in front before the capture gets focus back, so Ctrl+V works right away.
+pub fn give_back_focus(previous: HWND) {
+    if !previous.is_invalid() {
+        unsafe {
+            let _ = SetForegroundWindow(previous);
+        }
+    }
+}
+
+/// Changes the hotkey (`vk` 0 = none); true when Windows accepted it.
+pub fn set_hotkey(mods: u32, vk: u32) -> bool {
+    let t = THREAD.load(Ordering::Relaxed);
+    if t == 0 {
+        return false;
+    }
+    let before = DONE.load(Ordering::Relaxed);
+    unsafe {
+        let _ = PostThreadMessageW(t, WM_APP_HOTKEY, WPARAM(mods as usize), LPARAM(vk as isize));
+    }
+    // The thread is busy while the overlay is up; give it a moment otherwise.
+    for _ in 0..100 {
+        if DONE.load(Ordering::Relaxed) != before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    HOTKEY.load(Ordering::Relaxed)
+}
+
+/// Opens the overlay as if the hotkey was pressed (tray menu).
+pub fn trigger() {
+    let t = THREAD.load(Ordering::Relaxed);
+    if t != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(t, WM_APP_SNIP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Marks
+
+/// Sizes in points (×DPI scale), as on the Mac.
+const PEN_WIDTH: f32 = 3.0;
+const ARROW_WIDTH: f32 = 3.0;
+const BLUR_WIDTH: f32 = 30.0;
+/// Gaussian blur strength (sigma) of the 模糊 brush.
+const BLUR_SIGMA: f32 = 9.0;
+const ERASER_RADIUS: f32 = 8.0;
+/// Mark colour (#FF3B30) as ARGB.
+const INK: u32 = 0xFFFF3B30;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Pen,
+    Arrow,
+    Blur,
+    Eraser,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct P {
+    x: f32,
+    y: f32,
+}
+
+impl P {
+    fn of(p: POINT) -> P {
+        P { x: p.x as f32, y: p.y as f32 }
+    }
+    fn dist(self, o: P) -> f32 {
+        (self.x - o.x).hypot(self.y - o.y)
+    }
+}
+
+#[derive(Clone)]
+enum Mark {
+    Pen(Vec<P>),
+    Arrow(P, P),
+    Blur(Vec<P>),
+}
+
+fn dist_to_segment(p: P, a: P, b: P) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return p.dist(a);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    p.dist(P { x: a.x + t * dx, y: a.y + t * dy })
+}
+
+/// Shaft end and head of an arrow (head points: tip, one side, notch, other side).
+fn arrow_parts(a: P, b: P, width: f32) -> (P, [P; 4]) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length = dx.hypot(dy).max(0.001);
+    let (ux, uy) = (dx / length, dy / length);
+    let head = length.min(width * 5.0);
+    let half = head * 0.5;
+    let base = P { x: b.x - ux * head * 0.85, y: b.y - uy * head * 0.85 };
+    let back = P { x: b.x - ux * head, y: b.y - uy * head };
+    (base, [b, P { x: back.x - uy * half, y: back.y + ux * half }, base, P { x: back.x + uy * half, y: back.y - ux * half }])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Surfaces
+
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl Surface {
+    unsafe fn new(w: i32, h: i32) -> Option<Surface> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old = SelectObject(dc, bmp.into());
+        Some(Surface { dc, bmp, old, bits: bits as *mut u8, w, h })
+    }
+
+    unsafe fn pixels(&self) -> &[u8] {
+        std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize)
+    }
+
+    unsafe fn pixels_mut(&mut self) -> &mut [u8] {
+        std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize)
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Gaussian blur of the whole frozen screen: worked out at half size with three box passes
+/// (close to a Gaussian), then scaled back up smoothly.
+unsafe fn blurred(src: &Surface, sigma: f32) -> Option<Surface> {
+    let (hw, hh) = ((src.w / 2).max(1), (src.h / 2).max(1));
+    let mut half = Surface::new(hw, hh)?;
+    SetStretchBltMode(half.dc, HALFTONE);
+    let _ = StretchBlt(half.dc, 0, 0, hw, hh, Some(src.dc), 0, 0, src.w, src.h, SRCCOPY);
+    let _ = GdiFlush();
+    let radius = ((sigma / 2.0).round() as usize).max(1);
+    let (w, h) = (hw as usize, hh as usize);
+    let px = half.pixels_mut();
+    let mut line = vec![0u8; w.max(h) * 4];
+    for _ in 0..3 {
+        for y in 0..h {
+            box_pass(&mut px[y * w * 4..(y + 1) * w * 4], 4, w, radius, &mut line);
+        }
+        let mut col = vec![0u8; h * 4];
+        for x in 0..w {
+            for y in 0..h {
+                col[y * 4..y * 4 + 4].copy_from_slice(&px[(y * w + x) * 4..(y * w + x) * 4 + 4]);
+            }
+            box_pass(&mut col, 4, h, radius, &mut line);
+            for y in 0..h {
+                px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&col[y * 4..y * 4 + 4]);
+            }
+        }
+    }
+    let out = Surface::new(src.w, src.h)?;
+    SetStretchBltMode(out.dc, HALFTONE);
+    let _ = StretchBlt(out.dc, 0, 0, src.w, src.h, Some(half.dc), 0, 0, hw, hh, SRCCOPY);
+    let _ = GdiFlush();
+    Some(out)
+}
+
+/// One running-average box pass over `n` BGRA pixels (edges clamped).
+fn box_pass(data: &mut [u8], stride: usize, n: usize, r: usize, tmp: &mut [u8]) {
+    let tmp = &mut tmp[..n * stride];
+    tmp.copy_from_slice(&data[..n * stride]);
+    let at = |i: isize| (i.clamp(0, n as isize - 1) as usize) * stride;
+    let width = (2 * r + 1) as u32;
+    for c in 0..3 {
+        let mut sum: u32 = (-(r as isize)..=r as isize).map(|i| tmp[at(i) + c] as u32).sum();
+        for i in 0..n {
+            data[i * stride + c] = (sum / width) as u8;
+            sum += tmp[at(i as isize + r as isize + 1) + c] as u32;
+            sum -= tmp[at(i as isize - r as isize) + c] as u32;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GDI+ helpers
+
+struct Gfx(*mut gp::GpGraphics);
+
+impl Gfx {
+    unsafe fn new(dc: HDC) -> Gfx {
+        let mut g = std::ptr::null_mut();
+        gp::GdipCreateFromHDC(dc, &mut g);
+        gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+        gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHalf);
+        Gfx(g)
+    }
+
+    unsafe fn clip(&self, r: RECT) {
+        gp::GdipSetClipRectI(self.0, r.left, r.top, r.right - r.left, r.bottom - r.top, gp::CombineModeReplace);
+    }
+
+    unsafe fn translate(&self, dx: f32, dy: f32) {
+        gp::GdipTranslateWorldTransform(self.0, dx, dy, gp::MatrixOrderPrepend);
+    }
+
+    unsafe fn lines(&self, pts: &[P], argb: u32, width: f32) {
+        if pts.is_empty() {
+            return;
+        }
+        let mut pen = std::ptr::null_mut();
+        gp::GdipCreatePen1(argb, width, gp::UnitPixel, &mut pen);
+        gp::GdipSetPenStartCap(pen, gp::LineCapRound);
+        gp::GdipSetPenEndCap(pen, gp::LineCapRound);
+        gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
+        let mut v: Vec<gp::PointF> = pts.iter().map(|p| gp::PointF { X: p.x, Y: p.y }).collect();
+        if v.len() == 1 {
+            // A click leaves a dot.
+            v.push(gp::PointF { X: v[0].X + 0.01, Y: v[0].Y });
+        }
+        gp::GdipDrawLines(self.0, pen, v.as_ptr(), v.len() as i32);
+        gp::GdipDeletePen(pen);
+    }
+
+    unsafe fn polygon(&self, pts: &[P], argb: u32) {
+        let mut brush = std::ptr::null_mut();
+        gp::GdipCreateSolidFill(argb, &mut brush);
+        let v: Vec<gp::PointF> = pts.iter().map(|p| gp::PointF { X: p.x, Y: p.y }).collect();
+        gp::GdipFillPolygon(self.0, brush as *mut gp::GpBrush, v.as_ptr(), v.len() as i32, gp::FillModeAlternate);
+        // Softened corners, like the Mac's round line join.
+        let mut pen = std::ptr::null_mut();
+        gp::GdipCreatePen1(argb, 1.5, gp::UnitPixel, &mut pen);
+        gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
+        gp::GdipDrawPolygon(self.0, pen, v.as_ptr(), v.len() as i32);
+        gp::GdipDeletePen(pen);
+        gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+    }
+
+    unsafe fn ellipse(&self, c: P, r: f32, fill: u32, stroke: Option<(u32, f32)>) {
+        let mut brush = std::ptr::null_mut();
+        gp::GdipCreateSolidFill(fill, &mut brush);
+        gp::GdipFillEllipse(self.0, brush as *mut gp::GpBrush, c.x - r, c.y - r, r * 2.0, r * 2.0);
+        gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+        if let Some((argb, width)) = stroke {
+            let mut pen = std::ptr::null_mut();
+            gp::GdipCreatePen1(argb, width, gp::UnitPixel, &mut pen);
+            gp::GdipDrawEllipse(self.0, pen, c.x - r, c.y - r, r * 2.0, r * 2.0);
+            gp::GdipDeletePen(pen);
+        }
+    }
+
+    unsafe fn rect_outline(&self, l: f32, t: f32, r: f32, b: f32, argb: u32, width: f32) {
+        let mut pen = std::ptr::null_mut();
+        gp::GdipCreatePen1(argb, width, gp::UnitPixel, &mut pen);
+        gp::GdipDrawRectangle(self.0, pen, l, t, r - l, b - t);
+        gp::GdipDeletePen(pen);
+    }
+
+    unsafe fn round_rect(&self, r: RECT, radius: f32, fill: u32, stroke: Option<(u32, f32)>) {
+        let (l, t, rr, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        let d = (radius * 2.0).min(rr - l).min(b - t);
+        let mut path = std::ptr::null_mut();
+        gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
+        gp::GdipAddPathArc(path, l, t, d, d, 180.0, 90.0);
+        gp::GdipAddPathArc(path, rr - d, t, d, d, 270.0, 90.0);
+        gp::GdipAddPathArc(path, rr - d, b - d, d, d, 0.0, 90.0);
+        gp::GdipAddPathArc(path, l, b - d, d, d, 90.0, 90.0);
+        gp::GdipClosePathFigure(path);
+        let mut brush = std::ptr::null_mut();
+        gp::GdipCreateSolidFill(fill, &mut brush);
+        gp::GdipFillPath(self.0, brush as *mut gp::GpBrush, path);
+        gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+        if let Some((argb, width)) = stroke {
+            let mut pen = std::ptr::null_mut();
+            gp::GdipCreatePen1(argb, width, gp::UnitPixel, &mut pen);
+            gp::GdipDrawPath(self.0, pen, path);
+            gp::GdipDeletePen(pen);
+        }
+        gp::GdipDeletePath(path);
+    }
+}
+
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        unsafe {
+            gp::GdipDeleteGraphics(self.0);
+        }
+    }
+}
+
+/// Draws the marks onto `dc`, whose (0, 0) is overlay point (`ox`, `oy`), clipped to `clip`
+/// (overlay coordinates). Blur first, then ink, as on the Mac.
+unsafe fn draw_marks(dc: HDC, ox: i32, oy: i32, clip: RECT, marks: &[Mark], blur: Option<&Surface>, scale: f32) {
+    let local = RECT { left: clip.left - ox, top: clip.top - oy, right: clip.right - ox, bottom: clip.bottom - oy };
+    let g = Gfx::new(dc);
+    g.clip(local);
+    g.translate(-(ox as f32), -(oy as f32));
+    // Blur strokes are drawn with a pen whose paint is the blurred screen (a texture brush in
+    // overlay coordinates): overlapping strokes just paint the same blur again, never cancel out.
+    if let Some(blur) = blur {
+        let lines: Vec<&Vec<P>> = marks.iter().filter_map(|m| if let Mark::Blur(p) = m { Some(p) } else { None }).collect();
+        if !lines.is_empty() {
+            const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
+            let mut bmp = std::ptr::null_mut();
+            gp::GdipCreateBitmapFromScan0(blur.w, blur.h, blur.w * 4, PIXEL_FORMAT_32BPP_RGB, Some(blur.bits as *const u8), &mut bmp);
+            let mut tex = std::ptr::null_mut();
+            gp::GdipCreateTexture(bmp as *mut gp::GpImage, gp::WrapModeClamp, &mut tex);
+            let mut pen = std::ptr::null_mut();
+            gp::GdipCreatePen2(tex as *mut gp::GpBrush, BLUR_WIDTH * scale, gp::UnitPixel, &mut pen);
+            gp::GdipSetPenStartCap(pen, gp::LineCapRound);
+            gp::GdipSetPenEndCap(pen, gp::LineCapRound);
+            gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
+            for pts in lines {
+                let mut v: Vec<gp::PointF> = pts.iter().map(|p| gp::PointF { X: p.x, Y: p.y }).collect();
+                if v.len() == 1 {
+                    v.push(gp::PointF { X: v[0].X + 0.01, Y: v[0].Y });
+                }
+                gp::GdipDrawLines(g.0, pen, v.as_ptr(), v.len() as i32);
+            }
+            gp::GdipDeletePen(pen);
+            gp::GdipDeleteBrush(tex as *mut gp::GpBrush);
+            gp::GdipDisposeImage(bmp as *mut gp::GpImage);
+        }
+    }
+    for m in marks {
+        match m {
+            Mark::Pen(pts) => g.lines(pts, INK, PEN_WIDTH * scale),
+            Mark::Arrow(a, b) => draw_arrow(&g, *a, *b, INK, scale),
+            Mark::Blur(_) => {}
+        }
+    }
+}
+
+unsafe fn draw_arrow(g: &Gfx, a: P, b: P, argb: u32, scale: f32) {
+    let (base, head) = arrow_parts(a, b, ARROW_WIDTH * scale);
+    g.lines(&[a, base], argb, ARROW_WIDTH * scale);
+    g.polygon(&head, argb);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Toolbar
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Tool(Tool),
+    Undo,
+    Save,
+    Edit,
+    Cancel,
+    Copy,
+}
+
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 保存 精修 | ✕ ✓ — None is a separator.
+/// Icons are Segoe Fluent Icons / MDL2 code points.
+const SLOTS: [Option<(Item, u16, &str)>; 12] = [
+    Some((Item::Tool(Tool::Pen), 0xE70F, "画笔 (P)")),
+    Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 (A)：拖动画出；或点两下定起点和终点，右键确认")),
+    Some((Item::Tool(Tool::Blur), 0xEB42, "模糊 (B)")),
+    Some((Item::Tool(Tool::Eraser), 0xE75C, "橡皮擦 (X)：划过标注即可擦掉")),
+    None,
+    Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
+    None,
+    Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
+    Some((Item::Edit, 0xE9E9, "精修 (E)：在猫猫藏藏里继续打码、自动识别；标注仍可修改")),
+    None,
+    Some((Item::Cancel, 0xE711, "取消 (Esc)")),
+    Some((Item::Copy, 0xE8FB, "复制到剪贴板 (Enter 或双击)")),
+];
+
+// ---------------------------------------------------------------------------------------------
+// Overlay state
+
+#[derive(Clone, Copy)]
+enum Drag {
+    None,
+    /// Mouse is down but has not moved far enough to count as a drag.
+    Pending(POINT),
+    Selecting(POINT),
+    Move { grab: POINT, orig: RECT },
+    Resize { edges: u8, orig: RECT },
+    /// Drawing a pen or blur line.
+    Drawing,
+    /// Dragging out an arrow, or (if the mouse barely moves) the first of two clicks.
+    Arrowing(P),
+    /// Wiping marks away.
+    Erasing,
+}
+
+const LEFT: u8 = 1;
+const TOP: u8 = 2;
+const RIGHT: u8 = 4;
+const BOTTOM: u8 = 8;
+
+struct Overlay {
+    w: i32,
+    h: i32,
+    src: Surface,
+    dim: Surface,
+    back: Surface,
+    /// Blurred copy of the screen, made the first time the 模糊 brush is used.
+    blur: Option<Surface>,
+    /// Window frames (top first) then monitors, in overlay coordinates: click-to-pick targets.
+    targets: Vec<RECT>,
+    monitors: Vec<RECT>,
+    scale: f32,
+    font: HFONT,
+    icons: HFONT,
+    hover: Option<RECT>,
+    sel: Option<RECT>,
+    drag: Drag,
+    mouse: POINT,
+
+    tool: Option<Tool>,
+    marks: Vec<Mark>,
+    /// Earlier states of `marks`, for 撤销 (also brings back what the eraser removed).
+    history: Vec<Vec<Mark>>,
+    erased_in_drag: bool,
+    last_eraser: Option<P>,
+    /// The line being drawn right now.
+    live: Option<Mark>,
+    /// Arrow by clicks: first point set, waiting for the second.
+    arrow_start: Option<P>,
+    /// Arrow by clicks: both points set, waiting for a right click (or any other action).
+    pending_arrow: Option<(P, P)>,
+
+    /// Slot rectangles (item None = separator) with their index in SLOTS.
+    toolbar: Vec<(RECT, Option<Item>, usize)>,
+    toolbar_rect: Option<RECT>,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    tip: Option<usize>,
+
+    result: Option<Action>,
+    done: bool,
+}
+
+thread_local! {
+    static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
+    OVERLAY.with(|o| o.borrow_mut().as_mut().map(f))
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+/// The accent blue as ARGB.
+const ACCENT: u32 = 0xFF0A84FF;
+
+fn rect(a: POINT, b: POINT) -> RECT {
+    RECT { left: a.x.min(b.x), top: a.y.min(b.y), right: a.x.max(b.x), bottom: a.y.max(b.y) }
+}
+
+fn contains(r: &RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+fn intersects(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn clip(r: RECT, w: i32, h: i32) -> RECT {
+    RECT { left: r.left.clamp(0, w), top: r.top.clamp(0, h), right: r.right.clamp(0, w), bottom: r.bottom.clamp(0, h) }
+}
+
+fn clamp_point(p: POINT, r: &RECT) -> POINT {
+    POINT { x: p.x.clamp(r.left, (r.right - 1).max(r.left)), y: p.y.clamp(r.top, (r.bottom - 1).max(r.top)) }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+unsafe fn run_overlay() -> Option<(Action, Shot)> {
+    let origin = POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN), y: GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    // Window bounds are read first, before our own overlay exists; then the desktop is frozen.
+    let mut targets = Vec::new();
+    let _ = EnumWindows(Some(collect_window), LPARAM(&mut targets as *mut Vec<RECT> as isize));
+    let mut monitors = Vec::new();
+    let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut monitors as *mut Vec<RECT> as isize));
+    let src = Surface::new(w, h)?;
+    let screen = GetDC(None);
+    let _ = BitBlt(src.dc, 0, 0, w, h, Some(screen), origin.x, origin.y, SRCCOPY | CAPTUREBLT);
+    ReleaseDC(None, screen);
+    let mut dim = Surface::new(w, h)?;
+    for (o, i) in dim.pixels_mut().iter_mut().zip(src.pixels()) {
+        *o = ((*i as u32 * 148) >> 8) as u8; // black at 42 %
+    }
+    let back = Surface::new(w, h)?;
+
+    let shift = |r: RECT| clip(RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y }, w, h);
+    let monitors: Vec<RECT> = monitors.into_iter().map(shift).collect();
+    let mut all: Vec<RECT> = targets.into_iter().map(shift).filter(|r| r.right - r.left > 8 && r.bottom - r.top > 8).collect();
+    all.extend(monitors.iter().copied());
+
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let mut dpi = (96u32, 96u32);
+    let _ = GetDpiForMonitor(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
+    let scale = dpi.0 as f32 / 96.0;
+    let font = CreateFontW(-(12.0 * scale).round() as i32, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
+    let icons = icon_font(scale);
+    let mouse = POINT { x: cursor.x - origin.x, y: cursor.y - origin.y };
+    let hover = all.iter().find(|r| contains(r, mouse)).copied();
+
+    OVERLAY.with(|o| {
+        *o.borrow_mut() = Some(Overlay {
+            w,
+            h,
+            src,
+            dim,
+            back,
+            blur: None,
+            targets: all,
+            monitors,
+            scale,
+            font,
+            icons,
+            hover,
+            sel: None,
+            drag: Drag::None,
+            mouse,
+            tool: None,
+            marks: Vec::new(),
+            history: Vec::new(),
+            erased_in_drag: false,
+            last_eraser: None,
+            live: None,
+            arrow_start: None,
+            pending_arrow: None,
+            toolbar: Vec::new(),
+            toolbar_rect: None,
+            hovered: None,
+            pressed: None,
+            tip: None,
+            result: None,
+            done: false,
+        })
+    });
+
+    let instance = GetModuleHandleW(None).ok()?;
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::Relaxed) {
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: w!("CatHideSnip"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+    }
+    let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("CatHideSnip"), w!("猫猫藏藏截图"), WS_POPUP, origin.x, origin.y, w, h, None, None, Some(instance.into()), None);
+    let mut result = None;
+    if let Ok(hwnd) = hwnd {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let mut msg = MSG::default();
+        while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_HOTKEY || msg.message == WM_APP_SNIP {
+                // The shortcut again while selecting cancels, as on the Mac.
+                with(|o| o.finish(None));
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // Take the result before the window goes: destroying it sends focus messages.
+        result = with(|o| o.result.zip(o.sel).map(|(a, r)| (a, o.output(a, r)))).flatten();
+        let _ = DestroyWindow(hwnd);
+    }
+    OVERLAY.with(|o| {
+        if let Some(o) = o.borrow_mut().take() {
+            let _ = DeleteObject(o.font.into());
+            let _ = DeleteObject(o.icons.into());
+        }
+    });
+    result
+}
+
+/// Segoe Fluent Icons (Windows 11), or Segoe MDL2 Assets (Windows 10): same code points.
+unsafe fn icon_font(scale: f32) -> HFONT {
+    let size = -(16.0 * scale).round() as i32;
+    let make = |face: PCWSTR| CreateFontW(size, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, face);
+    let font = make(w!("Segoe Fluent Icons"));
+    let dc = CreateCompatibleDC(None);
+    let old = SelectObject(dc, font.into());
+    let mut face = [0u16; 64];
+    let n = GetTextFaceW(dc, Some(&mut face)).max(0) as usize;
+    SelectObject(dc, old);
+    let _ = DeleteDC(dc);
+    if String::from_utf16_lossy(&face[..n.min(64)]).starts_with("Segoe Fluent Icons") {
+        font
+    } else {
+        let _ = DeleteObject(font.into());
+        make(w!("Segoe MDL2 Assets"))
+    }
+}
+
+unsafe extern "system" fn collect_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let out = &mut *(lp.0 as *mut Vec<RECT>);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return true.into();
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
+        return true.into();
+    }
+    if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+        return true.into();
+    }
+    let mut r = RECT::default();
+    if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    if r.right > r.left && r.bottom > r.top {
+        out.push(r);
+    }
+    true.into()
+}
+
+unsafe extern "system" fn collect_monitor(_: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM) -> BOOL {
+    (&mut *(lp.0 as *mut Vec<RECT>)).push(*r);
+    true.into()
+}
+
+fn point(lp: LPARAM) -> POINT {
+    POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 }
+}
+
+impl Overlay {
+    fn px(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
+    }
+
+    fn bounds(&self) -> RECT {
+        RECT { left: 0, top: 0, right: self.w, bottom: self.h }
+    }
+
+    /// The topmost window under the point, or the whole screen.
+    fn snap(&self, p: POINT) -> Option<RECT> {
+        self.targets.iter().find(|r| contains(r, p)).copied()
+    }
+
+    fn monitor_of(&self, p: POINT) -> RECT {
+        self.monitors.iter().find(|m| contains(m, p)).copied().unwrap_or(self.bounds())
+    }
+
+    /// Which edges of the selection the point is on (within 5 pt), for resizing.
+    fn edges(&self, r: &RECT, p: POINT) -> u8 {
+        let m = self.px(5.0);
+        if p.x < r.left - m || p.x > r.right + m || p.y < r.top - m || p.y > r.bottom + m {
+            return 0;
+        }
+        let mut e = 0;
+        if (p.x - r.left).abs() <= m {
+            e |= LEFT;
+        }
+        if (p.x - r.right).abs() <= m {
+            e |= RIGHT;
+        }
+        if (p.y - r.top).abs() <= m {
+            e |= TOP;
+        }
+        if (p.y - r.bottom).abs() <= m {
+            e |= BOTTOM;
+        }
+        e
+    }
+
+    fn slot_at(&self, p: POINT) -> Option<usize> {
+        self.toolbar.iter().find(|(r, item, _)| item.is_some() && contains(r, p)).map(|(_, _, i)| *i)
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.history.is_empty() || self.pending_arrow.is_some() || self.arrow_start.is_some()
+    }
+
+    fn dragging_anything(&self) -> bool {
+        !matches!(self.drag, Drag::None | Drag::Pending(_))
+    }
+
+    fn marking(&self) -> bool {
+        matches!(self.drag, Drag::Drawing | Drag::Arrowing(_) | Drag::Erasing)
+    }
+
+    fn add_mark(&mut self, m: Mark) {
+        self.history.push(self.marks.clone());
+        self.marks.push(m);
+    }
+
+    fn reset_marks(&mut self) {
+        self.history.clear();
+        self.marks.clear();
+        self.live = None;
+        self.arrow_start = None;
+        self.pending_arrow = None;
+        self.tool = None;
+    }
+
+    fn commit_pending_arrow(&mut self) {
+        if let Some((a, b)) = self.pending_arrow.take() {
+            self.add_mark(Mark::Arrow(a, b));
+        }
+    }
+
+    fn set_tool(&mut self, t: Option<Tool>) {
+        self.commit_pending_arrow();
+        self.arrow_start = None;
+        self.tool = t;
+    }
+
+    fn toggle(&mut self, t: Tool) {
+        self.set_tool(if self.tool == Some(t) { None } else { Some(t) });
+    }
+
+    fn undo(&mut self) {
+        if self.pending_arrow.is_some() {
+            self.pending_arrow = None;
+        } else if self.arrow_start.is_some() {
+            self.arrow_start = None;
+        } else if let Some(previous) = self.history.pop() {
+            self.marks = previous;
+        }
+    }
+
+    fn erase(&mut self, p: P) {
+        let s = self.scale;
+        let before = self.marks.len();
+        self.marks.retain(|m| {
+            let near = |pts: &[P], half: f32| {
+                let reach = (ERASER_RADIUS + half) * s;
+                match pts {
+                    [] => false,
+                    [one] => p.dist(*one) <= reach,
+                    _ => pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach),
+                }
+            };
+            !match m {
+                Mark::Pen(pts) => near(pts, PEN_WIDTH / 2.0),
+                Mark::Blur(pts) => near(pts, BLUR_WIDTH / 2.0),
+                Mark::Arrow(a, b) => near(&[*a, *b], ARROW_WIDTH * 2.0),
+            }
+        });
+        if self.marks.len() != before {
+            self.erased_in_drag = true;
+        }
+    }
+
+    fn ensure_blur(&mut self) {
+        if self.blur.is_none() {
+            self.blur = unsafe { blurred(&self.src, BLUR_SIGMA * self.scale) };
+        }
+    }
+
+    fn finish(&mut self, action: Option<Action>) {
+        if !self.done {
+            self.result = action;
+            self.done = true;
+        }
+    }
+
+    /// Copy / save / 精修: takes what is highlighted when nothing is selected yet.
+    fn perform(&mut self, action: Action) {
+        if self.sel.is_none() {
+            self.sel = self.hover;
+        }
+        self.commit_pending_arrow();
+        if self.sel.is_some() {
+            self.finish(Some(action));
+        }
+    }
+
+    /// The selected pixels; marks burned in, except for 精修 where they travel as editable marks.
+    unsafe fn output(&mut self, action: Action, r: RECT) -> Shot {
+        let r = clip(r, self.w, self.h);
+        let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let edit = action == Action::Edit;
+        if !edit && self.marks.iter().any(|m| matches!(m, Mark::Blur(_))) {
+            self.ensure_blur();
+        }
+        let Some(out) = Surface::new(w, h) else {
+            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new() };
+        };
+        let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
+        if !edit {
+            draw_marks(out.dc, r.left, r.top, r, &self.marks, self.blur.as_ref(), self.scale);
+        }
+        let _ = GdiFlush();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for px in out.pixels().as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        let s = self.scale;
+        let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];
+        let marks = if edit {
+            self.marks
+                .iter()
+                .map(|m| match m {
+                    Mark::Pen(pts) => PixelMark { kind: "pen", points: pts.iter().map(local).collect(), width: PEN_WIDTH * s },
+                    Mark::Arrow(a, b) => PixelMark { kind: "arrow", points: vec![local(a), local(b)], width: ARROW_WIDTH * s },
+                    Mark::Blur(pts) => PixelMark { kind: "blur", points: pts.iter().map(local).collect(), width: BLUR_WIDTH * s },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Shot { width: w as u32, height: h as u32, rgba, marks }
+    }
+
+    // ----- layout and painting
+
+    /// Toolbar below the selection, right-aligned (above it, or inside, when there is no room).
+    fn layout_toolbar(&mut self) {
+        self.toolbar.clear();
+        self.toolbar_rect = None;
+        let Some(sel) = self.sel else { return };
+        if self.dragging_anything() {
+            return;
+        }
+        let (button, pad, gap, sep) = (self.px(30.0), self.px(5.0), self.px(2.0), self.px(11.0));
+        let width: i32 = SLOTS.iter().map(|s| if s.is_some() { button + gap } else { sep }).sum::<i32>() - gap + pad * 2;
+        let height = button + pad * 2;
+        let screen = self.monitor_of(POINT { x: (sel.left + sel.right) / 2, y: (sel.top + sel.bottom) / 2 });
+        let mut x = sel.right - width;
+        let mut y = sel.bottom + self.px(8.0);
+        if y + height > screen.bottom - self.px(4.0) {
+            y = sel.top - self.px(8.0) - height;
+            if y < screen.top + self.px(4.0) {
+                y = sel.bottom - self.px(8.0) - height;
+                x -= self.px(8.0);
+            }
+        }
+        x = x.clamp(screen.left + self.px(4.0), (screen.right - width - self.px(4.0)).max(screen.left));
+        self.toolbar_rect = Some(RECT { left: x, top: y, right: x + width, bottom: y + height });
+        let mut cx = x + pad;
+        for (i, slot) in SLOTS.iter().enumerate() {
+            let bw = if slot.is_some() { button } else { sep };
+            self.toolbar.push((RECT { left: cx, top: y + pad, right: cx + bw, bottom: y + pad + button }, slot.map(|s| s.0), i));
+            cx += if slot.is_some() { button + gap } else { sep };
+        }
+    }
+
+    unsafe fn text_size(&self, dc: HDC, font: HFONT, text: &str) -> SIZE {
+        let old = SelectObject(dc, font.into());
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &wide(text), &mut size);
+        SelectObject(dc, old);
+        size
+    }
+
+    unsafe fn paint(&mut self, target: HDC) {
+        self.layout_toolbar();
+        if self.marks.iter().chain(self.live.iter()).any(|m| matches!(m, Mark::Blur(_))) {
+            self.ensure_blur();
+        }
+        let (w, h) = (self.w, self.h);
+        let dc = self.back.dc;
+        let _ = BitBlt(dc, 0, 0, w, h, Some(self.dim.dc), 0, 0, SRCCOPY);
+        let shown = self.sel.or(self.hover);
+        if let Some(r) = shown {
+            let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(self.src.dc), r.left, r.top, SRCCOPY);
+        }
+        if let Some(sel) = self.sel {
+            let mut all = self.marks.clone();
+            all.extend(self.live.clone());
+            draw_marks(dc, 0, 0, sel, &all, self.blur.as_ref(), self.scale);
+        }
+
+        // "1280 × 720" above the selection's top-left corner (inside it when there is no room).
+        let label = shown.map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top));
+        let label_rect = label.as_ref().zip(shown).map(|(text, r)| {
+            let size = self.text_size(dc, self.font, text);
+            let (lw, lh) = (size.cx + self.px(14.0), size.cy + self.px(6.0));
+            let mut lr = RECT { left: r.left, top: r.top - lh - self.px(6.0), right: r.left + lw, bottom: r.top - self.px(6.0) };
+            let inside = RECT { left: r.left + self.px(6.0), top: r.top + self.px(6.0), right: r.left + self.px(6.0) + lw, bottom: r.top + self.px(6.0) + lh };
+            if lr.top < self.monitor_of(POINT { x: r.left, y: r.top }).top || self.toolbar_rect.is_some_and(|t| intersects(&t, &lr)) {
+                lr = inside;
+            }
+            let dx = lr.left.clamp(self.px(4.0), (w - lw - self.px(4.0)).max(0)) - lr.left;
+            RECT { left: lr.left + dx, top: lr.top, right: lr.right + dx, bottom: lr.bottom }
+        });
+
+        // Tooltip box under the hovered button (above it near the screen's bottom).
+        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| (i, s.2))).zip(self.toolbar_rect).map(|((i, text), bar)| {
+            let size = self.text_size(dc, self.font, text);
+            let (tw, th) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
+            let slot = self.toolbar.iter().find(|t| t.2 == i).map(|t| t.0).unwrap_or(bar);
+            let screen = self.monitor_of(POINT { x: bar.left, y: bar.top });
+            let x = ((slot.left + slot.right) / 2 - tw / 2).clamp(screen.left + self.px(4.0), (screen.right - tw - self.px(4.0)).max(screen.left));
+            let below = bar.bottom + self.px(6.0);
+            let y = if below + th < screen.bottom { below } else { bar.top - self.px(6.0) - th };
+            (text, RECT { left: x, top: y, right: x + tw, bottom: y + th })
+        });
+
+        {
+            let g = Gfx::new(dc);
+            // Arrow being placed by clicks: a dot at the start, then a faint preview to the pointer.
+            if let Some(sel) = self.sel {
+                g.clip(sel);
+                let faint = (INK & 0x00FF_FFFF) | 0xB3 << 24;
+                if let Some((a, b)) = self.pending_arrow {
+                    draw_arrow(&g, a, b, faint, self.scale);
+                } else if let Some(a) = self.arrow_start {
+                    g.ellipse(a, 3.0 * self.scale, faint, None);
+                    let p = P::of(self.mouse);
+                    if p.dist(a) > 4.0 {
+                        draw_arrow(&g, a, p, faint, self.scale);
+                    }
+                }
+                gp::GdipResetClip(g.0);
+            }
+            if let Some(r) = shown {
+                let o = 0.75 * self.scale;
+                g.rect_outline(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, ACCENT, 1.5 * self.scale);
+            }
+            if let Some(r) = self.sel {
+                if !matches!(self.drag, Drag::Selecting(_)) && !self.marking() {
+                    let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+                    let (l, t, rr, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+                    for (x, y) in [(l, t), (cx, t), (rr, t), (rr, cy), (rr, b), (cx, b), (l, b), (l, cy)] {
+                        g.ellipse(P { x, y }, 4.0 * self.scale, 0xFFFFFFFF, Some((ACCENT, 1.2 * self.scale)));
+                    }
+                }
+            }
+            if let Some(lr) = label_rect {
+                g.round_rect(lr, 5.0 * self.scale, 0xB8000000, None);
+            }
+            if let Some(bar) = self.toolbar_rect {
+                g.round_rect(bar, 10.0 * self.scale, 0xF0212121, Some((0x1FFFFFFF, 1.0)));
+                for (r, item, i) in &self.toolbar {
+                    match item {
+                        None => {
+                            let x = (r.left + r.right) as f32 / 2.0;
+                            g.lines(&[P { x, y: r.top as f32 + 8.0 * self.scale }, P { x, y: r.bottom as f32 - 8.0 * self.scale }], 0x29FFFFFF, 1.0);
+                        }
+                        Some(item) => {
+                            let selected = matches!(item, Item::Tool(t) if Some(*t) == self.tool);
+                            let disabled = *item == Item::Undo && !self.can_undo();
+                            let inset = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
+                            if selected {
+                                g.round_rect(inset, 7.0 * self.scale, ACCENT, None);
+                            } else if !disabled && self.pressed == Some(*i) {
+                                g.round_rect(inset, 7.0 * self.scale, 0x3DFFFFFF, None);
+                            } else if !disabled && self.hovered == Some(*i) {
+                                g.round_rect(inset, 7.0 * self.scale, 0x21FFFFFF, None);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, tr)) = tip {
+                g.round_rect(tr, 6.0 * self.scale, 0xF0212121, Some((0x1FFFFFFF, 1.0)));
+            }
+        }
+
+        // Text and icons (GDI, after GDI+ is done with the DC).
+        SetBkMode(dc, TRANSPARENT);
+        if let (Some(text), Some(mut lr)) = (label, label_rect) {
+            let old = SelectObject(dc, self.font.into());
+            SetTextColor(dc, rgb(255, 255, 255));
+            DrawTextW(dc, &mut wide(&text), &mut lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, old);
+        }
+        if self.toolbar_rect.is_some() {
+            let old = SelectObject(dc, self.icons.into());
+            for (r, item, i) in self.toolbar.clone() {
+                let (Some(item), Some(slot)) = (item, SLOTS[i]) else { continue };
+                let selected = matches!(item, Item::Tool(t) if Some(t) == self.tool);
+                let color = if item == Item::Undo && !self.can_undo() {
+                    rgb(98, 98, 98)
+                } else if selected {
+                    rgb(255, 255, 255)
+                } else if item == Item::Copy {
+                    rgb(69, 214, 120)
+                } else if item == Item::Tool(Tool::Pen) {
+                    rgb(255, 108, 100)
+                } else {
+                    rgb(232, 232, 232)
+                };
+                SetTextColor(dc, color);
+                let mut rc = r;
+                DrawTextW(dc, &mut [slot.1], &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            SelectObject(dc, old);
+        }
+        if let Some((text, mut tr)) = tip {
+            let old = SelectObject(dc, self.font.into());
+            SetTextColor(dc, rgb(240, 240, 240));
+            DrawTextW(dc, &mut wide(text), &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, old);
+        }
+        let _ = BitBlt(target, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
+    }
+
+    // ----- input
+
+    fn toolbar_tapped(&mut self, item: Item) {
+        match item {
+            Item::Tool(t) => self.toggle(t),
+            Item::Undo => self.undo(),
+            Item::Save => self.perform(Action::Save),
+            Item::Edit => self.perform(Action::Edit),
+            Item::Cancel => self.finish(None),
+            Item::Copy => self.perform(Action::Copy),
+        }
+    }
+
+    fn mouse_down(&mut self, p: POINT, double: bool) {
+        let p = clamp_point(p, &self.bounds());
+        self.tip = None;
+        if let Some(i) = self.slot_at(p) {
+            self.pressed = Some(i);
+            return;
+        }
+        if let (Some(tool), Some(sel)) = (self.tool, self.sel) {
+            if self.edges(&sel, p) == 0 {
+                if !contains(&sel, p) {
+                    return;
+                }
+                let q = P::of(p);
+                match tool {
+                    Tool::Pen => {
+                        self.commit_pending_arrow();
+                        self.live = Some(Mark::Pen(vec![q]));
+                        self.drag = Drag::Drawing;
+                    }
+                    Tool::Blur => {
+                        self.commit_pending_arrow();
+                        self.live = Some(Mark::Blur(vec![q]));
+                        self.drag = Drag::Drawing;
+                    }
+                    Tool::Eraser => {
+                        self.commit_pending_arrow();
+                        self.history.push(self.marks.clone());
+                        self.erased_in_drag = false;
+                        self.drag = Drag::Erasing;
+                        self.last_eraser = Some(q);
+                        self.erase(q);
+                    }
+                    Tool::Arrow => {
+                        if let Some(a) = self.arrow_start.take() {
+                            // Second click: the arrow waits for a right click to confirm.
+                            if q.dist(a) > 4.0 {
+                                self.pending_arrow = Some((a, q));
+                            }
+                            self.drag = Drag::None;
+                        } else {
+                            self.commit_pending_arrow();
+                            self.drag = Drag::Arrowing(q);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if self.tool.is_none() && double && self.sel.is_some_and(|s| contains(&s, p)) {
+            self.perform(Action::Copy);
+            return;
+        }
+        let edges = self.sel.map(|s| self.edges(&s, p)).unwrap_or(0);
+        self.drag = match self.sel {
+            Some(orig) if edges != 0 => Drag::Resize { edges, orig },
+            Some(orig) if self.tool.is_none() && contains(&orig, p) => Drag::Move { grab: p, orig },
+            _ if self.tool.is_none() || self.sel.is_none() => Drag::Pending(p),
+            _ => Drag::None,
+        };
+    }
+
+    fn mouse_move(&mut self, raw: POINT) {
+        let p = clamp_point(raw, &self.bounds());
+        self.mouse = p;
+        match self.drag {
+            Drag::None => {
+                if self.sel.is_none() {
+                    self.hover = self.snap(p);
+                }
+                let h = self.slot_at(p);
+                if h != self.hovered {
+                    self.hovered = h;
+                    self.tip = None;
+                }
+            }
+            Drag::Drawing => {
+                let Some(sel) = self.sel else { return };
+                let q = P::of(clamp_point(p, &sel));
+                if let Some(Mark::Pen(pts) | Mark::Blur(pts)) = &mut self.live {
+                    pts.push(q);
+                }
+            }
+            Drag::Arrowing(start) => {
+                let Some(sel) = self.sel else { return };
+                let q = P::of(clamp_point(p, &sel));
+                self.live = (q.dist(start) > 4.0).then_some(Mark::Arrow(start, q));
+            }
+            Drag::Erasing => {
+                // Check along the whole way the pointer went, not only where events landed.
+                let to = P::of(p);
+                let from = self.last_eraser.unwrap_or(to);
+                let steps = ((to.dist(from) / 3.0) as usize).max(1);
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    self.erase(P { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t });
+                }
+                self.last_eraser = Some(to);
+            }
+            Drag::Pending(start) => {
+                if (p.x - start.x).abs().max((p.y - start.y).abs()) > 3 {
+                    self.drag = Drag::Selecting(start);
+                    self.reset_marks();
+                    self.sel = Some(rect(start, p));
+                }
+            }
+            Drag::Selecting(start) => self.sel = Some(rect(start, p)),
+            Drag::Move { grab, orig } => {
+                let (rw, rh) = (orig.right - orig.left, orig.bottom - orig.top);
+                let x = (orig.left + p.x - grab.x).clamp(0, self.w - rw);
+                let y = (orig.top + p.y - grab.y).clamp(0, self.h - rh);
+                self.sel = Some(RECT { left: x, top: y, right: x + rw, bottom: y + rh });
+            }
+            Drag::Resize { edges, orig } => {
+                let mut r = orig;
+                if edges & LEFT != 0 {
+                    r.left = p.x;
+                }
+                if edges & RIGHT != 0 {
+                    r.right = p.x;
+                }
+                if edges & TOP != 0 {
+                    r.top = p.y;
+                }
+                if edges & BOTTOM != 0 {
+                    r.bottom = p.y;
+                }
+                self.sel = Some(rect(POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }));
+            }
+        }
+    }
+
+    fn mouse_up(&mut self, p: POINT) {
+        let p = clamp_point(p, &self.bounds());
+        if let Some(i) = self.pressed.take() {
+            if self.slot_at(p) == Some(i) {
+                if let Some((item, _, _)) = SLOTS[i] {
+                    if !(item == Item::Undo && !self.can_undo()) {
+                        self.toolbar_tapped(item);
+                    }
+                }
+            }
+            return;
+        }
+        match self.drag {
+            Drag::Erasing => {
+                // Nothing was wiped: this drag is not an undo step.
+                if !self.erased_in_drag {
+                    self.history.pop();
+                }
+                self.last_eraser = None;
+            }
+            Drag::Drawing => {
+                if let Some(m) = self.live.take() {
+                    self.add_mark(m);
+                }
+            }
+            Drag::Arrowing(start) => match self.live.take() {
+                // Dragged: the arrow is done.
+                Some(m @ Mark::Arrow(..)) => self.add_mark(m),
+                // A click: wait for the second point.
+                _ => self.arrow_start = Some(start),
+            },
+            Drag::Pending(_) => {
+                // A click without dragging takes the window (or screen) under the pointer.
+                if self.sel.is_none() {
+                    self.sel = self.snap(p);
+                }
+            }
+            _ => {}
+        }
+        self.drag = Drag::None;
+        if let Some(s) = self.sel {
+            if s.right - s.left < 2 || s.bottom - s.top < 2 {
+                self.sel = None;
+                self.hover = self.snap(p);
+                self.reset_marks();
+            }
+        }
+    }
+
+    /// Right click confirms an arrow placed by clicks; otherwise it drops the tool, then the
+    /// selection, or leaves when there is none (as in Snipaste).
+    fn right_click(&mut self) {
+        if self.pending_arrow.is_some() {
+            self.commit_pending_arrow();
+        } else if self.arrow_start.is_some() {
+            self.arrow_start = None;
+        } else if self.tool.is_some() {
+            self.set_tool(None);
+        } else if self.sel.is_some() {
+            self.sel = None;
+            self.hover = self.snap(self.mouse);
+            self.drag = Drag::None;
+            self.reset_marks();
+        } else {
+            self.finish(None);
+        }
+    }
+
+    fn cursor(&self) -> PCWSTR {
+        let p = self.mouse;
+        if self.slot_at(p).is_some() {
+            return IDC_ARROW;
+        }
+        match self.drag {
+            Drag::Move { .. } => return IDC_SIZEALL,
+            Drag::Resize { edges, .. } => return edge_cursor(edges),
+            Drag::None => {}
+            _ => return IDC_CROSS,
+        }
+        if let Some(r) = self.sel {
+            let e = self.edges(&r, p);
+            if e != 0 {
+                return edge_cursor(e);
+            }
+            if contains(&r, p) {
+                return if self.tool.is_some() { IDC_CROSS } else { IDC_SIZEALL };
+            }
+        }
+        IDC_CROSS
+    }
+
+    fn key(&mut self, vk: u16) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let key = VIRTUAL_KEY(vk);
+        match key {
+            VK_ESCAPE => return self.finish(None),
+            VK_RETURN => return self.perform(Action::Copy),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                // Arrows nudge the selection; Shift moves 10 pt.
+                let Some(r) = self.sel else { return };
+                if !self.marks.is_empty() {
+                    return;
+                }
+                let step = if shift { self.px(10.0) } else { 1 };
+                let (dx, dy) = match key {
+                    VK_LEFT => (-step, 0),
+                    VK_RIGHT => (step, 0),
+                    VK_UP => (0, -step),
+                    _ => (0, step),
+                };
+                let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+                let x = (r.left + dx).clamp(0, self.w - rw);
+                let y = (r.top + dy).clamp(0, self.h - rh);
+                self.sel = Some(RECT { left: x, top: y, right: x + rw, bottom: y + rh });
+                return;
+            }
+            _ => {}
+        }
+        let letter = (vk as u8).to_ascii_lowercase() as char;
+        if ctrl {
+            match letter {
+                'c' => self.perform(Action::Copy),
+                's' => self.perform(Action::Save),
+                'z' => self.undo(),
+                _ => {}
+            }
+        } else if self.sel.is_some() {
+            match letter {
+                'e' => self.perform(Action::Edit),
+                'p' => self.toggle(Tool::Pen),
+                'a' => self.toggle(Tool::Arrow),
+                // B for 模糊 (M still works, as the Mac's 马赛克 key).
+                'b' | 'm' => self.toggle(Tool::Blur),
+                'x' => self.toggle(Tool::Eraser),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn edge_cursor(e: u8) -> PCWSTR {
+    match e {
+        e if e == LEFT | TOP || e == RIGHT | BOTTOM => IDC_SIZENWSE,
+        e if e == RIGHT | TOP || e == LEFT | BOTTOM => IDC_SIZENESW,
+        e if e & (LEFT | RIGHT) != 0 => IDC_SIZEWE,
+        _ => IDC_SIZENS,
+    }
+}
+
+const TIP_TIMER: usize = 1;
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let redraw = || {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    };
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            with(|o| o.paint(dc));
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            if let Some(c) = with(|o| o.cursor()) {
+                if let Ok(cur) = LoadCursorW(None, c) {
+                    SetCursor(Some(cur));
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_MOUSEMOVE => {
+            let before = with(|o| o.hovered).flatten();
+            with(|o| o.mouse_move(point(lp)));
+            let after = with(|o| o.hovered).flatten();
+            if after != before {
+                let _ = KillTimer(Some(hwnd), TIP_TIMER);
+                if after.is_some() {
+                    SetTimer(Some(hwnd), TIP_TIMER, 600, None);
+                }
+            }
+            redraw();
+        }
+        WM_TIMER if wp.0 == TIP_TIMER => {
+            let _ = KillTimer(Some(hwnd), TIP_TIMER);
+            with(|o| o.tip = o.hovered);
+            redraw();
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            SetCapture(hwnd);
+            with(|o| o.mouse_down(point(lp), msg == WM_LBUTTONDBLCLK));
+            redraw();
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            with(|o| o.mouse_up(point(lp)));
+            redraw();
+        }
+        WM_RBUTTONDOWN => {
+            with(|o| o.right_click());
+            redraw();
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            with(|o| o.key(wp.0 as u16));
+            redraw();
+        }
+        WM_ACTIVATEAPP if wp.0 == 0 => {
+            // Switched away (e.g. Alt+Tab): give up, the frozen picture is stale now.
+            with(|o| o.finish(None));
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}

@@ -1,7 +1,8 @@
 import { RotateCcw, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { ACTIONS, actionTitle, comboFromEvent, formatCombo, GROUPS, type Action, type ShortcutStore } from "../lib/shortcuts";
+import { standaloneKey, useSnipHotkey } from "../lib/snipHotkey";
 import { Glass } from "./Glass";
 
 interface Props {
@@ -16,10 +17,36 @@ interface Props {
 export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onClose }: Props) {
   const [recording, setRecording] = useState<Action | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const snip = useSnipHotkey();
+  const [recordingSnip, setRecordingSnip] = useState(false);
+  const [snipNote, setSnipNote] = useState<string | null>(null);
+  const recordingSnipRef = useRef(false);
+  recordingSnipRef.current = recordingSnip;
+  const recordSnip = (on: boolean) => {
+    setRecordingSnip(on);
+    setSnipNote(null);
+    if (on) snip.pause();
+    else snip.restore();
+  };
 
   // While recording, the next key press becomes the shortcut (Esc cancels).
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      if (recordingSnip) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") return recordSnip(false);
+        const c = comboFromEvent(e);
+        if (!c) return;
+        if (!c.ctrl && !c.alt && !c.shift && !standaloneKey(e)) {
+          setSnipNote("单独的字母或数字键会妨碍打字，请加上 Ctrl、Alt 或 Shift");
+          return;
+        }
+        setRecordingSnip(false);
+        setSnipNote(null);
+        snip.set(e, formatCombo(c));
+        return;
+      }
       if (!recording) {
         if (e.key === "Escape") onClose();
         return;
@@ -44,7 +71,10 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [recording, shortcuts, onClose]);
+  }, [recording, recordingSnip, shortcuts, onClose, snip]);
+
+  // Leaving the dialog mid-recording puts the saved hotkey back.
+  useEffect(() => () => void (recordingSnipRef.current && snip.restore()), []);
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -66,6 +96,33 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             <input type="checkbox" role="switch" checked={stripExif} onChange={(e) => onStripExif(e.target.checked)} />
           </label>
         </section>
+
+        {snip.available && (
+          <section className="settings-sec">
+            <h3>截图</h3>
+            <div className="switch-row stacked">
+              <div className="switch-line">
+                <span>
+                  截图快捷键
+                  <small>在任何地方按下即可框选截图，可直接打码编辑、复制或保存。关掉窗口后猫猫藏藏会留在任务栏右下角，几乎不占内存；在那里右键选「退出」才会完全关闭。</small>
+                </span>
+                <span className="snip-key">
+                  <button className={recordingSnip ? "kbd recording" : "kbd"} onClick={() => recordSnip(!recordingSnip)} aria-label={`截图快捷键：${snip.enabled ? snip.label : "未设置"}，点击修改`}>
+                    {recordingSnip ? "按下新的快捷键…" : snip.enabled ? snip.label : "未设置"}
+                  </button>
+                  <button className="icon-btn" disabled={snip.enabled && snip.label === "F1"} onClick={() => (setSnipNote(null), snip.setDefault())} aria-label="恢复默认的 F1" data-tip="恢复默认 F1">
+                    <RotateCcw size={13} strokeWidth={2} />
+                  </button>
+                  <button className="icon-btn" disabled={!snip.enabled} onClick={() => (setSnipNote(null), snip.disable())} aria-label="不用快捷键" data-tip="不用快捷键">
+                    <X size={13} strokeWidth={2} />
+                  </button>
+                </span>
+              </div>
+              {snipNote && <small className="warn">{snipNote}</small>}
+              {!snipNote && snip.enabled && !snip.ok && <small className="warn">{snip.label} 已被其他程序（例如 Snipaste）占用，请换一个组合键。也可以在任务栏右下角的猫猫藏藏图标上右键选「截图」。</small>}
+            </div>
+          </section>
+        )}
 
         {enhanced.available && (
           <section className="settings-sec">
