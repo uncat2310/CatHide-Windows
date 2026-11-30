@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { PRESETS, useTranslateConfig, type TargetLang, type TranslateConfig } from "../lib/translate";
 import { Combo } from "./Combo";
+import { Help } from "./Help";
 
 const TARGETS: { id: TargetLang; label: string }[] = [
   { id: "zh", label: "中文" },
@@ -85,7 +86,7 @@ export function TranslateSettings() {
         <div className="switch-line">
           <span>
             翻译成
-            <small>原文已经是这种语言时，改为译成英文（选英文时改为中文）。</small>
+            <Help>原文已经是这种语言时，改为译成英文（选英文时改为中文）。</Help>
           </span>
           <span className="tr-seg" role="radiogroup" aria-label="翻译成">
             {TARGETS.map((x) => (
@@ -99,18 +100,18 @@ export function TranslateSettings() {
       <div className="switch-row stacked">
         <span>
           翻译服务
-          <small>截图时框选后按 T 或点工具栏「翻译」；主窗口按 T 翻译当前图片或 PDF 页面（只识别不翻译按 O，不联网）。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</small>
+          <Help>截图后按 T 翻译、按 O 只识别文字（不联网）；主窗口里同样可以。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</Help>
         </span>
         <div className="tr-choice" role="radiogroup" aria-label="翻译服务">
           <label className={draft.provider === "bilibili" ? "on" : ""}>
             <input type="radio" name="tr-provider" checked={draft.provider === "bilibili"} onChange={() => pickProvider("bilibili")} />
             <b>哔哩哔哩 Index-Translate</b>
-            <small>免费，不用 API Key，开箱即用。由 B 站提供的公开接口，可能限流或调整。</small>
+            <small>免费，无需 API Key</small>
           </label>
           <label className={draft.provider === "custom" ? "on" : ""}>
             <input type="radio" name="tr-provider" checked={draft.provider === "custom"} onChange={() => pickProvider("custom")} />
             <b>自定义 OpenAI 兼容接口</b>
-            <small>DeepSeek、通义千问、Kimi、智谱、豆包、硅基流动、OpenAI、OpenRouter，或本机的 Ollama / LM Studio。</small>
+            <small>DeepSeek、通义千问、Kimi、OpenAI、本机 Ollama 等</small>
           </label>
         </div>
         {draft.provider === "custom" && (
@@ -170,12 +171,15 @@ export function TranslateSettings() {
             <label className="tr-switch">
               <span>
                 思考模式
-                <small>让支持思考的模型先推理再翻译（DeepSeek、通义千问、GLM、豆包等），更准但慢很多。一般翻译建议关闭。</small>
+                <Help>让支持思考的模型（DeepSeek、通义千问、GLM、豆包等）先推理再翻译，更准但慢很多，一般建议关闭。</Help>
               </span>
               <input type="checkbox" role="switch" checked={draft.thinking} onChange={(e) => apply({ thinking: e.target.checked })} />
             </label>
             <div className="addon">
-              <small>{saved.hasKey ? "API Key 保存在 Windows 凭据管理器里，不写入文件。" : "API Key 会保存在 Windows 凭据管理器里，不写入文件。"}</small>
+              <small>
+                API Key 存在系统凭据里
+                <Help>保存在 Windows 凭据管理器，不写入任何文件。</Help>
+              </small>
               <span className="snip-key">
                 {saved.hasKey && (
                   <button className="btn small" onClick={() => void t.save(savedDraft, "")}>
@@ -190,7 +194,7 @@ export function TranslateSettings() {
           </div>
         )}
         <div className="addon">
-          <small className={t.note ? (t.note.ok ? "ok" : "warn") : ""}>{t.note ? t.note.text : dirty ? "有没保存的修改，点「测试」会先保存。" : "可以先测试一下能不能连上。"}</small>
+          <small className={t.note ? (t.note.ok ? "ok" : "warn") : ""}>{t.note ? t.note.text : dirty ? "有未保存的修改，测试时会先保存" : ""}</small>
           <button className="btn small" disabled={t.testing || (draft.provider === "custom" && !customReady)} onClick={() => void test()}>
             {t.testing ? "测试中…" : "测试"}
           </button>

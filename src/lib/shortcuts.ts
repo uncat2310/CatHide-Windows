@@ -2,11 +2,12 @@ import { useCallback, useState } from "react";
 
 // Same actions and defaults as AppShortcutAction in ShortcutPreferences.swift (⌘ → Ctrl).
 
+// One shortcut per main function; everything else is a click away. The editable ones are listed
+// in settings; the rest are the usual Ctrl combinations.
 export type Action =
-  | "toolMosaic" | "toolRectangle" | "toolEraser" | "toolPen" | "toolArrow" | "toggleCrop" | "autoDetect" | "ocrText" | "translate" | "brushSmaller" | "brushLarger"
-  | "openImage" | "removeCurrentImage" | "closeToHome" | "exportCurrent" | "batchExport" | "smartCompress"
-  | "undo" | "redo" | "clearAll" | "copyResult" | "pasteImage"
-  | "previousImage" | "nextImage" | "zoomIn" | "zoomOut" | "zoomFit" | "zoomActual";
+  | "toolMosaic" | "toolRectangle" | "toolEraser" | "autoDetect" | "ocrText" | "translate"
+  | "openImage" | "exportCurrent" | "copyResult" | "pasteImage" | "undo" | "redo"
+  | "previousImage" | "nextImage" | "zoomIn" | "zoomOut" | "zoomFit";
 
 export interface Combo {
   /** KeyboardEvent.key, lower-cased ("b", "[", "arrowleft", "delete"…); "" = not set. */
@@ -23,36 +24,30 @@ export const GROUPS = [
   { id: "view", title: "视图" },
 ] as const;
 
-export const ACTIONS: { id: Action; title: string; group: (typeof GROUPS)[number]["id"]; def: Combo }[] = [
-  { id: "toolMosaic", title: "涂抹打码", group: "tools", def: { key: "b" } },
-  { id: "toolRectangle", title: "框选打码", group: "tools", def: { key: "r" } },
-  { id: "toolEraser", title: "橡皮擦", group: "tools", def: { key: "e" } },
-  { id: "toolPen", title: "画笔", group: "tools", def: { key: "p" } },
-  { id: "toolArrow", title: "箭头", group: "tools", def: { key: "l" } },
-  { id: "toggleCrop", title: "裁剪图片", group: "tools", def: { key: "c" } },
-  { id: "autoDetect", title: "自动识别敏感信息", group: "tools", def: { key: "a" } },
-  { id: "ocrText", title: "识别图中文字", group: "tools", def: { key: "o" } },
-  { id: "translate", title: "翻译图中文字", group: "tools", def: { key: "t" } },
-  { id: "brushSmaller", title: "减小笔刷", group: "tools", def: { key: "[" } },
-  { id: "brushLarger", title: "增大笔刷", group: "tools", def: { key: "]" } },
+/** `editable`: listed in settings, where it can be changed; the rest keep their default keys. */
+export const ACTIONS: { id: Action; title: string; group: (typeof GROUPS)[number]["id"]; def: Combo; editable?: true }[] = [
+  { id: "toolMosaic", title: "涂抹打码", group: "tools", def: { key: "b" }, editable: true },
+  { id: "toolRectangle", title: "框选打码", group: "tools", def: { key: "r" }, editable: true },
+  { id: "toolEraser", title: "橡皮擦", group: "tools", def: { key: "e" }, editable: true },
+  { id: "autoDetect", title: "自动识别敏感信息", group: "tools", def: { key: "a" }, editable: true },
+  { id: "ocrText", title: "识别图中文字", group: "tools", def: { key: "o" }, editable: true },
+  { id: "translate", title: "翻译图中文字", group: "tools", def: { key: "t" }, editable: true },
   { id: "openImage", title: "打开文件", group: "file", def: { key: "o", ctrl: true } },
-  { id: "removeCurrentImage", title: "移除当前图片或页", group: "file", def: { key: "delete", ctrl: true } },
-  { id: "closeToHome", title: "返回主界面", group: "file", def: { key: "w", ctrl: true, shift: true } },
-  { id: "exportCurrent", title: "导出当前文件", group: "file", def: { key: "s", ctrl: true } },
-  { id: "batchExport", title: "批量导出", group: "file", def: { key: "s", ctrl: true, shift: true } },
-  { id: "smartCompress", title: "智能压缩", group: "file", def: { key: "s", ctrl: true, alt: true } },
+  { id: "exportCurrent", title: "导出当前文件", group: "file", def: { key: "s", ctrl: true }, editable: true },
   { id: "undo", title: "撤销", group: "edit", def: { key: "z", ctrl: true } },
   { id: "redo", title: "重做", group: "edit", def: { key: "y", ctrl: true } },
-  { id: "clearAll", title: "清空打码", group: "edit", def: { key: "k", ctrl: true, shift: true } },
-  { id: "copyResult", title: "复制结果", group: "edit", def: { key: "c", ctrl: true } },
+  { id: "copyResult", title: "复制结果", group: "edit", def: { key: "c", ctrl: true }, editable: true },
   { id: "pasteImage", title: "粘贴图片", group: "edit", def: { key: "v", ctrl: true } },
   { id: "previousImage", title: "上一张 / 上一页", group: "view", def: { key: "arrowleft", ctrl: true } },
   { id: "nextImage", title: "下一张 / 下一页", group: "view", def: { key: "arrowright", ctrl: true } },
   { id: "zoomIn", title: "放大", group: "view", def: { key: "=", ctrl: true } },
   { id: "zoomOut", title: "缩小", group: "view", def: { key: "-", ctrl: true } },
   { id: "zoomFit", title: "适应窗口", group: "view", def: { key: "0", ctrl: true } },
-  { id: "zoomActual", title: "实际大小", group: "view", def: { key: "1", ctrl: true } },
 ];
+
+/** The few shortcuts settings offers to change. */
+export const EDITABLE = ACTIONS.filter((a) => a.editable);
+const isEditable = (a: Action) => EDITABLE.some((x) => x.id === a);
 
 const STORAGE = "catHide.customShortcuts.v1";
 const DEFAULTS = Object.fromEntries(ACTIONS.map((a) => [a.id, a.def])) as Record<Action, Combo>;
@@ -118,7 +113,15 @@ export function useShortcuts(): ShortcutStore {
       /* kept for this session only */
     }
   }, []);
-  const combo = useCallback((a: Action) => overrides[a] ?? DEFAULTS[a], [overrides]);
+  const combo = useCallback(
+    (a: Action) => {
+      if (isEditable(a)) return overrides[a] ?? DEFAULTS[a];
+      // A fixed shortcut steps aside when the user gave its key to one of the editable ones.
+      const taken = EDITABLE.some((x) => sameCombo(overrides[x.id] ?? DEFAULTS[x.id], DEFAULTS[a]));
+      return taken ? { key: "" } : DEFAULTS[a];
+    },
+    [overrides],
+  );
 
   return {
     combo,
@@ -126,7 +129,11 @@ export function useShortcuts(): ShortcutStore {
     isCustom: (a) => !!overrides[a] && !sameCombo(overrides[a]!, DEFAULTS[a]),
     set: (a, c) => {
       const next = { ...overrides, [a]: c };
-      const clash = ACTIONS.find((x) => x.id !== a && sameCombo(next[x.id] ?? DEFAULTS[x.id], c));
+      const clash = EDITABLE.find((x) => x.id !== a && sameCombo(next[x.id] ?? DEFAULTS[x.id], c)) ?? ACTIONS.find((x) => !x.editable && sameCombo(DEFAULTS[x.id], c));
+      if (clash && !clash.editable) {
+        persist(next);
+        return { action: clash.id, cleared: true };
+      }
       const cleared = !!clash && sameCombo(DEFAULTS[clash.id], c);
       if (clash) next[clash.id] = cleared ? { key: "" } : DEFAULTS[clash.id];
       persist(next);

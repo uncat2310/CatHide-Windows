@@ -761,3 +761,40 @@ button:disabled { cursor: default; }
 .combo-list::-webkit-scrollbar-thumb { background: var(--fg-16); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
 .combo-list::-webkit-scrollbar-thumb:hover { background-color: var(--fg-30); }
 
+/* "?" help bubbles in settings (Help.tsx) */
+.help-q {
+  display: inline-grid; place-items: center; width: 16px; height: 16px; margin-left: 6px; padding: 0; vertical-align: 1px;
+  border: 1px solid var(--fg-30); border-radius: 50%; background: transparent; color: var(--fg-65);
+  font: 600 10.5px/1 var(--ui); cursor: default;
+}
+.help-q:hover, .help-q.on { border-color: var(--accent); color: var(--accent); }
+.help-pop {
+  position: fixed; z-index: 60; width: max-content; max-width: 280px; transform: translate(-50%, -100%); padding: 8px 11px;
+  border-radius: 9px; background: var(--tip-bg); color: var(--tip-fg); font-size: 12px; font-weight: 400; line-height: 1.5;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); animation: tip-in-up 0.14s ease-out; pointer-events: none; white-space: normal;
+}
+.help-pop.below { transform: translate(-50%, 0); animation-name: tip-in; }
+.sc-list.single { grid-template-columns: 1fr; max-width: 460px; }
+.settings-sec h3 .help-q { width: 14px; height: 14px; font-size: 9.5px; }
+
+/* Dialogs over the empty home screen: a Fluent-style card (nothing behind to refract). */
+.dialog.plain {
+  background: var(--surface); border: 1px solid var(--fg-08);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+/* Welcome page (first start) */
+.dialog.welcome { width: min(520px, calc(100% - 48px)); text-align: left; gap: 16px; padding: 22px 24px 18px; }
+.welcome-head { display: flex; align-items: center; gap: 14px; }
+.welcome-head h2 { margin: 0 0 3px; font-size: 19px; }
+.welcome-head small { font-size: 12.5px; color: var(--fg-65); }
+.welcome-features { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.welcome-features li { display: flex; gap: 12px; align-items: flex-start; }
+.welcome-features i { flex: none; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.welcome-features b { display: block; font-size: 13px; }
+.welcome-features small { font-size: 12px; color: var(--fg-65); }
+.welcome-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.welcome-foot small { font-size: 12px; color: var(--fg-65); }
+.welcome-foot .btn { min-width: 96px; }
+.settings-head .btn.link { margin-left: auto; margin-right: 6px; }
+

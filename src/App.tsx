@@ -33,6 +33,7 @@ import type { Stroke } from "./lib/strokes";
 import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
 import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
+import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
 import { translatePixels } from "./lib/translate";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
@@ -45,7 +46,7 @@ import { EngineContext } from "./engine/EngineContext";
 import { hasEdits, loadClipboard, stampedName, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { closePdf, PdfPasswordError } from "./lib/pdf";
 import { PasswordDialog } from "./components/PasswordDialog";
-import { BRUSH_STEP, DEFAULT_BRUSH, INK_COLORS, MAX_BRUSH, MIN_BRUSH, THEME_TITLE, type Effect, type Granularity, type InkColor, type InkWidth, type ThemeMode, type Tool } from "./lib/model";
+import { DEFAULT_BRUSH, INK_COLORS, THEME_TITLE, type Effect, type Granularity, type InkColor, type InkWidth, type ThemeMode, type Tool } from "./lib/model";
 import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
 const THEME_KEY = "catHide.appearance";
@@ -149,6 +150,8 @@ export default function App() {
   const [confirmQuit, setConfirmQuit] = useState(false);
   const [cropping, setCropping] = useState<CropDraft | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** First start: the welcome page (also reachable from settings). */
+  const [welcomeOpen, setWelcomeOpen] = useState(() => inTauri && shouldWelcome());
   /** Section to show when settings open from the "new version" banner. */
   const [settingsFocus, setSettingsFocus] = useState<"update" | null>(null);
   const openSettings = useCallback((focus: "update" | null = null) => {
@@ -1003,7 +1006,7 @@ export default function App() {
         if (e.key === "Escape") cancelBusy.current = true;
         return;
       }
-      if (settingsOpen || compressOpen || locked || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
+      if (settingsOpen || welcomeOpen || compressOpen || locked || e.defaultPrevented || (e.target as HTMLElement)?.closest?.("input, textarea")) return;
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
@@ -1018,7 +1021,7 @@ export default function App() {
       }
       if (cropping) {
         if (e.key === "Enter") applyCrop();
-        else if (e.key === "Escape" || matches(e, shortcuts.combo("toggleCrop"))) cancelCrop();
+        else if (e.key === "Escape") cancelCrop();
         else return;
         e.preventDefault();
         return;
@@ -1045,28 +1048,17 @@ export default function App() {
           toolMosaic: () => setTool("mosaic"),
           toolRectangle: () => setTool("rectangle"),
           toolEraser: () => setTool("eraser"),
-          toolPen: () => setTool("pen"),
-          toolArrow: () => setTool("arrow"),
-          toggleCrop: beginCrop,
           autoDetect: () => void autoDetect(),
           ...(inTauri && { ocrText: () => togglePanel(true), translate: () => togglePanel(false) }),
-          brushSmaller: () => setBrushSize((v) => Math.max(MIN_BRUSH, v - BRUSH_STEP)),
-          brushLarger: () => setBrushSize((v) => Math.min(MAX_BRUSH, v + BRUSH_STEP)),
-          removeCurrentImage: () => images.length > 1 && removeRange(curIndex),
-          closeToHome,
           exportCurrent: () => void exportCurrent(),
-          batchExport: () => void exportBatch(),
-          smartCompress: () => item?.tex && !cropping && setCompressOpen(true),
           undo,
           redo,
-          clearAll,
           copyResult: () => void copyResult(),
           previousImage: () => select(current - 1),
           nextImage: () => select(current + 1),
           zoomIn: () => engine.zoomIn(),
           zoomOut: () => engine.zoomOut(),
           zoomFit: () => engine.fit(),
-          zoomActual: () => engine.zoomAt(1),
         }),
       };
       for (const a of ACTIONS) {
@@ -1085,7 +1077,7 @@ export default function App() {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, settingsOpen, welcomeOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? {
@@ -1100,7 +1092,7 @@ export default function App() {
   return (
     <>
       <canvas ref={canvas} className="stage" aria-hidden="true" />
-      <div ref={overlay} className={settingsOpen || compressOpen || confirmHome || confirmQuit || pending || locked ? "ui modal" : "ui"}>
+      <div ref={overlay} className={settingsOpen || welcomeOpen || compressOpen || confirmHome || confirmQuit || pending || locked ? "ui modal" : "ui"}>
         {glError && (
           <div className="fatal" role="alert">
             无法启动显卡渲染（WebGL2）。请更新显卡驱动或 WebView2 运行时后重试。
@@ -1311,6 +1303,7 @@ export default function App() {
               />
             )}
             {hasImage && translateView && !cropping && <TranslatePanel view={translateView} onCopy={copyTranslation} onClose={closeTranslate} />}
+            {welcomeOpen && !settingsOpen && <WelcomeDialog plain={!hasImage} onClose={() => setWelcomeOpen(false)} />}
             {settingsOpen && <SettingsDialog
                 shortcuts={shortcuts}
                 stripExif={stripExif}
@@ -1319,6 +1312,8 @@ export default function App() {
                 onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
                 unsaved={unsaved}
                 focusUpdate={settingsFocus === "update"}
+                plain={!hasImage}
+                onWelcome={() => (setSettingsOpen(false), setWelcomeOpen(true))}
                 onClose={() => (setSettingsOpen(false), setSettingsFocus(null))}
               />}
 
