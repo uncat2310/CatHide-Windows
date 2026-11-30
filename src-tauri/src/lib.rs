@@ -534,9 +534,7 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             open_main(app);
         }
         snip::Action::Copy => {
-            use tauri_plugin_clipboard_manager::ClipboardExt;
-            let image = tauri::image::Image::new_owned(shot.rgba, shot.width, shot.height);
-            let _ = app.clipboard().write_image(&image);
+            let _ = clipboard_image(shot.width, shot.height, &shot.rgba);
             snip::give_back_focus(previous);
         }
         snip::Action::Save => {
@@ -595,10 +593,6 @@ fn copy_compressed(request: Request<'_>) -> Result<(), String> {
 
 #[cfg(windows)]
 fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
-    use windows::core::w;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_HDROP: u32 = 15;
     /// DROPFILES followed by the path list (wide, double-NUL terminated).
     #[repr(C)]
@@ -608,6 +602,56 @@ fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
         f_nc: i32,
         f_wide: i32,
     }
+    let mut list: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    list.extend([0, 0]);
+    let header = DropFiles { p_files: std::mem::size_of::<DropFiles>() as u32, pt: [0, 0], f_nc: 0, f_wide: 1 };
+    let mut drop = unsafe { std::slice::from_raw_parts(&header as *const DropFiles as *const u8, std::mem::size_of::<DropFiles>()) }.to_vec();
+    drop.extend(list.iter().flat_map(|c| c.to_le_bytes()));
+    let mut items = vec![(Clip::Id(CF_HDROP), drop)];
+    if let Some(png) = png {
+        items.push((Clip::Named("PNG"), png.to_vec()));
+    }
+    set_clipboard(items)
+}
+
+/// A screenshot on the clipboard: PNG (keeps the transparent rounded corners; chat apps, Office
+/// and browsers take this) plus a plain bitmap on white for older programs such as Paint.
+#[cfg(windows)]
+fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    const CF_DIB: u32 = 8;
+    let png = encode_png(width, height, rgba)?;
+    let (w, h) = (width as usize, height as usize);
+    let mut dib = Vec::with_capacity(40 + w * h * 4);
+    for v in [40u32, width, height] {
+        dib.extend(v.to_le_bytes());
+    }
+    dib.extend(1u16.to_le_bytes());
+    dib.extend(32u16.to_le_bytes());
+    dib.extend([0u8; 24]);
+    // Bottom-up rows, BGRA, corners blended onto white.
+    for y in (0..h).rev() {
+        for px in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
+            let a = px[3] as u32;
+            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+            dib.extend([mix(px[2]), mix(px[1]), mix(px[0]), 255]);
+        }
+    }
+    set_clipboard(vec![(Clip::Named("PNG"), png), (Clip::Id(CF_DIB), dib)])
+}
+
+#[cfg(windows)]
+enum Clip {
+    Id(u32),
+    Named(&'static str),
+}
+
+/// Replaces the clipboard with these formats.
+#[cfg(windows)]
+fn set_clipboard(items: Vec<(Clip, Vec<u8>)>) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     unsafe fn global(bytes: &[u8]) -> Result<HANDLE, String> {
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?;
         let p = GlobalLock(h) as *mut u8;
@@ -618,20 +662,17 @@ fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
         let _ = GlobalUnlock(h);
         Ok(HANDLE(h.0))
     }
-    let mut list: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
-    list.extend([0, 0]);
-    let header = DropFiles { p_files: std::mem::size_of::<DropFiles>() as u32, pt: [0, 0], f_nc: 0, f_wide: 1 };
-    let mut drop = unsafe { std::slice::from_raw_parts(&header as *const DropFiles as *const u8, std::mem::size_of::<DropFiles>()) }.to_vec();
-    drop.extend(list.iter().flat_map(|c| c.to_le_bytes()));
     unsafe {
         OpenClipboard(None).map_err(|_| "剪贴板正被其他程序占用，请稍后再试".to_string())?;
         let result = (|| {
             EmptyClipboard().map_err(|e| e.to_string())?;
-            SetClipboardData(CF_HDROP, Some(global(&drop)?)).map_err(|e| e.to_string())?;
-            if let Some(png) = png {
-                let format = RegisterClipboardFormatW(w!("PNG"));
-                if format != 0 {
-                    let _ = SetClipboardData(format, Some(global(png)?));
+            for (format, bytes) in &items {
+                let id = match format {
+                    Clip::Id(id) => *id,
+                    Clip::Named(name) => RegisterClipboardFormatW(&HSTRING::from(*name)),
+                };
+                if id != 0 {
+                    SetClipboardData(id, Some(global(bytes)?)).map_err(|e| e.to_string())?;
                 }
             }
             Ok(())
@@ -639,6 +680,116 @@ fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
         let _ = CloseClipboard();
         result
     }
+}
+
+/// App-wide switches kept next to the app's other local data (the theme and shortcuts live in
+/// the page's storage; these are needed before any page exists).
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(default)]
+struct Prefs {
+    /// Copied / saved screenshots get rounded corners.
+    rounded: bool,
+    /// Icon in the notification area.
+    tray: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { rounded: true, tray: true }
+    }
+}
+
+impl Prefs {
+    fn file(app: &AppHandle) -> Option<PathBuf> {
+        app.path().app_local_data_dir().ok().map(|d| d.join("prefs.json"))
+    }
+
+    fn load(app: &AppHandle) -> Prefs {
+        Self::file(app).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, app: &AppHandle) {
+        if let Some(f) = Self::file(app) {
+            if let Some(d) = f.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(f, serde_json::to_vec(self).unwrap_or_default());
+        }
+    }
+
+    fn apply(&self, app: &AppHandle) {
+        #[cfg(windows)]
+        snip::set_rounded(self.rounded);
+        if let Some(tray) = app.tray_by_id("main") {
+            let _ = tray.set_visible(self.tray);
+        }
+    }
+}
+
+/// Launch at sign-in: a value under HKCU\...\Run, starting CatHide in the tray (no window).
+#[cfg(windows)]
+mod autostart {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+    const KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    const NAME: PCWSTR = w!("CatHide");
+    pub const ARG: &str = "--tray";
+
+    pub fn enabled() -> bool {
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, NAME, RRF_RT_REG_SZ, None, None, None).is_ok() }
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        unsafe {
+            if on {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let command = format!("\"{}\" {ARG}", exe.display());
+                let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
+                RegSetKeyValueW(HKEY_CURRENT_USER, KEY, NAME, REG_SZ.0, Some(wide.as_ptr() as *const _), (wide.len() * 2) as u32)
+                    .ok()
+                    .map_err(|e| e.message())
+            } else {
+                let e = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, NAME);
+                if e.is_ok() || !enabled() { Ok(()) } else { Err(HSTRING::from(e.to_hresult().message()).to_string()) }
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PrefsState {
+    rounded: bool,
+    tray: bool,
+    autostart: bool,
+}
+
+fn prefs_state(p: &Prefs) -> PrefsState {
+    #[cfg(windows)]
+    let autostart = autostart::enabled();
+    #[cfg(not(windows))]
+    let autostart = false;
+    PrefsState { rounded: p.rounded, tray: p.tray, autostart }
+}
+
+#[tauri::command]
+fn app_prefs(app: AppHandle) -> PrefsState {
+    prefs_state(&Prefs::load(&app))
+}
+
+/// Changes one switch: "rounded", "tray" or "autostart".
+#[tauri::command]
+fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, String> {
+    let mut p = Prefs::load(&app);
+    match name.as_str() {
+        "rounded" => p.rounded = on,
+        "tray" => p.tray = on,
+        #[cfg(windows)]
+        "autostart" => autostart::set(on)?,
+        _ => return Err("未知的设置".into()),
+    }
+    p.save(&app);
+    p.apply(&app);
+    Ok(prefs_state(&p))
 }
 
 /// The screenshot hotkey, saved next to the app's other local data. Default F1, like the Mac app.
@@ -771,7 +922,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -786,8 +937,24 @@ pub fn run() {
                 let ok = snip::start(key.mods, key.vk, move |action, shot, previous| handle_shot(&handle, action, shot, previous));
                 show_hotkey(app.handle(), &key, ok);
             }
+            Prefs::load(app.handle()).apply(app.handle());
+            #[cfg(windows)]
+            if autostart::enabled() {
+                // Keep the entry pointing at this exe, wherever it has been moved.
+                let _ = autostart::set(true);
+            }
             if let Some(w) = app.get_webview_window("main") {
-                watch_main(&w);
+                #[cfg(windows)]
+                let at_sign_in = std::env::args().any(|a| a == autostart::ARG);
+                #[cfg(not(windows))]
+                let at_sign_in = false;
+                if at_sign_in {
+                    // Started at sign-in: stay in the background until asked.
+                    let _ = w.destroy();
+                    trim_memory_soon();
+                } else {
+                    watch_main(&w);
+                }
             }
             Ok(())
         })

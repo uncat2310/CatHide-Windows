@@ -90,7 +90,7 @@ function useStoredState<T extends string>(key: string, fallback: T, valid: (v: s
 
 /** A mark drawn in the screenshot overlay, in the capture's pixels (snip.rs PixelMark). */
 interface CaptureMark {
-  kind: "pen" | "arrow" | "blur";
+  kind: "pen" | "arrow" | "blur" | "eraser";
   points: [number, number][];
   width: number;
 }
@@ -112,7 +112,9 @@ async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null
   const strokes: Stroke[] = marks.map((m) =>
     m.kind === "blur"
       ? { tool: "mosaic", diameter: m.width, points: m.points, effect: "blur", granularity: "medium" }
-      : { tool: m.kind, diameter: m.width, points: m.points, effect: "mosaic", granularity: "fine", color: "red" },
+      : m.kind === "eraser"
+        ? { tool: "eraser", diameter: m.width, points: m.points, effect: "mosaic", granularity: "medium" }
+        : { tool: m.kind, diameter: m.width, points: m.points, effect: "mosaic", granularity: "fine", color: "red" },
   );
   return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes };
 }
@@ -1209,7 +1211,14 @@ export default function App() {
                 onSave={(r) => void saveCompressed(r)}
               />
             )}
-            {settingsOpen && <SettingsDialog shortcuts={shortcuts} stripExif={stripExif} onStripExif={setStripExif} enhanced={enhanced} onClose={() => setSettingsOpen(false)} />}
+            {settingsOpen && <SettingsDialog
+                shortcuts={shortcuts}
+                stripExif={stripExif}
+                onStripExif={setStripExif}
+                enhanced={enhanced}
+                onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
+                onClose={() => setSettingsOpen(false)}
+              />}
 
             {pending && (
               <DropChoice
