@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { ACTIONS, actionTitle, comboFromEvent, formatCombo, GROUPS, type Action, type ShortcutStore } from "../lib/shortcuts";
 import { useAppPrefs } from "../lib/appPrefs";
+import { TranslateSettings } from "./TranslateSettings";
 import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { standaloneKey, useSnipHotkey } from "../lib/snipHotkey";
 import { Glass } from "./Glass";
@@ -159,8 +160,19 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
                 <input type="checkbox" role="switch" checked={prefs.rounded} onChange={(e) => prefs.set("rounded", e.target.checked)} />
               </label>
             )}
+            {prefs.available && prefs.rounded && (
+              <label className="switch-row">
+                <span>
+                  圆角外填充背景色
+                  <small>Telegram、微信等聊天软件发图时会把透明部分变成白色。打开后圆角外改用截图边缘的颜色填充，发过去不会有白边（这些软件本身会给图片加圆角）。</small>
+                </span>
+                <input type="checkbox" role="switch" checked={prefs.cornerFill} onChange={(e) => prefs.set("cornerFill", e.target.checked)} />
+              </label>
+            )}
           </section>
         )}
+
+        {prefs.available && <TranslateSettings />}
 
         {prefs.available && (
           <section className="settings-sec">

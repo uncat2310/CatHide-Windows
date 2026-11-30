@@ -3,7 +3,7 @@ import { useCallback, useState } from "react";
 // Same actions and defaults as AppShortcutAction in ShortcutPreferences.swift (⌘ → Ctrl).
 
 export type Action =
-  | "toolMosaic" | "toolRectangle" | "toolEraser" | "toolPen" | "toolArrow" | "toggleCrop" | "autoDetect" | "brushSmaller" | "brushLarger"
+  | "toolMosaic" | "toolRectangle" | "toolEraser" | "toolPen" | "toolArrow" | "toggleCrop" | "autoDetect" | "translate" | "brushSmaller" | "brushLarger"
   | "openImage" | "removeCurrentImage" | "closeToHome" | "exportCurrent" | "batchExport" | "smartCompress"
   | "undo" | "redo" | "clearAll" | "copyResult" | "pasteImage"
   | "previousImage" | "nextImage" | "zoomIn" | "zoomOut" | "zoomFit" | "zoomActual";
@@ -31,6 +31,7 @@ export const ACTIONS: { id: Action; title: string; group: (typeof GROUPS)[number
   { id: "toolArrow", title: "箭头", group: "tools", def: { key: "l" } },
   { id: "toggleCrop", title: "裁剪图片", group: "tools", def: { key: "c" } },
   { id: "autoDetect", title: "自动识别敏感信息", group: "tools", def: { key: "a" } },
+  { id: "translate", title: "翻译图中文字", group: "tools", def: { key: "t" } },
   { id: "brushSmaller", title: "减小笔刷", group: "tools", def: { key: "[" } },
   { id: "brushLarger", title: "增大笔刷", group: "tools", def: { key: "]" } },
   { id: "openImage", title: "打开文件", group: "file", def: { key: "o", ctrl: true } },

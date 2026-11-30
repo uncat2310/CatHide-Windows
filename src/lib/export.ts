@@ -101,10 +101,10 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
     g.roundRect(0, 0, cw, ch, r);
     g.fill();
   }
-  if (white) {
-    // JPEG has no alpha: flatten onto white instead of black.
+  if (white || item.cornerFill) {
+    // JPEG has no alpha: flatten onto white (or the screenshot's own edge colour, 圆角外填充).
     g.globalCompositeOperation = "destination-over";
-    g.fillStyle = "#fff";
+    g.fillStyle = item.cornerFill ? `rgb(${item.cornerFill.join(",")})` : "#fff";
     g.fillRect(0, 0, cw, ch);
   }
   g.globalCompositeOperation = "source-over";

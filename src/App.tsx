@@ -32,6 +32,8 @@ import {
 import type { Stroke } from "./lib/strokes";
 import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
 import { SmartCompressDialog } from "./components/SmartCompressDialog";
+import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
+import { translatePixels } from "./lib/translate";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
 import { canDetect, findSensitive, suggestionStroke } from "./lib/sensitive";
@@ -100,16 +102,18 @@ interface CaptureMark {
  * A screenshot waiting on the Rust side (精修), as a file to load, and its quick marks as editor
  * strokes: undoable one by one, hidden while comparing with the original.
  */
-async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[]; radius: number } | null> {
+async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[]; radius: number; fill?: [number, number, number] } | null> {
   const { invoke } = await import("@tauri-apps/api/core");
   const png = await invoke<ArrayBuffer>("take_capture");
   if (!png.byteLength) return null;
   let marks: CaptureMark[] = [];
   let radius = 0;
+  let fill: [number, number, number] | undefined;
   try {
-    const info = JSON.parse(await invoke<string>("take_capture_marks")) as { marks?: CaptureMark[]; radius?: number };
+    const info = JSON.parse(await invoke<string>("take_capture_marks")) as { marks?: CaptureMark[]; radius?: number; fill?: [number, number, number] | null };
     marks = info.marks ?? [];
     radius = info.radius ?? 0;
+    fill = info.fill ?? undefined;
   } catch {
     /* no marks */
   }
@@ -120,7 +124,7 @@ async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[]; radius:
         ? { tool: "eraser", diameter: m.width, points: m.points, effect: "mosaic", granularity: "medium" }
         : { tool: m.kind, diameter: m.width, points: m.points, effect: "mosaic", granularity: "fine", color: "red" },
   );
-  return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes, radius };
+  return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes, radius, fill };
 }
 
 export default function App() {
@@ -345,10 +349,10 @@ export default function App() {
   );
 
   const load = useCallback(
-    async (src: Pending, append: boolean, strokes?: Stroke[], cornerRadius?: number) => {
+    async (src: Pending, append: boolean, strokes?: Stroke[], cornerRadius?: number, cornerFill?: [number, number, number]) => {
       if (!engine) return;
       const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
-      if ((strokes?.length || cornerRadius) && r.items[0]) r.items[0] = { ...r.items[0], strokes: strokes ?? [], cornerRadius: cornerRadius || undefined };
+      if ((strokes?.length || cornerRadius) && r.items[0]) r.items[0] = { ...r.items[0], strokes: strokes ?? [], cornerRadius: cornerRadius || undefined, cornerFill };
       applyLoaded(r, append);
     },
     [engine, applyLoaded],
@@ -391,7 +395,7 @@ export default function App() {
       const paths = await invoke<string[]>("launch_paths");
       if (paths.length) void load({ kind: "paths", paths }, false);
       const shot = await takeCapture();
-      if (shot) void load(shot.src, paths.length > 0, shot.strokes, shot.radius);
+      if (shot) void load(shot.src, paths.length > 0, shot.strokes, shot.radius, shot.fill);
     });
   }, [engine, load]);
 
@@ -619,6 +623,39 @@ export default function App() {
     }
   }, [item, busy, say, enhanced.enabled]);
   const cancelSuggest = useCallback(() => setSuggest(null), []);
+
+  // 翻译: the current image / PDF page as it will be exported (masked, rotated, cropped — text
+  // under a mask is neither read nor sent), read by Windows OCR, then translated.
+  const [translateView, setTranslateView] = useState<TranslateView | null>(null);
+  const translateJob = useRef(0);
+  const translateImage = useCallback(async () => {
+    const c = compositor.current;
+    if (!item?.tex || !c) return;
+    const job = ++translateJob.current;
+    setTranslateView({ kind: "busy", title: "正在识别并翻译…" });
+    try {
+      const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture });
+      const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+      const result = await translatePixels(new Uint8Array(data.data.buffer), canvas.width, canvas.height);
+      if (job === translateJob.current) setTranslateView({ kind: "done", result });
+    } catch (err) {
+      if (job === translateJob.current) setTranslateView({ kind: "error", message: err instanceof Error ? err.message : String(err) });
+    }
+  }, [item]);
+  const closeTranslate = useCallback(() => {
+    translateJob.current++;
+    setTranslateView(null);
+  }, []);
+  // Another image or page: the panel was about the previous one.
+  useEffect(() => closeTranslate(), [item?.id, closeTranslate]);
+  const copyTranslation = useCallback(
+    (text: string) =>
+      void navigator.clipboard.writeText(text).then(
+        () => say("译文已复制"),
+        () => say("复制失败，请重试"),
+      ),
+    [say],
+  );
   const toggleSuggest = useCallback(
     (ids: number[], on: boolean) =>
       setSuggest((s) => {
@@ -906,7 +943,7 @@ export default function App() {
         Promise.all([
           listen<string[]>("open-paths", (e) => e.payload.length && incoming({ kind: "paths", paths: e.payload })),
           // New screenshots are added to the list, never replacing what is open.
-          listen("capture-ready", () => void takeCapture().then((shot) => shot && load(shot.src, true, shot.strokes, shot.radius))),
+          listen("capture-ready", () => void takeCapture().then((shot) => shot && load(shot.src, true, shot.strokes, shot.radius, shot.fill))),
         ]).then((us) => (cancelled ? us.forEach((u) => u()) : unlistenMore.push(...us))),
       );
       return () => {
@@ -975,6 +1012,11 @@ export default function App() {
         e.preventDefault();
         return;
       }
+      if (translateView && e.key === "Escape") {
+        e.preventDefault();
+        closeTranslate();
+        return;
+      }
       if (item?.doc && (e.key === "PageDown" || e.key === "PageUp") && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         goToPage(curIndex - entry!.start + (e.key === "PageDown" ? 1 : -1));
@@ -996,6 +1038,7 @@ export default function App() {
           toolArrow: () => setTool("arrow"),
           toggleCrop: beginCrop,
           autoDetect: () => void autoDetect(),
+          ...(inTauri && { translate: () => (translateView ? closeTranslate() : void translateImage()) }),
           brushSmaller: () => setBrushSize((v) => Math.max(MIN_BRUSH, v - BRUSH_STEP)),
           brushLarger: () => setBrushSize((v) => Math.min(MAX_BRUSH, v + BRUSH_STEP)),
           removeCurrentImage: () => images.length > 1 && removeRange(curIndex),
@@ -1031,7 +1074,7 @@ export default function App() {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, translateImage, closeTranslate, settingsOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? {
@@ -1079,6 +1122,8 @@ export default function App() {
               canDetect={canDetect && !busy && !!item?.tex}
               detectActive={!!suggest}
               onDetect={suggest ? cancelSuggest : () => void autoDetect()}
+              onTranslate={inTauri ? () => (translateView ? closeTranslate() : void translateImage()) : undefined}
+              translateActive={!!translateView}
               onCompare={setComparing}
               onTheme={(t) => {
                 setTheme(t);
@@ -1252,6 +1297,7 @@ export default function App() {
                 onSave={(r) => void saveCompressed(r)}
               />
             )}
+            {hasImage && translateView && !cropping && <TranslatePanel view={translateView} onCopy={copyTranslation} onClose={closeTranslate} />}
             {settingsOpen && <SettingsDialog
                 shortcuts={shortcuts}
                 stripExif={stripExif}

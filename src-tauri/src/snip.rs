@@ -45,10 +45,14 @@ pub struct Shot {
     pub marks: Vec<PixelMark>,
     /// 精修 with 圆角 on: corner radius in pixels for the editor to show and export (0 = square).
     pub radius: f32,
+    /// With 圆角外填充: the colour the editor fills the corners with on export.
+    pub fill: Option<[u8; 3]>,
 }
 
 const WM_APP_SNIP: u32 = WM_APP + 1;
 const WM_APP_HOTKEY: u32 = WM_APP + 2;
+/// A translation job reported progress (see TRANS_INBOX).
+const WM_APP_TRANS: u32 = WM_APP + 3;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static HOTKEY: AtomicBool = AtomicBool::new(false);
 /// Bumped by the hotkey thread after each (re)registration, so `set_hotkey` can wait for it.
@@ -59,6 +63,38 @@ static ROUNDED: AtomicBool = AtomicBool::new(true);
 
 pub fn set_rounded(on: bool) {
     ROUNDED.store(on, Ordering::Relaxed);
+}
+
+/// Instead of transparent, the rounded corners are filled with the screenshot's own edge colour:
+/// chat apps such as Telegram turn transparency white (they send photos as JPEG) and round
+/// pictures themselves, so a filled corner just disappears there.
+static CORNER_FILL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_corner_fill(on: bool) {
+    CORNER_FILL.store(on, Ordering::Relaxed);
+}
+
+/// Average colour of a picture's outermost pixels (RGBA in, RGB out).
+fn edge_colour(rgba: &[u8], w: usize, h: usize) -> [u8; 3] {
+    let mut sum = [0u64; 3];
+    let mut n = 0u64;
+    let mut add = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        for c in 0..3 {
+            sum[c] += rgba[i + c] as u64;
+        }
+        n += 1;
+    };
+    for x in 0..w {
+        add(x, 0);
+        add(x, h - 1);
+    }
+    for y in 1..h.saturating_sub(1) {
+        add(0, y);
+        add(w - 1, y);
+    }
+    let n = n.max(1);
+    [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
 }
 
 /// Whether the current hotkey is registered (another program may own the combination).
@@ -433,9 +469,9 @@ unsafe fn round_path(l: f32, t: f32, r: f32, b: f32, radius: f32) -> *mut gp::Gp
     path
 }
 
-/// Makes the pixels outside a rounded rectangle transparent (RGBA, straight alpha), with
-/// anti-aliased edges: 4×4 samples per pixel, only in the corner squares.
-fn round_corners(rgba: &mut [u8], w: usize, h: usize, radius: f32) {
+/// Makes the pixels outside a rounded rectangle transparent (RGBA, straight alpha), or blends them
+/// into `fill` when given, with anti-aliased edges: 4×4 samples per pixel, only in the corners.
+fn round_corners(rgba: &mut [u8], w: usize, h: usize, radius: f32, fill: Option<[u8; 3]>) {
     let rad = radius.floor() as usize;
     if rad < 1 {
         return;
@@ -458,7 +494,15 @@ fn round_corners(rgba: &mut [u8], w: usize, h: usize, radius: f32) {
             let a = (inside * 255 / 16) as u8;
             // The same coverage at all four corners (mirrored).
             for (x, y) in [(cx, cy), (w - 1 - cx, cy), (cx, h - 1 - cy), (w - 1 - cx, h - 1 - cy)] {
-                rgba[(y * w + x) * 4 + 3] = a;
+                let i = (y * w + x) * 4;
+                match fill {
+                    None => rgba[i + 3] = a,
+                    Some(f) => {
+                        for c in 0..3 {
+                            rgba[i + c] = ((rgba[i + c] as u32 * a as u32 + f[c] as u32 * (255 - a as u32)) / 255) as u8;
+                        }
+                    }
+                }
             }
         }
     }
@@ -618,11 +662,12 @@ enum Item {
     Edit,
     Cancel,
     Copy,
+    Translate,
 }
 
-/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 保存 精修 | ✕ ✓ — None is a separator.
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 翻译 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
-const SLOTS: [Option<(Item, u16, &str)>; 12] = [
+const SLOTS: [Option<(Item, u16, &str)>; 13] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔 (P)")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 (A)：拖动画出；或点两下定起点和终点，右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊 (B)")),
@@ -630,12 +675,71 @@ const SLOTS: [Option<(Item, u16, &str)>; 12] = [
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
+    Some((Item::Translate, 0xF2B7, "翻译 (T)：识别选区里的文字并翻译")),
     Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
     Some((Item::Edit, 0xE9E9, "精修 (E)：在猫猫藏藏里继续打码、自动识别；标注仍可修改")),
     None,
     Some((Item::Cancel, 0xE711, "取消 (Esc)")),
     Some((Item::Copy, 0xE8FB, "复制到剪贴板 (Enter 或双击)")),
 ];
+
+// ---------------------------------------------------------------------------------------------
+// 翻译: text in the selection, read by Windows OCR and translated (translate.rs), shown in a panel
+// beside the selection.
+
+enum TransState {
+    Working(&'static str),
+    Done(crate::translate::Translated),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TransButton {
+    CopyText,
+    Retry,
+    Close,
+}
+
+struct Trans {
+    state: TransState,
+    /// The selection it was made for; moving or resizing the selection drops the panel.
+    sel: RECT,
+    /// Scrolled distance of a long result.
+    scroll: i32,
+    /// Laid out while painting, for clicks and the wheel.
+    panel: Option<RECT>,
+    buttons: Vec<(RECT, TransButton)>,
+}
+
+enum TransMsg {
+    Recognized,
+    Done(Result<crate::translate::Translated, String>),
+}
+
+/// Messages from the worker thread (job number first), read on WM_APP_TRANS.
+static TRANS_INBOX: std::sync::Mutex<Vec<(u32, TransMsg)>> = std::sync::Mutex::new(Vec::new());
+
+/// Puts text on the clipboard (owned by `hwnd`).
+unsafe fn set_clipboard_text(hwnd: HWND, text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    if OpenClipboard(Some(hwnd)).is_err() {
+        return;
+    }
+    let _ = EmptyClipboard();
+    if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+        let p = GlobalLock(h) as *mut u16;
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            let _ = GlobalUnlock(h);
+            let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0)));
+        }
+    }
+    let _ = CloseClipboard();
+}
 
 // ---------------------------------------------------------------------------------------------
 // Overlay state
@@ -675,6 +779,13 @@ struct Overlay {
     scale: f32,
     font: HFONT,
     icons: HFONT,
+    /// Translation panel text: the translation, and the smaller original / labels.
+    body_font: HFONT,
+    small_font: HFONT,
+    hwnd: HWND,
+    trans: Option<Trans>,
+    /// Bumped for every translation, so a late answer for an old one is ignored.
+    trans_job: u32,
     hover: Option<RECT>,
     sel: Option<RECT>,
     drag: Drag,
@@ -790,6 +901,11 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             scale,
             font,
             icons,
+            body_font: CreateFontW(-(14.0 * scale).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI")),
+            small_font: CreateFontW(-(12.0 * scale).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI")),
+            hwnd: HWND::default(),
+            trans: None,
+            trans_job: 0,
             hover,
             sel: None,
             drag: Drag::None,
@@ -826,6 +942,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
     let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("CatHideSnip"), w!("猫猫藏藏截图"), WS_POPUP, origin.x, origin.y, w, h, None, None, Some(instance.into()), None);
     let mut result = None;
     if let Ok(hwnd) = hwnd {
+        with(|o| o.hwnd = hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
@@ -848,6 +965,8 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         if let Some(o) = o.borrow_mut().take() {
             let _ = DeleteObject(o.font.into());
             let _ = DeleteObject(o.icons.into());
+            let _ = DeleteObject(o.body_font.into());
+            let _ = DeleteObject(o.small_font.into());
         }
     });
     result
@@ -1055,7 +1174,7 @@ impl Overlay {
             self.ensure_blur();
         }
         let Some(out) = Surface::new(w, h) else {
-            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), radius: 0.0 };
+            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), radius: 0.0, fill: None };
         };
         let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
         if !edit {
@@ -1067,8 +1186,9 @@ impl Overlay {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
         let rounded = ROUNDED.load(Ordering::Relaxed);
+        let fill = (rounded && CORNER_FILL.load(Ordering::Relaxed)).then(|| edge_colour(&rgba, w as usize, h as usize));
         if !edit && rounded {
-            round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale));
+            round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale), fill);
         }
         let s = self.scale;
         let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];
@@ -1086,7 +1206,7 @@ impl Overlay {
             Vec::new()
         };
         let radius = if edit && rounded { corner_px(&r, self.scale) } else { 0.0 };
-        Shot { width: w as u32, height: h as u32, rgba, marks, radius }
+        Shot { width: w as u32, height: h as u32, rgba, marks, radius, fill: if edit { fill } else { None } }
     }
 
     // ----- layout and painting
@@ -1296,6 +1416,7 @@ impl Overlay {
             DrawTextW(dc, &mut wide(text), &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, old);
         }
+        self.paint_translation(dc);
         let _ = BitBlt(target, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
     }
 
@@ -1309,11 +1430,254 @@ impl Overlay {
             Item::Edit => self.perform(Action::Edit),
             Item::Cancel => self.finish(None),
             Item::Copy => self.perform(Action::Copy),
+            Item::Translate => self.start_translate(),
+        }
+    }
+
+    /// 翻译: reads the selection (marks burned in, so blurred text stays hidden) on a worker
+    /// thread, then translates it; the panel follows along through WM_APP_TRANS.
+    fn start_translate(&mut self) {
+        let Some(sel) = self.sel else { return };
+        self.commit_pending_arrow();
+        self.tool = None;
+        let shot = unsafe { self.output(Action::Copy, sel) };
+        if shot.width == 0 {
+            return;
+        }
+        self.trans_job += 1;
+        let job = self.trans_job;
+        self.trans = Some(Trans { state: TransState::Working("正在识别文字…"), sel, scroll: 0, panel: None, buttons: Vec::new() });
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let post = |m: TransMsg| {
+                TRANS_INBOX.lock().unwrap().push((job, m));
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_TRANS, WPARAM(0), LPARAM(0));
+                }
+            };
+            let mut bgra = shot.rgba;
+            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            let text = crate::detect::read_text(&bgra, shot.width, shot.height);
+            drop(bgra);
+            if text.trim().is_empty() {
+                return post(TransMsg::Done(Err("选区里没有识别到文字".into())));
+            }
+            post(TransMsg::Recognized);
+            post(TransMsg::Done(crate::translate::translate(&text)));
+        });
+    }
+
+    fn take_translation(&mut self) {
+        let msgs = std::mem::take(&mut *TRANS_INBOX.lock().unwrap());
+        for (job, m) in msgs {
+            let Some(t) = self.trans.as_mut().filter(|_| job == self.trans_job) else { continue };
+            t.state = match m {
+                TransMsg::Recognized => TransState::Working("正在翻译…"),
+                TransMsg::Done(Ok(r)) => TransState::Done(r),
+                TransMsg::Done(Err(e)) => TransState::Failed(e),
+            };
+            t.scroll = 0;
+        }
+    }
+
+    /// A click on the translation panel (true when it was on the panel).
+    fn trans_click(&mut self, p: POINT) -> bool {
+        let Some(t) = &self.trans else { return false };
+        let Some(panel) = t.panel else { return false };
+        if !contains(&panel, p) {
+            return false;
+        }
+        let hit = t.buttons.iter().find(|(r, _)| contains(r, p)).map(|b| b.1);
+        match hit {
+            Some(TransButton::Close) => self.trans = None,
+            Some(TransButton::Retry) => self.start_translate(),
+            Some(TransButton::CopyText) => {
+                if let Some(TransState::Done(r)) = self.trans.as_ref().map(|t| &t.state) {
+                    let text = r.text.clone();
+                    unsafe { set_clipboard_text(self.hwnd, &text) };
+                    self.finish(None);
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    fn trans_wheel(&mut self, delta: i32) -> bool {
+        let p = self.mouse;
+        let step = delta * self.px(40.0) / 120;
+        let Some(t) = self.trans.as_mut() else { return false };
+        if !t.panel.is_some_and(|r| contains(&r, p)) {
+            return false;
+        }
+        t.scroll = (t.scroll - step).max(0);
+        true
+    }
+
+    /// Lays out and draws the translation panel beside the selection.
+    unsafe fn paint_translation(&mut self, dc: HDC) {
+        if self.trans.as_ref().is_some_and(|t| Some(t.sel) != self.sel || self.dragging_anything()) {
+            self.trans = None;
+        }
+        if self.trans.is_none() {
+            return;
+        }
+        // The panel's frosted glass shows the blurred screen.
+        self.ensure_blur();
+        let Some(t) = &self.trans else { return };
+        let sel = t.sel;
+        let s = self.scale;
+        let px = |v: f32| (v * s).round() as i32;
+        let screen = self.monitor_of(POINT { x: (sel.left + sel.right) / 2, y: (sel.top + sel.bottom) / 2 });
+        let width = px(360.0).max((sel.right - sel.left).min(px(520.0)));
+        let pad = px(14.0);
+        let inner = width - pad * 2;
+        // Text blocks: (font, colour, text).
+        let (head, blocks): (String, Vec<(HFONT, COLORREF, String)>) = match &t.state {
+            TransState::Working(msg) => (msg.to_string(), Vec::new()),
+            TransState::Failed(e) => ("翻译没有完成".into(), vec![(self.body_font, rgb(255, 150, 140), e.clone())]),
+            // Original on top (smaller, dimmer), the translation below it.
+            TransState::Done(r) => (
+                format!("翻译为{}", r.target),
+                vec![(self.small_font, rgb(178, 178, 182), r.original.clone()), (self.body_font, rgb(248, 248, 250), r.text.clone())],
+            ),
+        };
+        let measure = |font: HFONT, text: &str| -> i32 {
+            let old = SelectObject(dc, font.into());
+            let mut rc = RECT { left: 0, top: 0, right: inner, bottom: 0 };
+            DrawTextW(dc, &mut wide(text), &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+            SelectObject(dc, old);
+            rc.bottom
+        };
+        let head_h = px(20.0);
+        let gap = px(12.0);
+        let content: i32 = blocks.iter().map(|(f, _, t)| measure(*f, t)).sum::<i32>() + gap * (blocks.len() as i32 - 1).max(0);
+        let buttons_h = if matches!(t.state, TransState::Working(_)) { 0 } else { px(30.0) + gap };
+        let max_h = ((screen.bottom - screen.top) as f32 * 0.7) as i32;
+        let view_h = content.min(max_h - head_h - buttons_h - pad * 2 - gap).max(0);
+        let height = pad * 2 + head_h + if blocks.is_empty() { 0 } else { gap + view_h } + buttons_h;
+        // Right of the selection, else left, else inside its top-right corner.
+        let margin = px(10.0);
+        let mut x = sel.right + margin;
+        if x + width > screen.right - px(4.0) {
+            x = sel.left - margin - width;
+            if x < screen.left + px(4.0) {
+                x = (sel.right - width - margin).max(screen.left + px(4.0));
+            }
+        }
+        let y = sel.top.clamp(screen.top + px(4.0), (screen.bottom - height - px(4.0)).max(screen.top));
+        let panel = RECT { left: x, top: y, right: x + width, bottom: y + height };
+        let scroll = t.scroll.min((content - view_h).max(0));
+
+        let mut buttons = vec![(RECT { left: panel.right - pad - px(22.0), top: y + pad - px(2.0), right: panel.right - pad + px(2.0), bottom: y + pad + px(22.0) }, TransButton::Close)];
+        let by = panel.bottom - pad - px(30.0);
+        let labels: &[(TransButton, &str)] = match t.state {
+            TransState::Done(_) => &[(TransButton::CopyText, "复制译文")],
+            TransState::Failed(_) => &[(TransButton::Retry, "重试")],
+            TransState::Working(_) => &[],
+        };
+        let mut bx = panel.right - pad;
+        let mut button_text = Vec::new();
+        for (b, label) in labels.iter().rev() {
+            let w = self.text_size(dc, self.font, label).cx + px(24.0);
+            let r = RECT { left: bx - w, top: by, right: bx, bottom: by + px(30.0) };
+            buttons.push((r, *b));
+            button_text.push((r, *b, *label));
+            bx -= w + px(8.0);
+        }
+
+        {
+            let g = Gfx::new(dc);
+            // Frosted glass, like the app's empty home screen: the blurred screenshot behind,
+            // under a translucent dark tint, with a light hairline edge.
+            let path = round_path(panel.left as f32, panel.top as f32, panel.right as f32, panel.bottom as f32, 14.0 * s);
+            if let Some(blur) = &self.blur {
+                const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
+                let mut bmp = std::ptr::null_mut();
+                gp::GdipCreateBitmapFromScan0(blur.w, blur.h, blur.w * 4, PIXEL_FORMAT_32BPP_RGB, Some(blur.bits as *const u8), &mut bmp);
+                let mut tex = std::ptr::null_mut();
+                gp::GdipCreateTexture(bmp as *mut gp::GpImage, gp::WrapModeClamp, &mut tex);
+                gp::GdipFillPath(g.0, tex as *mut gp::GpBrush, path);
+                gp::GdipDeleteBrush(tex as *mut gp::GpBrush);
+                gp::GdipDisposeImage(bmp as *mut gp::GpImage);
+            }
+            let mut tint = std::ptr::null_mut();
+            gp::GdipCreateSolidFill(0xB01C1C20, &mut tint);
+            gp::GdipFillPath(g.0, tint as *mut gp::GpBrush, path);
+            gp::GdipDeleteBrush(tint as *mut gp::GpBrush);
+            let mut edge = std::ptr::null_mut();
+            gp::GdipCreatePen1(0x38FFFFFF, 1.0, gp::UnitPixel, &mut edge);
+            gp::GdipDrawPath(g.0, edge, path);
+            gp::GdipDeletePen(edge);
+            gp::GdipDeletePath(path);
+            for (r, b, _) in &button_text {
+                let fill = if *b == TransButton::CopyText { ACCENT } else { 0x2EFFFFFF };
+                g.round_rect(*r, 7.0 * s, fill, None);
+            }
+            if blocks.len() > 1 {
+                // Hairline between translation and original (moves with the scroll).
+                let ty = y + pad + head_h + gap + measure(blocks[0].0, &blocks[0].2) + gap / 2 - scroll;
+                if ty > y + pad + head_h && ty < y + pad + head_h + gap + view_h {
+                    g.lines(&[P { x: (x + pad) as f32, y: ty as f32 }, P { x: (panel.right - pad) as f32, y: ty as f32 }], 0x24FFFFFF, 1.0);
+                }
+            }
+        }
+        SetBkMode(dc, TRANSPARENT);
+        let old = SelectObject(dc, self.font.into());
+        SetTextColor(dc, rgb(150, 190, 255));
+        let mut hr = RECT { left: x + pad, top: y + pad, right: panel.right - pad - px(28.0), bottom: y + pad + head_h };
+        let provider = match &t.state {
+            TransState::Done(r) => format!("   {}", r.provider),
+            _ => String::new(),
+        };
+        DrawTextW(dc, &mut wide(&head), &mut hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if !provider.is_empty() {
+            let hw = self.text_size(dc, self.font, &head).cx;
+            SelectObject(dc, self.small_font.into());
+            SetTextColor(dc, rgb(130, 130, 130));
+            let mut pr = RECT { left: x + pad + hw, top: hr.top, right: hr.right, bottom: hr.bottom };
+            DrawTextW(dc, &mut wide(&provider), &mut pr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        // ✕
+        SelectObject(dc, self.icons.into());
+        SetTextColor(dc, rgb(200, 200, 200));
+        let mut cr = buttons[0].0;
+        DrawTextW(dc, &mut [0xE711u16], &mut cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        // Scrolling text, clipped to its view.
+        if !blocks.is_empty() {
+            let top = y + pad + head_h + gap;
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, x + pad, top, panel.right - pad, top + view_h);
+            let mut ty = top - scroll;
+            for (font, color, text) in &blocks {
+                SelectObject(dc, (*font).into());
+                SetTextColor(dc, *color);
+                let h = measure(*font, text);
+                let mut rc = RECT { left: x + pad, top: ty, right: x + pad + inner, bottom: ty + h };
+                DrawTextW(dc, &mut wide(text), &mut rc, DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+                ty += h + gap;
+            }
+            let _ = RestoreDC(dc, saved);
+        }
+        SelectObject(dc, self.font.into());
+        for (r, b, label) in &button_text {
+            SetTextColor(dc, if *b == TransButton::CopyText { rgb(255, 255, 255) } else { rgb(230, 230, 230) });
+            let mut rc = *r;
+            DrawTextW(dc, &mut wide(label), &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, old);
+        if let Some(t) = self.trans.as_mut() {
+            t.panel = Some(panel);
+            t.buttons = buttons;
+            t.scroll = scroll;
         }
     }
 
     fn mouse_down(&mut self, p: POINT, double: bool) {
         let p = clamp_point(p, &self.bounds());
+        if self.trans_click(p) {
+            return;
+        }
         self.tip = None;
         if let Some(i) = self.slot_at(p) {
             self.pressed = Some(i);
@@ -1507,7 +1871,7 @@ impl Overlay {
 
     fn cursor(&self) -> PCWSTR {
         let p = self.mouse;
-        if self.slot_at(p).is_some() {
+        if self.slot_at(p).is_some() || self.trans.as_ref().and_then(|t| t.panel).is_some_and(|r| contains(&r, p)) {
             return IDC_ARROW;
         }
         match self.drag {
@@ -1572,6 +1936,7 @@ impl Overlay {
                 // B for 模糊 (M still works, as the Mac's 马赛克 key).
                 'b' | 'm' => self.toggle(Tool::Blur),
                 'x' => self.toggle(Tool::Eraser),
+                't' => self.start_translate(),
                 _ => {}
             }
         }
@@ -1645,6 +2010,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| o.key(wp.0 as u16));
             redraw();
         }
+        WM_APP_TRANS => {
+            with(|o| o.take_translation());
+            redraw();
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            if with(|o| o.trans_wheel(delta)).unwrap_or(false) {
+                redraw();
+            }
+            return LRESULT(0);
+        }
         WM_ACTIVATEAPP if wp.0 == 0 => {
             // Switched away (e.g. Alt+Tab): give up, the frozen picture is stale now.
             with(|o| o.finish(None));
@@ -1652,4 +2029,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::{edge_colour, round_corners};
+
+    fn picture(w: usize, h: usize) -> Vec<u8> {
+        // Dark edge (like a chat app's background), light inside.
+        let mut v = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                let c = if edge { 30 } else { 200 };
+                v[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn transparent_corners() {
+        let (w, h) = (60, 40);
+        let mut v = picture(w, h);
+        round_corners(&mut v, w, h, 10.0, None);
+        assert_eq!(v[3], 0, "outer corner clear");
+        assert_eq!(v[((h - 1) * w + w - 1) * 4 + 3], 0, "opposite corner clear");
+        assert_eq!(v[((h / 2) * w + w / 2) * 4 + 3], 255, "middle opaque");
+        assert_eq!(v[((h / 2) * w) * 4 + 3], 255, "left edge middle opaque");
+        // Anti-aliased: some corner pixel is partly covered.
+        assert!(v.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+    }
+
+    #[test]
+    fn filled_corners_have_no_transparency() {
+        let (w, h) = (60, 40);
+        let mut v = picture(w, h);
+        let fill = edge_colour(&v, w, h);
+        assert_eq!(fill, [30, 30, 30]);
+        round_corners(&mut v, w, h, 10.0, Some(fill));
+        assert!(v.chunks_exact(4).all(|p| p[3] == 255), "no transparent pixel at all");
+        // A pixel just inside the corner square (light inside the picture) became the edge colour.
+        let i = (2 * w + 2) * 4;
+        assert_eq!(&v[i..i + 3], &[30, 30, 30]);
+    }
 }

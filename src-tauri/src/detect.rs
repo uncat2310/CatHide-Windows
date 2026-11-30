@@ -55,6 +55,12 @@ pub fn detect(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path:
     Detection { lines, codes: codes(bgra, width, height), language, enhanced_error }
 }
 
+/// Just the text (Windows OCR), lines in reading order, for 翻译.
+#[cfg(windows)]
+pub fn read_text(bgra: &[u8], width: u32, height: u32) -> String {
+    crate::translate::text_of(&ocr::recognize(bgra, width, height).0)
+}
+
 fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
     let luma: Vec<u8> = bgra
         .as_chunks::<4>()
