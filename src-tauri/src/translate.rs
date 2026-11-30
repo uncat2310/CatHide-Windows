@@ -60,18 +60,25 @@ fn target_for(text: &str) -> &'static str {
     if kana_hangul == 0 && han * 10 >= letters * 3 { "英语" } else { "简体中文" }
 }
 
-/// OCR lines as text: words joined with a space only between Latin-script words (Windows OCR
-/// splits Chinese into single characters), lines on lines of their own, in reading order.
+/// OCR lines as text, lines on lines of their own, in reading order. Words get a space between
+/// them only when both sides are Latin script / digits (Windows OCR splits Chinese into single
+/// characters), and pieces of one number ("1" "88") are joined back together.
 pub fn text_of(lines: &[crate::detect::Line]) -> String {
     let mut out: Vec<(f32, f32, String)> = Vec::new();
     for line in lines {
         let mut s = String::new();
+        let mut prev: Option<&crate::detect::Word> = None;
         for w in &line.words {
-            let joins = s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b));
-            if joins {
+            let latin = s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b));
+            // Pieces of one number sit close together (a "1" has a narrow box, so up to ~0.4 of
+            // the digit height); a real space between numbers is wider. Words always get one.
+            let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+            let split_number = prev.is_some_and(|p| digits(&p.text) && digits(&w.text) && w.rect.x - (p.rect.x + p.rect.w) < p.rect.h.max(w.rect.h) * 0.42);
+            if latin && !split_number {
                 s.push(' ');
             }
             s.push_str(&w.text);
+            prev = Some(w);
         }
         let first = &line.words[0].rect;
         // Big images are read in overlapping tiles: skip a line already read from the overlap.

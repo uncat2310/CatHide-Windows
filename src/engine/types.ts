@@ -70,8 +70,6 @@ export interface SceneImage {
   rot: Rotation;
   /** Visible part of the rotated image, normalised. */
   crop: CropRect;
-  /** Rounded corners of what is shown, in texture pixels (screenshots taken with 圆角). */
-  radius?: number;
 }
 
 /** Size on screen (before zoom) of the rotated, cropped image. */

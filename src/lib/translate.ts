@@ -22,9 +22,10 @@ async function invoke<T>(cmd: string, args?: unknown, options?: { headers: Recor
   return invoke<T>(cmd, args as Record<string, unknown>, options);
 }
 
-/** Reads the text in an RGBA picture (Windows OCR, on this computer) and translates it. */
-export function translatePixels(rgba: Uint8Array, width: number, height: number) {
-  return invoke<Translated>("translate_image", rgba, { headers: { "x-width": String(width), "x-height": String(height) } });
+/** Reads the text in an RGBA picture (Windows OCR, on this computer) and translates it, or with
+ * `onlyText` just returns what was read (识别文字, nothing leaves the computer). */
+export function translatePixels(rgba: Uint8Array, width: number, height: number, onlyText = false) {
+  return invoke<Translated>("translate_image", rgba, { headers: { "x-width": String(width), "x-height": String(height), "x-only-text": onlyText ? "1" : "0" } });
 }
 
 /** The 翻译 service settings (Windows app). */
