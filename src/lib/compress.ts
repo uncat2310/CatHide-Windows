@@ -19,12 +19,17 @@ export const formatExt = (f: CompressFormat) => (f.kind === "jpeg" ? "jpg" : "pn
 export const formatTitle = (f: CompressFormat) =>
   f.kind === "png" ? "PNG（无损）" : f.kind === "palette" ? `PNG · ${f.colors} 色（无损）` : `JPEG · 质量 ${Math.round(f.quality * 100)}%`;
 export const contentTitle = (c: CompressContent) => (c === "graphic" ? "界面 / 文字截图" : "照片类图片");
-export const formatReason = (f: CompressFormat) =>
-  f.kind === "png"
-    ? "文字和界面用 JPEG 会出现毛边，所以保持无损 PNG。"
-    : f.kind === "palette"
-      ? "图片颜色很少，换成调色板 PNG，画面完全不变。"
-      : "已选出看不出差别的最低质量；照片用 JPEG 体积小得多。";
+/** Why this format was chosen; worded for what the image was recognised as. */
+export const formatReason = (f: CompressFormat, c: CompressContent) =>
+  f.kind === "palette"
+    ? "图片颜色很少，换成调色板 PNG，画面完全不变。"
+    : f.kind === "png"
+      ? c === "graphic"
+        ? "文字和界面用 JPEG 会出现毛边，所以保持无损 PNG。"
+        : "换成 JPEG 省不了多少体积，所以保持无损 PNG。"
+      : c === "graphic"
+        ? "画面过渡平滑，用 JPEG 也看不出差别，体积小得多。"
+        : "已选出看不出差别的最低质量；照片用 JPEG 体积小得多。";
 
 /** Minimum PSNR (dB) a JPEG must keep. Text edges show artefacts first, so graphics need more. */
 const PHOTO_PSNR = 37;

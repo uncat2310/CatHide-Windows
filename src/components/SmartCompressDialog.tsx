@@ -91,7 +91,7 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
                 {result.width} × {result.height}
               </dd>
             </dl>
-            <small>{formatReason(result.format)}</small>
+            <small>{formatReason(result.format, result.content)}</small>
           </div>
         ) : (
           <div className="compress-summary working">{failed ? "这张图片无法压缩。" : <span className="spin-row">正在比较不同格式和质量…</span>}</div>
