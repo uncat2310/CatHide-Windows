@@ -2,44 +2,62 @@ import type { GlassEngine } from "../engine/engine";
 import { Spring } from "../engine/spring";
 import { listen } from "./listen";
 
-// The arch approved in the web prototype.
-const MAX_SCALE = 1.6; // tile right under the pointer
-const RANGE = 150; // px on each side that the arch reaches
-const LIFT = 10; // extra lift at full scale, on top of growing upward from the bottom edge
+// The Mac app's glass Dock (CanvasNavigationMath.dockLayout), radius scaled to the 54 pt tile.
+const MAX_SCALE = 1.26; // tile right under the pointer
+const RANGE = 126 / 54; // reach of the arch on each side, in tile widths
+const LIFT = 5; // extra lift at full scale, on top of growing upward from the bottom edge
+const SELECTED = 1.05; // the current tile stays a little larger
+const RESPONSE = 0.2;
+const DAMPING = 0.8;
+
+interface Tile {
+  el: HTMLElement;
+  left: number;
+  width: number;
+  index: number;
+  scale: Spring;
+  shift: Spring;
+  /** Last values written, so unchanged tiles cost no style work. */
+  css: string;
+  z: number;
+  wave: boolean;
+}
 
 /**
- * macOS-Dock behaviour for the thumbnail strip:
- *  - hover: tiles near the pointer grow and lift in a cosine arch and neighbours slide apart;
+ * macOS-Dock behaviour for the thumbnail strip, as in the Mac app:
+ *  - hover: tiles near the pointer grow and lift on a cosine falloff, neighbours move aside by
+ *    exactly the extra width, and the point under the pointer stays where it is;
  *  - press and drag sideways: switches to whichever image is under the pointer.
- * Tiles are rendered by React (`[data-dock-item]` inside `strip`); this reads them every frame.
+ * Tile geometry is read once per layout change, never per frame; the glass behind keeps its
+ * size, so hovering redraws no WebGL.
  */
 export class DockController {
-  /** Total extra width of the magnified tiles (for a glass surface that should widen). */
-  extraWidth = 0;
+  /** Pointer position in the strip's content coordinates. */
   private x: number | null = null;
   /** Pointer away and every tile back at rest: nothing to do until the pointer returns. */
-  private idle = true;
+  private idle = false;
   /** While a context menu is open the arch stays at rest. */
   private frozen = false;
   private scrubbing = false;
-  private scales = new WeakMap<Element, Spring>();
+  private tiles: Tile[] = [];
+  private stale = true;
   private off: (() => void)[] = [];
 
   constructor(
     engine: GlassEngine,
     hoverArea: HTMLElement,
     private strip: HTMLElement,
-    private tip: HTMLElement | null,
     private onScrub: (index: number) => void,
   ) {
     const on = <K extends keyof HTMLElementEventMap>(el: HTMLElement, t: K, f: (e: HTMLElementEventMap[K]) => void) => this.off.push(listen(el, t, f));
+    const toContent = (clientX: number) => clientX - strip.getBoundingClientRect().left + strip.scrollLeft;
     on(hoverArea, "pointermove", (e) => {
       if (this.frozen) return;
       if (e.pointerType !== "touch" || this.scrubbing) {
-        this.x = e.clientX;
+        this.x = toContent(e.clientX);
         this.idle = false;
       }
-      if (this.scrubbing) this.scrubTo(e.clientX);
+      if (this.scrubbing) this.scrubTo(this.x!);
     });
     on(hoverArea, "pointerleave", () => {
       if (!this.scrubbing) this.x = null;
@@ -49,8 +67,9 @@ export class DockController {
       e.preventDefault();
       strip.setPointerCapture(e.pointerId);
       this.scrubbing = true;
-      this.x = e.clientX;
-      this.scrubTo(e.clientX);
+      this.idle = false;
+      this.x = toContent(e.clientX);
+      this.scrubTo(this.x);
     });
     const end = (e: PointerEvent) => {
       if (!this.scrubbing) return;
@@ -58,46 +77,79 @@ export class DockController {
       const r = hoverArea.getBoundingClientRect();
       const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top - 40 || e.clientY > r.bottom;
       if (e.type === "pointercancel" || e.pointerType === "touch" || outside) this.x = null;
-      this.items()
-        .find((el) => el.classList.contains("on"))
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+      strip.querySelector<HTMLElement>("[data-dock-item].on")?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
     };
     on(strip, "pointerup", end);
     on(strip, "pointercancel", end);
+
+    // Tiles come and go (paging, removal) or change size (window width): re-measure lazily.
+    // (A class change, e.g. a new current tile, only needs one more frame.)
+    const mo = new MutationObserver((records) => {
+      if (records.some((r) => r.type === "childList" || r.attributeName === "data-index")) this.stale = true;
+      this.idle = false;
+    });
+    mo.observe(strip, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "data-index"] });
+    const ro = new ResizeObserver(() => {
+      this.stale = true;
+      this.idle = false;
+    });
+    ro.observe(strip);
+    this.off.push(() => mo.disconnect(), () => ro.disconnect());
     this.off.push(engine.addTicker(() => this.tick()));
   }
 
   setFrozen(frozen: boolean) {
     this.frozen = frozen;
     if (frozen) this.x = null;
+    this.idle = false;
   }
 
   destroy() {
     this.off.forEach((f) => f());
-  }
-
-  private items(): HTMLElement[] {
-    return Array.from(this.strip.querySelectorAll<HTMLElement>("[data-dock-item]"));
-  }
-
-  private spring(el: Element) {
-    let s = this.scales.get(el);
-    if (!s) {
-      s = new Spring(1, 0.2, 0.8);
-      this.scales.set(el, s);
+    for (const t of this.tiles) {
+      t.scale.dispose();
+      t.shift.dispose();
     }
-    return s;
+  }
+
+  private measure() {
+    this.stale = false;
+    const old = new Map(this.tiles.map((t) => [t.el, t]));
+    this.tiles = Array.from(this.strip.querySelectorAll<HTMLElement>("[data-dock-item]")).map((el) => {
+      const prev = old.get(el);
+      old.delete(el);
+      const t: Tile = prev ?? {
+        el,
+        left: 0,
+        width: 0,
+        index: 0,
+        scale: new Spring(1, RESPONSE, DAMPING),
+        shift: new Spring(0, RESPONSE, DAMPING),
+        css: "",
+        z: 0,
+        wave: false,
+      };
+      // Layout positions (offsetLeft ignores transforms); the strip is the offset parent.
+      t.left = el.offsetLeft;
+      t.width = el.offsetWidth;
+      t.index = Number(el.dataset.index);
+      return t;
+    });
+    for (const t of old.values()) {
+      t.scale.dispose();
+      t.shift.dispose();
+    }
   }
 
   private scrubTo(x: number) {
+    if (this.stale) this.measure();
     let best = -1;
     let bd = Infinity;
-    for (const el of this.items()) {
-      const r = el.getBoundingClientRect();
-      const d = Math.abs(x - (r.left + r.width / 2));
+    for (const t of this.tiles) {
+      const d = Math.abs(x - (t.left + t.width / 2));
       if (d < bd) {
         bd = d;
-        best = Number(el.dataset.index);
+        best = t.index;
       }
     }
     if (best >= 0) this.onScrub(best);
@@ -105,52 +157,61 @@ export class DockController {
 
   private tick() {
     if (this.idle) return;
-    const items = this.items();
-    const sr = this.strip.getBoundingClientRect();
-        // Layout positions (offsetLeft ignores our transforms); the strip is the offset parent.
-    const centers = items.map((el) => sr.left - this.strip.scrollLeft + el.offsetLeft + el.offsetWidth / 2);
-    items.forEach((el, i) => {
-      let t = 1;
-      if (this.x != null) {
-        const d = Math.abs(this.x - centers[i]);
-        if (d < RANGE) t = 1 + (MAX_SCALE - 1) * (0.5 + 0.5 * Math.cos((Math.PI * d) / RANGE));
-      }
-      this.spring(el).to(t, this.scrubbing ? 0.14 : 0.2, 0.8);
+    if (this.stale) this.measure();
+    const tiles = this.tiles;
+    const x = this.x;
+
+    // Targets: each tile's scale from its distance to the pointer; its extra width is spread over
+    // its own span, mapping resting positions to magnified ones, anchored at the pointer.
+    const base = tiles.map((t) => {
+      if (x == null) return 1;
+      const d = Math.abs(x - (t.left + t.width / 2)) / (RANGE * t.width);
+      return d < 1 ? 1 + (MAX_SCALE - 1) * 0.5 * (1 + Math.cos(Math.PI * d)) : 1;
     });
-    const ex = items.map((el) => (this.spring(el).v - 1) * el.offsetWidth);
-    const E = ex.reduce((a, b) => a + b, 0);
-    let acc = 0;
-    let near: HTMLElement | null = null;
-    let nearD = Infinity;
-    items.forEach((el, i) => {
-      const s = this.spring(el).v;
-      const shift = acc + ex[i] / 2 - E / 2;
-      acc += ex[i];
-      el.style.transform =
-        Math.abs(s - 1) < 1e-4 && Math.abs(E) < 0.01
+    const extra = tiles.map((t, i) => t.width * (base[i] - 1));
+    const magnified = (p: number) => {
+      let r = p;
+      for (let j = 0; j < tiles.length; j++) if (extra[j] > 0) r += extra[j] * Math.min(1, Math.max(0, (p - tiles[j].left) / tiles[j].width));
+      return r;
+    };
+    const anchor = x == null ? 0 : magnified(x) - x;
+
+    let settled = x == null;
+    tiles.forEach((t, i) => {
+      const c = t.left + t.width / 2;
+      const shift = x == null ? 0 : magnified(c) - c - anchor;
+      if (this.scrubbing) {
+        // Dragging follows the finger directly, as on the Mac.
+        t.scale.snap(base[i]);
+        t.shift.snap(shift);
+      } else {
+        t.scale.to(base[i]);
+        t.shift.to(shift);
+      }
+      if (!t.scale.settled || !t.shift.settled) settled = false;
+      const s = t.scale.v;
+      const on = t.el.classList.contains("on");
+      const shown = Math.max(s, on ? SELECTED : 1);
+      const lift = -LIFT * (s - 1) / (MAX_SCALE - 1);
+      const css =
+        Math.abs(shown - 1) < 1e-4 && Math.abs(t.shift.v) < 0.01
           ? ""
-          : `translate(${shift.toFixed(2)}px, ${(-(s - 1) * LIFT).toFixed(2)}px) scale(${s.toFixed(4)})`;
-      el.style.zIndex = String(Math.round(s * 100));
-      el.classList.toggle("wave", s > 1.06);
-      if (this.x != null) {
-        const d = Math.abs(this.x - (centers[i] + shift));
-        if (d < nearD) {
-          nearD = d;
-          near = el;
-        }
+          : `translate3d(${t.shift.v.toFixed(2)}px, ${lift.toFixed(2)}px, 0) scale(${shown.toFixed(4)})`;
+      if (css !== t.css) {
+        t.css = css;
+        t.el.style.transform = css;
+      }
+      const z = Math.round(s * 10) * 2 + (on ? 1 : 0);
+      if (z !== t.z) {
+        t.z = z;
+        t.el.style.zIndex = z ? String(z) : "";
+      }
+      const wave = s > 1.01;
+      if (wave !== t.wave) {
+        t.wave = wave;
+        t.el.classList.toggle("wave", wave);
       }
     });
-    this.extraWidth = E;
-    if (this.x == null && items.every((el) => this.spring(el).settled)) this.idle = true;
-    if (!this.tip) return;
-    const target = near as HTMLElement | null;
-    if (target && nearD < 80) {
-      const r = target.getBoundingClientRect();
-      this.tip.textContent = target.dataset.label ?? "";
-      this.tip.style.transform = `translate(${r.left + r.width / 2}px, ${r.top - 8}px) translate(-50%, -100%)`;
-      this.tip.classList.add("show");
-    } else {
-      this.tip.classList.remove("show");
-    }
+    if (settled) this.idle = true;
   }
 }
