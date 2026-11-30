@@ -1110,6 +1110,9 @@ pub fn run() {
     *PENDING.lock().unwrap() = arg_paths();
     #[cfg(windows)]
     clean_webview_folder();
+    // 智能压缩 → 复制 leaves a file there; normally removed on exit, but not when the app was
+    // ended by force (Task Manager, a crash). Only the one running instance gets this far.
+    let _ = std::fs::remove_dir_all(compressed_dir());
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
