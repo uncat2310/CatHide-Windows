@@ -1,0 +1,76 @@
+import { useCallback, useEffect, useState } from "react";
+import { inTauri } from "./platform";
+
+export interface Release {
+  version: string;
+  page: string;
+  notes: string;
+  exe_size: number;
+}
+
+interface Check {
+  current: string;
+  release: Release | null;
+}
+
+export type UpdateState =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "latest" }
+  | { kind: "available"; release: Release }
+  | { kind: "downloading"; release: Release; done: number; total: number }
+  | { kind: "error"; message: string; release?: Release };
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+/** 检查更新 / 立即更新 (Windows app). Starts from whatever the automatic check already found. */
+export function useUpdate() {
+  const [state, setState] = useState<UpdateState>({ kind: "idle" });
+  useEffect(() => {
+    if (!inTauri) return;
+    void invoke<Check>("update_pending").then((c) => c.release && setState({ kind: "available", release: c.release }), () => undefined);
+  }, []);
+
+  const check = useCallback(async () => {
+    setState({ kind: "checking" });
+    try {
+      const c = await invoke<Check>("update_check");
+      setState(c.release ? { kind: "available", release: c.release } : { kind: "latest" });
+    } catch (e) {
+      setState({ kind: "error", message: String(e) });
+    }
+  }, []);
+
+  const install = useCallback(async (release: Release) => {
+    setState({ kind: "downloading", release, done: 0, total: release.exe_size });
+    const { listen } = await import("@tauri-apps/api/event");
+    const off = await listen<[number, number]>("update-progress", (e) => setState({ kind: "downloading", release, done: e.payload[0], total: e.payload[1] }));
+    try {
+      await invoke("update_install"); // restarts the app on success
+    } catch (e) {
+      const message = String(e);
+      if (message.includes("NO_WRITE")) {
+        // The exe sits where it can't be replaced (e.g. Program Files): download in the browser.
+        void openPage(release.page);
+        setState({ kind: "error", release, message: "猫猫藏藏所在的文件夹不能写入，已在浏览器打开下载页面，下载后替换原来的 exe 即可。" });
+      } else {
+        setState({ kind: "error", release, message });
+      }
+    } finally {
+      off();
+    }
+  }, []);
+
+  return { state, check, install };
+}
+
+export function openPage(url: string) {
+  return invoke("open_release_page", { url }).catch(() => undefined);
+}
+
+export function sizeMB(bytes: number) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { ACTIONS, actionTitle, comboFromEvent, formatCombo, GROUPS, type Action, type ShortcutStore } from "../lib/shortcuts";
 import { useAppPrefs } from "../lib/appPrefs";
+import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { standaloneKey, useSnipHotkey } from "../lib/snipHotkey";
 import { Glass } from "./Glass";
 
@@ -13,12 +14,36 @@ interface Props {
   enhanced: EnhancedOcr;
   /** 退出猫猫藏藏 (asks first when edits are unexported). */
   onQuit: () => void;
+  /** Images with edits that were never exported (updating restarts the app). */
+  unsaved: number;
+  /** Opened from the "new version" banner: scroll to 更新. */
+  focusUpdate?: boolean;
   onClose: () => void;
 }
 
 /** Settings (Ctrl+,): export metadata option and in-app shortcut customisation (ShortcutSettingsView). */
-export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onQuit, onClose }: Props) {
+export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onQuit, unsaved, focusUpdate, onClose }: Props) {
   const prefs = useAppPrefs();
+  const upd = useUpdate();
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const updateSec = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (focusUpdate && prefs.available) updateSec.current?.scrollIntoView({ block: "center" });
+  }, [focusUpdate, prefs.available]);
+  const us = upd.state;
+  const release = us.kind === "available" || us.kind === "downloading" ? us.release : us.kind === "error" ? us.release : undefined;
+  const updateNote =
+    us.kind === "checking"
+      ? "正在向 GitHub 查询最新版本…"
+      : us.kind === "latest"
+        ? "已是最新版本。"
+        : us.kind === "available"
+          ? `发现新版本 ${us.release.version}（约 ${sizeMB(us.release.exe_size)}）。更新会下载并校验新版本，替换当前的 exe 后自动重启。`
+          : us.kind === "downloading"
+            ? `正在下载 ${us.release.version}：${sizeMB(us.done)} / ${sizeMB(us.total)}`
+            : us.kind === "error"
+              ? null
+              : "点「检查更新」看看有没有新版本。";
   const [recording, setRecording] = useState<Action | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const snip = useSnipHotkey();
@@ -169,6 +194,61 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               )}
             </div>
             {prefs.message && <small className="warn">{prefs.message}</small>}
+          </section>
+        )}
+
+        {prefs.available && (
+          <section className="settings-sec" ref={updateSec}>
+            <h3>更新</h3>
+            <div className="switch-row stacked">
+              <div className="switch-line">
+                <span>
+                  当前版本 {prefs.version}
+                  {updateNote && <small>{updateNote}</small>}
+                </span>
+                <span className="snip-key">
+                  {release && us.kind !== "downloading" && (
+                    <button className="btn small" onClick={() => void openPage(release.page)}>
+                      {us.kind === "error" ? "下载页面" : "更新说明"}
+                    </button>
+                  )}
+                  {release && us.kind !== "downloading" ? (
+                    <button
+                      className="btn small primary"
+                      onClick={() => {
+                        if (unsaved > 0 && !confirmUpdate) setConfirmUpdate(true);
+                        else void upd.install(release);
+                      }}
+                    >
+                      {confirmUpdate ? "仍然更新" : us.kind === "error" ? "重试" : "立即更新"}
+                    </button>
+                  ) : (
+                    us.kind !== "downloading" && (
+                      <button className="btn small" disabled={us.kind === "checking"} onClick={() => void upd.check()}>
+                        检查更新
+                      </button>
+                    )
+                  )}
+                </span>
+              </div>
+              {us.kind === "downloading" && (
+                <div className="dl" role="progressbar" aria-valuemin={0} aria-valuemax={us.total} aria-valuenow={us.done}>
+                  <i style={{ width: `${(100 * us.done) / Math.max(1, us.total)}%` }} />
+                  <small>
+                    {sizeMB(us.done)} / {sizeMB(us.total)}
+                  </small>
+                </div>
+              )}
+              {confirmUpdate && us.kind === "available" && <small className="warn">更新会重启猫猫藏藏，{unsaved} 个文件里还没导出的修改会丢失。再点一次「仍然更新」继续。</small>}
+              {us.kind === "error" && <small className="warn">{us.message}</small>}
+            </div>
+            <label className="switch-row">
+              <span>
+                自动检查更新
+                <small>每天最多一次，启动后在后台向 GitHub 查询最新版本，有新版本时提醒你；只读取公开的版本信息，不发送任何个人信息。</small>
+              </span>
+              <input type="checkbox" role="switch" checked={prefs.autoUpdate} onChange={(e) => prefs.set("autoUpdate", e.target.checked)} />
+            </label>
           </section>
         )}
 
