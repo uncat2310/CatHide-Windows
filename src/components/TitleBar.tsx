@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Layers, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -47,6 +47,9 @@ interface Props {
   canDetect: boolean;
   detectActive: boolean;
   onDetect: () => void;
+  /** 翻译 the current image / page (Windows app); undefined hides the button. */
+  onTranslate?: () => void;
+  translateActive: boolean;
   onCompare: (on: boolean) => void;
   onTheme: (t: ThemeMode) => void;
   onRename: (stem: string) => void;
@@ -254,6 +257,18 @@ function EditButtons(p: Props & { grouped?: boolean }) {
       >
         <ScanText {...ICON} />
       </button>
+      {p.onTranslate && (
+        <button
+          className={p.translateActive ? "tbtn strong active" : "tbtn strong"}
+          onClick={p.onTranslate}
+          disabled={!p.canDetect && !p.translateActive}
+          data-tip={`翻译图中文字 (${p.sc("translate")})`}
+          aria-label="翻译图中文字"
+          aria-pressed={p.translateActive}
+        >
+          <Languages {...ICON} />
+        </button>
+      )}
       <button
         className={p.comparing ? "tbtn strong active" : "tbtn strong"}
         onPointerDown={(e) => {
