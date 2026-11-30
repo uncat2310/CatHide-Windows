@@ -74,6 +74,7 @@
 - **默认免费**：使用哔哩哔哩开源的 [Index-Translate](https://github.com/bilibili/Index-Translate) 公开接口，不用注册、不用 API Key。这是 B 站提供的免费服务，可能限流或调整。
 - **也可以换成自己的 AI**：设置 →「翻译」选「自定义 OpenAI 兼容接口」，从列表里选服务商（DeepSeek、通义千问、Kimi、智谱 GLM、豆包、硅基流动、OpenAI、OpenRouter、本机的 Ollama / LM Studio），填 API Key，再点「获取模型」从服务商的模型列表里选。接口地址写成 `api.deepseek.com`、`…/v1` 或完整的 `…/chat/completions` 都可以。
 - **思考模式**：可以让支持思考的模型先推理再翻译，按服务商自动用对应的参数；默认关闭，翻译更快。
+- **边翻译边显示**：译文是流式返回的，第一句出来就先显示，不用等整段翻完；连续翻译时复用网络连接。
 - 「测试」按钮会先保存当前填写的内容，再真正翻译一句话，返回译文或清楚的错误原因。API Key 存在 Windows 凭据管理器里，不写入文件。
 
 ### 🔍 自动识别敏感信息

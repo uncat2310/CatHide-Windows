@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { PRESETS, useTranslateConfig, type TargetLang, type TranslateConfig } from "../lib/translate";
+import { Combo } from "./Combo";
 
 const TARGETS: { id: TargetLang; label: string }[] = [
   { id: "zh", label: "中文" },
@@ -18,6 +19,7 @@ export function TranslateSettings() {
   const [dirty, setDirty] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [openModels, setOpenModels] = useState(0);
   useEffect(() => {
     if (t.cfg && !dirty) setDraft({ provider: t.cfg.provider, baseUrl: t.cfg.baseUrl, model: t.cfg.model, target: t.cfg.target, thinking: t.cfg.thinking });
   }, [t.cfg, dirty]);
@@ -61,7 +63,8 @@ export function TranslateSettings() {
       if (key) await t.save(savedDraft, key).then((ok) => ok && setKey(""));
       const list = await t.models(draft.baseUrl);
       setModels(list);
-      t.setNote({ ok: true, text: `找到 ${list.length} 个模型，可以从下拉列表里选。` });
+      setOpenModels((n) => n + 1);
+      t.setNote({ ok: true, text: `找到 ${list.length} 个模型。` });
     } catch (e) {
       t.setNote({ ok: false, text: String(e) });
     } finally {
@@ -112,26 +115,22 @@ export function TranslateSettings() {
         </div>
         {draft.provider === "custom" && (
           <div className="tr-fields">
-            <label>
+            <div className="tr-row">
               <span>服务商</span>
-              <select
+              <Combo
+                ariaLabel="服务商"
                 value={PRESETS.find((p) => p.url === draft.baseUrl)?.name ?? ""}
-                onChange={(e) => {
-                  const p = PRESETS.find((x) => x.name === e.target.value);
+                options={PRESETS.map((p) => p.name)}
+                emptyLabel="其他（手动填写地址）"
+                onChange={(name) => {
+                  const p = PRESETS.find((x) => x.name === name);
                   if (p) {
                     setModels([]);
                     edit({ baseUrl: p.url, model: p.model ?? "" });
                   }
                 }}
-              >
-                <option value="">其他（手动填写地址）</option>
-                {PRESETS.map((p) => (
-                  <option key={p.name} value={p.name}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
             <label>
               <span>接口地址</span>
               <input type="text" spellCheck={false} value={draft.baseUrl} onChange={(e) => edit({ baseUrl: e.target.value })} placeholder="https://api.deepseek.com" />
@@ -150,20 +149,24 @@ export function TranslateSettings() {
                 placeholder={saved.hasKey ? "已保存（留空则不变）" : "本机服务可留空"}
               />
             </label>
-            <label>
+            <div className="tr-row">
               <span>模型</span>
               <span className="tr-model">
-                <input type="text" spellCheck={false} list="tr-models" value={draft.model} onChange={(e) => edit({ model: e.target.value })} placeholder="deepseek-flash" />
-                <datalist id="tr-models">
-                  {models.map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
+                <Combo
+                  editable
+                  ariaLabel="模型"
+                  value={draft.model}
+                  options={models}
+                  onChange={(m) => edit({ model: m })}
+                  placeholder="deepseek-flash"
+                  emptyHint="先点右边的「获取模型」，从服务商读取可用的模型"
+                  openSignal={openModels}
+                />
                 <button className="btn small" disabled={!draft.baseUrl.trim() || loadingModels} onClick={() => void fetchModels()}>
                   {loadingModels ? "获取中…" : "获取模型"}
                 </button>
               </span>
-            </label>
+            </div>
             <label className="tr-switch">
               <span>
                 思考模式

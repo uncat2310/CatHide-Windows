@@ -69,7 +69,9 @@ export function comboFromEvent(e: KeyboardEvent): Combo | null {
 
 export function matches(e: KeyboardEvent, c: Combo) {
   if (!c.key) return false;
-  const k = e.key.toLowerCase();
+  // With a Chinese / Japanese input method on, letter keys arrive as "Process": use the key's
+  // position instead ("KeyT" → "t", "Digit1" → "1").
+  const k = e.key === "Process" || e.isComposing ? e.code.replace(/^(Key|Digit)/, "").toLowerCase() : e.key.toLowerCase();
   const key = k === "+" ? "=" : k;
   return key === c.key && (e.ctrlKey || e.metaKey) === !!c.ctrl && e.shiftKey === !!c.shift && e.altKey === !!c.alt;
 }

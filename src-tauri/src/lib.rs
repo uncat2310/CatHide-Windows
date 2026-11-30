@@ -678,7 +678,7 @@ async fn translate_test() -> Result<String, String> {
 /// x-width × x-height; the page sends the masked result, so hidden text stays hidden) with
 /// Windows OCR, and translates it unless x-only-text is "1".
 #[tauri::command]
-async fn translate_image(request: Request<'_>) -> Result<serde_json::Value, String> {
+async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> Result<serde_json::Value, String> {
     let only_text = request.headers().get("x-only-text").is_some_and(|v| v == "1");
     let dim = |name: &str| -> Result<u32, String> {
         request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
@@ -703,7 +703,8 @@ async fn translate_image(request: Request<'_>) -> Result<serde_json::Value, Stri
                 let text = text.trim().to_string();
                 return Ok(translate::Translated { original: text.clone(), text, target: "", provider: "Windows 文字识别（本机）".into() });
             }
-            translate::translate(&text)
+            // The page shows the translation as it streams in ("translate-partial").
+            translate::translate_streaming(&text, &|so_far| drop(window.emit("translate-partial", serde_json::json!({ "original": text.trim(), "text": so_far }))))
         })
         .await?;
         serde_json::to_value(r).map_err(|e| e.to_string())

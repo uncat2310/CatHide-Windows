@@ -602,6 +602,8 @@ const SLOTS: [Option<(Item, u16, &str)>; 14] = [
 
 enum TransState {
     Working(&'static str),
+    /// The translation so far, while it streams in (the original is in `Trans::original`).
+    Partial(String),
     Done(crate::translate::Translated),
     Failed(String),
 }
@@ -616,6 +618,8 @@ enum TransButton {
 struct Trans {
     /// Only read the text (识别文字), no translation.
     ocr: bool,
+    /// The recognised text, once known.
+    original: String,
     state: TransState,
     /// The selection it was made for; moving or resizing the selection drops the panel.
     sel: RECT,
@@ -627,7 +631,8 @@ struct Trans {
 }
 
 enum TransMsg {
-    Recognized,
+    Recognized(String),
+    Partial(String),
     Done(Result<crate::translate::Translated, String>),
 }
 
@@ -858,6 +863,9 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
     let mut result = None;
     if let Ok(hwnd) = hwnd {
         with(|o| o.hwnd = hwnd);
+        // No input method here: with a Chinese / Japanese IME on, letter keys would open its
+        // candidate window instead of reaching the shortcuts (P, A, B, X, O, T, E…).
+        let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(hwnd, windows::Win32::UI::Input::Ime::HIMC::default(), windows::Win32::UI::Input::Ime::IACE_CHILDREN);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
@@ -1331,7 +1339,7 @@ impl Overlay {
         }
         self.trans_job += 1;
         let job = self.trans_job;
-        self.trans = Some(Trans { ocr: !translate, state: TransState::Working("正在识别文字…"), sel, scroll: 0, panel: None, buttons: Vec::new() });
+        self.trans = Some(Trans { ocr: !translate, original: String::new(), state: TransState::Working("正在识别文字…"), sel, scroll: 0, panel: None, buttons: Vec::new() });
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             let post = |m: TransMsg| {
@@ -1351,8 +1359,8 @@ impl Overlay {
                 let text = text.trim().to_string();
                 return post(TransMsg::Done(Ok(crate::translate::Translated { original: text.clone(), text, target: "", provider: "Windows 文字识别（本机）".into() })));
             }
-            post(TransMsg::Recognized);
-            post(TransMsg::Done(crate::translate::translate(&text)));
+            post(TransMsg::Recognized(text.trim().to_string()));
+            post(TransMsg::Done(crate::translate::translate_streaming(&text, &|so_far| post(TransMsg::Partial(so_far.to_string())))));
         });
     }
 
@@ -1360,12 +1368,21 @@ impl Overlay {
         let msgs = std::mem::take(&mut *TRANS_INBOX.lock().unwrap());
         for (job, m) in msgs {
             let Some(t) = self.trans.as_mut().filter(|_| job == self.trans_job) else { continue };
-            t.state = match m {
-                TransMsg::Recognized => TransState::Working("正在翻译…"),
-                TransMsg::Done(Ok(r)) => TransState::Done(r),
-                TransMsg::Done(Err(e)) => TransState::Failed(e),
-            };
-            t.scroll = 0;
+            match m {
+                TransMsg::Recognized(text) => {
+                    t.original = text;
+                    t.state = TransState::Working("正在翻译…");
+                }
+                // Keep the reader's place while more text arrives.
+                TransMsg::Partial(so_far) => t.state = TransState::Partial(so_far),
+                TransMsg::Done(r) => {
+                    t.state = match r {
+                        Ok(r) => TransState::Done(r),
+                        Err(e) => TransState::Failed(e),
+                    };
+                    t.scroll = 0;
+                }
+            }
         }
     }
 
@@ -1427,6 +1444,7 @@ impl Overlay {
         // Text blocks: (font, colour, text).
         let (head, blocks): (String, Vec<(HFONT, COLORREF, String)>) = match &t.state {
             TransState::Working(msg) => (msg.to_string(), Vec::new()),
+            TransState::Partial(so_far) => ("正在翻译…".into(), vec![(self.small_font, rgb(178, 178, 182), t.original.clone()), (self.body_font, rgb(248, 248, 250), so_far.clone())]),
             TransState::Failed(e) => (if t.ocr { "识别没有完成" } else { "翻译没有完成" }.into(), vec![(self.body_font, rgb(255, 150, 140), e.clone())]),
             // 识别文字: just the text.
             TransState::Done(r) if t.ocr => ("识别出的文字".into(), vec![(self.body_font, rgb(248, 248, 250), r.text.clone())]),
@@ -1446,7 +1464,7 @@ impl Overlay {
         let head_h = px(20.0);
         let gap = px(12.0);
         let content: i32 = blocks.iter().map(|(f, _, t)| measure(*f, t)).sum::<i32>() + gap * (blocks.len() as i32 - 1).max(0);
-        let buttons_h = if matches!(t.state, TransState::Working(_)) { 0 } else { px(30.0) + gap };
+        let buttons_h = if matches!(t.state, TransState::Working(_) | TransState::Partial(_)) { 0 } else { px(30.0) + gap };
         let max_h = ((screen.bottom - screen.top) as f32 * 0.7) as i32;
         let view_h = content.min(max_h - head_h - buttons_h - pad * 2 - gap).max(0);
         let height = pad * 2 + head_h + if blocks.is_empty() { 0 } else { gap + view_h } + buttons_h;
@@ -1469,7 +1487,7 @@ impl Overlay {
             TransState::Done(_) if t.ocr => &[(TransButton::CopyText, "复制文字")],
             TransState::Done(_) => &[(TransButton::CopyText, "复制译文")],
             TransState::Failed(_) => &[(TransButton::Retry, "重试")],
-            TransState::Working(_) => &[],
+            TransState::Working(_) | TransState::Partial(_) => &[],
         };
         let mut bx = panel.right - pad;
         let mut button_text = Vec::new();
@@ -1903,7 +1921,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             redraw();
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            with(|o| o.key(wp.0 as u16));
+            // A key an input method took first arrives as VK_PROCESSKEY: ask for the real one.
+            let vk = if wp.0 as u16 == VK_PROCESSKEY.0 { windows::Win32::UI::Input::Ime::ImmGetVirtualKey(hwnd) as u16 } else { wp.0 as u16 };
+            with(|o| o.key(vk));
             redraw();
         }
         WM_APP_TRANS => {
