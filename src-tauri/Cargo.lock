@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "cathide"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "image",
  "ort",
