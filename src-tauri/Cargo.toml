@@ -1,6 +1,6 @@
 [package]
 name = "cathide"
-version = "2.3.1"
+version = "2.3.2"
 description = "猫猫藏藏 CatHide - Windows 版图片打码工具"
 edition = "2021"
 
