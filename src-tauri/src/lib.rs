@@ -488,11 +488,11 @@ fn take_capture() -> Response {
     Response::new(CAPTURE.lock().unwrap().take().unwrap_or_default())
 }
 
-/// The marks drawn on the waiting screenshot, as JSON ("[]" when none).
+/// The waiting screenshot's marks and corner radius, as JSON ({"marks": [...], "radius": px}).
 #[tauri::command]
 fn take_capture_marks() -> String {
     let marks = std::mem::take(&mut *CAPTURE_MARKS.lock().unwrap());
-    if marks.is_empty() { "[]".into() } else { marks }
+    if marks.is_empty() { "{}".into() } else { marks }
 }
 
 fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -525,7 +525,7 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
     match action {
         snip::Action::Edit => {
             let Ok(png) = encode_png(shot.width, shot.height, &shot.rgba) else { return };
-            *CAPTURE_MARKS.lock().unwrap() = serde_json::to_string(&shot.marks).unwrap_or_default();
+            *CAPTURE_MARKS.lock().unwrap() = serde_json::json!({ "marks": shot.marks, "radius": shot.radius }).to_string();
             drop(shot);
             *CAPTURE.lock().unwrap() = Some(png);
             if let Some(w) = app.get_webview_window("main") {

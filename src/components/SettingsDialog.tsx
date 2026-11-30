@@ -129,7 +129,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               <label className="switch-row">
                 <span>
                   截图带圆角
-                  <small>复制和保存的截图四角变圆（圆角外透明），像 macOS 的窗口截图。送进这里精修的截图保持直角。</small>
+                  <small>复制、保存和送进这里精修的截图四角变圆（圆角外透明），像 macOS 的窗口截图。导出为 JPEG 时圆角外是白色。</small>
                 </span>
                 <input type="checkbox" role="switch" checked={prefs.rounded} onChange={(e) => prefs.set("rounded", e.target.checked)} />
               </label>

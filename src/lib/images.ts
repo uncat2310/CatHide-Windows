@@ -31,6 +31,8 @@ export interface ImageItem {
   exported: boolean;
   /** Renamed by the user: export keeps the name instead of adding "_cathide". */
   customName: boolean;
+  /** Screenshot taken with 圆角: corner radius in original pixels, applied to what is exported. */
+  cornerRadius?: number;
   /** Non-destructive rotation (clockwise quarter turns) and crop of the rotated image. */
   rotation: Rotation;
   crop: CropRect;

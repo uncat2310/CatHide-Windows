@@ -71,7 +71,8 @@ export function MaskTools(p: Props) {
     c.setSource(item.tex, item.texWidth, item.texHeight, item.width, item.height);
     c.renderAll(item.strokes);
     shown.current = { id: item.id, strokes: item.strokes };
-    engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight, rot: p.rot, crop: p.crop });
+    const radius = item.cornerRadius ? (item.cornerRadius * item.texWidth) / item.width : 0;
+    engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight, rot: p.rot, crop: p.crop, radius });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, p.item?.id, !!p.item?.tex]);
 

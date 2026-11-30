@@ -620,7 +620,11 @@ button:disabled { cursor: default; }
 }
 
 /* 增强识别 row: switch line, then download progress or the installed add-on */
-.switch-row.stacked { display: grid; gap: 10px; }
+/* Stacked rows (switch + extra line): the column spans the full row, so every switch and button
+   lines up on the same right edge whatever the text length. */
+.switch-row.stacked { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 10px; }
+.switch-row > span, .switch-line > span:first-child { flex: 1; min-width: 0; }
+.switch-row input[role="switch"] { flex: none; margin: 0; }
 .switch-line { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .switch-row .dl { position: relative; height: 22px; border-radius: 6px; background: var(--fg-08); overflow: hidden; }
 .switch-row .dl i { position: absolute; inset: 0 auto 0 0; background: color-mix(in srgb, var(--accent) 35%, transparent); transition: width 0.2s; }

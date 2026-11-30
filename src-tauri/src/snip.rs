@@ -43,6 +43,8 @@ pub struct Shot {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub marks: Vec<PixelMark>,
+    /// 精修 with 圆角 on: corner radius in pixels for the editor to show and export (0 = square).
+    pub radius: f32,
 }
 
 const WM_APP_SNIP: u32 = WM_APP + 1;
@@ -1053,7 +1055,7 @@ impl Overlay {
             self.ensure_blur();
         }
         let Some(out) = Surface::new(w, h) else {
-            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new() };
+            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), radius: 0.0 };
         };
         let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
         if !edit {
@@ -1064,7 +1066,8 @@ impl Overlay {
         for px in out.pixels().as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
-        if !edit && ROUNDED.load(Ordering::Relaxed) {
+        let rounded = ROUNDED.load(Ordering::Relaxed);
+        if !edit && rounded {
             round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale));
         }
         let s = self.scale;
@@ -1082,7 +1085,8 @@ impl Overlay {
         } else {
             Vec::new()
         };
-        Shot { width: w as u32, height: h as u32, rgba, marks }
+        let radius = if edit && rounded { corner_px(&r, self.scale) } else { 0.0 };
+        Shot { width: w as u32, height: h as u32, rgba, marks, radius }
     }
 
     // ----- layout and painting
