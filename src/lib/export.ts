@@ -63,8 +63,8 @@ export function exportBaseName(item: ImageItem) {
  * Render the masked image at full size and encode it. Re-encoding through a canvas writes only
  * pixels, so EXIF / GPS / camera metadata from the source never reaches the exported file.
  */
-export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
-  const out = renderOutput(c, item, format === "jpeg");
+export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null, share = false): Promise<Uint8Array> {
+  const out = renderOutput(c, item, format === "jpeg", share);
   // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
   // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
   const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
@@ -72,8 +72,13 @@ export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex
   return exif ? embedExif(bytes, format, exif) : bytes;
 }
 
-/** The masked image at full size, rotated and cropped, on a canvas (`white`: no transparency). */
-export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false): OffscreenCanvas {
+/**
+ * The masked image at full size, rotated and cropped, on a canvas. `white` (JPEG): no
+ * transparency. `share` (copy, smart compression): a rounded screenshot's corners are filled with
+ * its own edge colour instead of left transparent, since chat apps turn transparency white; other
+ * pictures keep their transparency.
+ */
+export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false, share = false): OffscreenCanvas {
   const w = item.texWidth;
   const h = item.texHeight;
   const px = c.renderFull(item, item.strokes);
@@ -101,8 +106,7 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
     g.roundRect(0, 0, cw, ch, r);
     g.fill();
   }
-  if (white || item.cornerFill) {
-    // JPEG has no alpha: flatten onto white (or the screenshot's own edge colour, 圆角外填充).
+  if (white || (share && item.cornerFill)) {
     g.globalCompositeOperation = "destination-over";
     g.fillStyle = item.cornerFill ? `rgb(${item.cornerFill.join(",")})` : "#fff";
     g.fillRect(0, 0, cw, ch);

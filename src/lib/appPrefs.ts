@@ -13,8 +13,6 @@ export interface AppPrefs {
   autostart: boolean;
   /** 自动检查更新 (off by default). */
   autoUpdate: boolean;
-  /** Rounded corners filled with the screenshot's edge colour (for Telegram & co). */
-  cornerFill: boolean;
   /** This build's version. */
   version: string;
   /** Last failure, e.g. the registry refused the autostart entry. */
@@ -22,7 +20,7 @@ export interface AppPrefs {
   set: (name: PrefName, on: boolean) => void;
 }
 
-export type PrefName = "rounded" | "tray" | "autostart" | "autoUpdate" | "cornerFill";
+export type PrefName = "rounded" | "tray" | "autostart" | "autoUpdate";
 
 type State = Omit<AppPrefs, "available" | "message" | "set">;
 
@@ -49,7 +47,6 @@ export function useAppPrefs(): AppPrefs {
     tray: state?.tray ?? true,
     autostart: state?.autostart ?? false,
     autoUpdate: state?.autoUpdate ?? false,
-    cornerFill: state?.cornerFill ?? false,
     version: state?.version ?? "",
     message,
     set,
