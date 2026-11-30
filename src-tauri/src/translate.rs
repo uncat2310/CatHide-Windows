@@ -146,37 +146,161 @@ fn thinking_fields(url: &str, on: bool) -> serde_json::Value {
     }
 }
 
-/// OCR lines as text, lines on lines of their own, in reading order. Words get a space between
-/// them only when both sides are Latin script / digits (Windows OCR splits Chinese into single
-/// characters), and pieces of one number ("1" "88") are joined back together.
-pub fn text_of(lines: &[crate::detect::Line]) -> String {
-    let mut out: Vec<(f32, f32, String)> = Vec::new();
-    for line in lines {
-        let mut s = String::new();
-        let mut prev: Option<&crate::detect::Word> = None;
-        for w in &line.words {
-            let latin = s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b));
-            // Pieces of one number sit close together (a "1" has a narrow box, so up to ~0.4 of
-            // the digit height); a real space between numbers is wider. Words always get one.
-            let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
-            let split_number = prev.is_some_and(|p| digits(&p.text) && digits(&w.text) && w.rect.x - (p.rect.x + p.rect.w) < p.rect.h.max(w.rect.h) * 0.42);
-            let space = match w.space_before {
-                Some(known) => known && !s.is_empty(),
-                None => latin && !split_number,
-            };
-            if space {
-                s.push(' ');
-            }
-            s.push_str(&w.text);
-            prev = Some(w);
-        }
-        let first = &line.words[0].rect;
-        // Big images are read in overlapping tiles: skip a line already read from the overlap.
-        if !s.is_empty() && !out.iter().any(|(x, y, t)| *t == s && (x - first.x).abs() < 8.0 && (y - first.y).abs() < 8.0) {
-            out.push((first.x, first.y, s));
+struct Row<'a> {
+    rect: crate::detect::Rect,
+    segs: Vec<(crate::detect::Rect, &'a [crate::detect::Word])>,
+}
+
+fn rect_of(words: &[crate::detect::Word]) -> crate::detect::Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for w in words {
+        x0 = x0.min(w.rect.x);
+        y0 = y0.min(w.rect.y);
+        x1 = x1.max(w.rect.x + w.rect.w);
+        y1 = y1.max(w.rect.y + w.rect.h);
+    }
+    crate::detect::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Pieces of text on one row put together: pieces at the same height form a band; a band splits
+/// where a wide gap leaves room for another column.
+fn rows_of(lines: &[crate::detect::Line]) -> Vec<Row<'_>> {
+    use crate::detect::{Rect, Word};
+    let mut segs: Vec<(Rect, &[Word])> = lines.iter().filter(|l| !l.words.is_empty()).map(|l| (rect_of(&l.words), l.words.as_slice())).collect();
+    segs.sort_by(|a, b| (a.0.y + a.0.h / 2.0).total_cmp(&(b.0.y + b.0.h / 2.0)));
+    // A piece joins a band when its middle lies within the band's first piece and that piece's
+    // middle within it: bands don't creep down a page of closely spaced lines.
+    let mut bands: Vec<(Rect, Vec<(Rect, &[Word])>)> = Vec::new();
+    for (r, words) in segs {
+        let inside = |m: f32, o: &Rect| m > o.y && m < o.y + o.h;
+        match bands.iter_mut().find(|(seed, _)| inside(r.y + r.h / 2.0, seed) && inside(seed.y + seed.h / 2.0, &r)) {
+            Some(band) => band.1.push((r, words)),
+            None => bands.push((r, vec![(r, words)])),
         }
     }
-    out.into_iter().map(|(_, _, s)| s).collect::<Vec<_>>().join("\n")
+    let mut rows: Vec<Row> = Vec::new();
+    for (_, mut pieces) in bands {
+        pieces.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        // Only pieces of this band join one another.
+        let first = rows.len();
+        for (r, words) in pieces {
+            let near = rows.len() > first
+                && rows.last().is_some_and(|row: &Row| {
+                    let o = row.rect;
+                    r.x - (o.x + o.w) < 3.0 * r.h.min(o.h)
+                });
+            if near {
+                let row = rows.last_mut().unwrap();
+                let o = row.rect;
+                let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
+                row.rect = Rect { x: x0, y: y0, w: (o.x + o.w).max(r.x + r.w) - x0, h: (o.y + o.h).max(r.y + r.h) - y0 };
+                row.segs.push((r, words));
+            } else {
+                rows.push(Row { rect: r, segs: vec![(r, words)] });
+            }
+        }
+    }
+    rows
+}
+
+/// Where the rows of text are (for reading each one again whole).
+pub fn row_rects(lines: &[crate::detect::Line]) -> Vec<crate::detect::Rect> {
+    rows_of(lines).iter().map(|r| r.rect).collect()
+}
+
+/// OCR lines as readable text, in reading order:
+/// - pieces of one row (PaddleOCR splits rows at gaps, and big pictures are read in overlapping
+///   tiles) are put back together, without the characters both pieces read;
+/// - words get a space between them only where there is one: PaddleOCR reports the spaces it
+///   read; for Windows OCR's words, only between Latin script / digits, except pieces of one
+///   number ("1" "88" → "188");
+/// - rows that wrap one paragraph (the row nearly full, no full stop at its end, the next row
+///   right below) are joined back into it, so a translation keeps whole sentences.
+pub fn text_of(lines: &[crate::detect::Line]) -> String {
+    use crate::detect::{Rect, Word};
+    let mut rows = rows_of(lines);
+
+    // 2. Each row's text.
+    let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+    let row_text = |row: &mut Row| -> String {
+        row.segs.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        let mut s = String::new();
+        let mut prev: Option<&Word> = None;
+        let mut edge = f32::MIN;
+        for (seg_i, (_, words)) in row.segs.iter().enumerate() {
+            for (i, w) in words.iter().enumerate() {
+                let centre = w.rect.x + w.rect.w / 2.0;
+                // Read twice where two pieces overlap: keep the first reading.
+                if centre < edge {
+                    continue;
+                }
+                let latin = s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b));
+                let gap = prev.map(|p| w.rect.x - (p.rect.x + p.rect.w)).unwrap_or(0.0);
+                let height = prev.map(|p| p.rect.h.max(w.rect.h)).unwrap_or(w.rect.h);
+                let space = match w.space_before {
+                    // Within a piece PaddleOCR knows; across pieces, look at the gap.
+                    Some(known) if !(i == 0 && seg_i > 0) => known,
+                    _ if s.is_empty() => false,
+                    _ => latin && !(prev.is_some_and(|p| digits(&p.text)) && digits(&w.text) && gap < height * 0.42) && (w.space_before.is_none() || gap > height * 0.25),
+                };
+                if space && !s.is_empty() && !s.ends_with(' ') {
+                    s.push(' ');
+                }
+                s.push_str(&w.text);
+                edge = edge.max(w.rect.x + w.rect.w - w.rect.w * 0.3);
+                prev = Some(w);
+            }
+        }
+        s
+    };
+    let texts: Vec<(Rect, String)> = rows.iter_mut().map(|row| (row.rect, row_text(row))).filter(|(_, t)| !t.is_empty()).collect();
+
+    // 3. Columns: a row joins the column right above it when they overlap sideways and sit close
+    //    (a chat's contact list and its messages, a page's two columns stay apart).
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by(|&a, &b| texts[a].0.y.total_cmp(&texts[b].0.y));
+    let mut columns: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        let r = texts[i].0;
+        let column = columns.iter_mut().filter(|c| {
+            let o = texts[*c.last().unwrap()].0;
+            let overlap = (r.x + r.w).min(o.x + o.w) - r.x.max(o.x);
+            overlap > 0.0 && r.y - (o.y + o.h) < 3.5 * r.h.max(o.h)
+        }).last();
+        match column {
+            Some(c) => c.push(i),
+            None => columns.push(vec![i]),
+        }
+    }
+    // Columns side by side read left to right; otherwise top to bottom.
+    columns.sort_by(|a, b| texts[a[0]].0.y.total_cmp(&texts[b[0]].0.y));
+
+    // 4. Paragraphs within a column: a wrapped row continues on the next.
+    let mut out = String::new();
+    for column in &columns {
+        let widest = column.iter().map(|&i| texts[i].0.w).fold(0.0f32, f32::max);
+        for (k, &i) in column.iter().enumerate() {
+            let (r, t) = &texts[i];
+            if k > 0 {
+                let (p, pt) = &texts[column[k - 1]];
+                let ends = pt.trim_end().chars().last().is_some_and(|c| ".!?。！？:：;；…".contains(c));
+                let gap = r.y - (p.y + p.h);
+                let wraps = p.w >= 0.72 * widest && !ends && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h;
+                if wraps {
+                    let latin = pt.chars().last().is_some_and(|a| !is_cjk(a)) && t.chars().next().is_some_and(|b| !is_cjk(b));
+                    if latin {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push('\n');
+                }
+            } else if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(t);
+        }
+    }
+    out
 }
 
 /// Translates `text` with the configured service. Call from a thread of its own (WinRT waits).

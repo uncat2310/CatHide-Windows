@@ -183,6 +183,29 @@ pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec
     recognize_boxes(engine, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))
 }
 
+/// Reads the given upright rectangles, each as one line (no detection): used to read a whole
+/// row again after detection split it into overlapping pieces.
+pub fn recognize_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect]) -> Result<Vec<Line>, String> {
+    let mut guard = ENGINE.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(load(dir)?);
+    }
+    let engine = guard.as_mut().unwrap();
+    let img = Image::from_bgra(bgra, width as usize, height as usize);
+    let (w, h) = (width as f32, height as f32);
+    let boxes: Vec<TextBox> = rects
+        .iter()
+        .map(|r| {
+            // A little room around the row, as detection leaves.
+            let (px, py) = (r.h * 0.3, r.h * 0.15);
+            let (x0, y0) = ((r.x - px).max(0.0), (r.y - py).max(0.0));
+            let (x1, y1) = ((r.x + r.w + px).min(w), (r.y + r.h + py).min(h));
+            TextBox { o: (x0, y0), ax: (1.0, 0.0), ay: (0.0, 1.0), len_x: (x1 - x0).max(1.0), len_y: (y1 - y0).max(1.0) }
+        })
+        .collect();
+    recognize_boxes(engine, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Image helpers (3-channel BGR, u8)
 
