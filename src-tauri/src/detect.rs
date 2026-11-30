@@ -15,6 +15,10 @@ pub struct Rect {
 pub struct Word {
     pub text: String,
     pub rect: Rect,
+    /// Whether a space comes before this word, when the reader knows (PaddleOCR reads single
+    /// characters and the spaces between them); None for Windows OCR's whole words.
+    #[serde(skip)]
+    pub space_before: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -282,6 +286,7 @@ mod ocr {
                         out.push(Word {
                             text: w.Text()?.to_string(),
                             rect: Rect { x: r.X + tx as f32, y: r.Y + ty as f32, w: r.Width, h: r.Height },
+                            space_before: None,
                         });
                     }
                     if !out.is_empty() {
