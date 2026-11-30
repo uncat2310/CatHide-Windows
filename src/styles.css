@@ -713,23 +713,51 @@ button:disabled { cursor: default; }
 .tr-choice b { font-size: 12.5px; }
 .tr-choice small { grid-column: 2; margin-top: 2px; }
 .tr-fields { display: grid; gap: 8px; }
-.tr-fields label { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-65); }
+.tr-fields label, .tr-fields .tr-row { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-65); }
 .tr-fields input {
   height: 28px; padding: 0 9px; border: 1px solid var(--fg-16); border-radius: 7px; background: var(--fg-08); color: var(--fg);
   font: inherit; font-size: 12.5px; outline: none;
 }
 .tr-fields input:focus { border-color: var(--accent); }
 .switch-row small.ok { color: #34c759; }
-.tr-fields select {
-  height: 28px; padding: 0 6px; border: 1px solid var(--fg-16); border-radius: 7px; background: var(--fg-08); color: var(--fg);
-  font: inherit; font-size: 12.5px; outline: none;
-}
-.tr-fields select option { background: var(--surface); color: var(--fg); }
 .tr-model { display: flex; gap: 6px; min-width: 0; }
-.tr-model input { flex: 1; min-width: 0; }
+.tr-model .combo { flex: 1; min-width: 0; }
+
+/* Drop-down list in the settings' style (Combo.tsx) */
+.combo { position: relative; display: flex; min-width: 0; }
+.combo input, .combo .combo-face {
+  flex: 1; min-width: 0; height: 28px; padding: 0 30px 0 9px; border: 1px solid var(--fg-16); border-radius: 7px;
+  background: var(--fg-08); color: var(--fg); font: inherit; font-size: 12.5px; text-align: left; outline: none; cursor: default;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.combo .combo-face:hover, .combo input:hover { border-color: var(--fg-30); }
+.combo.open input, .combo.open .combo-face, .combo input:focus, .combo .combo-face:focus-visible { border-color: var(--accent); }
+.combo-arrow {
+  position: absolute; right: 1px; top: 1px; bottom: 1px; width: 28px; border: 0; border-radius: 0 6px 6px 0; background: transparent;
+  color: var(--fg-65); display: grid; place-items: center; cursor: default; transition: transform 0.15s;
+}
+.combo.open .combo-arrow { transform: rotate(180deg); }
+.combo-list {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30; margin: 0; padding: 4px; list-style: none;
+  max-height: 232px; overflow: auto; border-radius: 9px; background: var(--surface); border: 1px solid var(--fg-16);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); animation: toast-in 0.12s ease-out;
+}
+.combo-list li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 28px; padding: 0 9px; border-radius: 6px;
+  font-size: 12.5px; color: var(--fg); cursor: default; white-space: nowrap;
+}
+.combo-list li span { overflow: hidden; text-overflow: ellipsis; }
+.combo-list li.active { background: var(--fg-08); }
+.combo-list li.on { color: var(--accent); font-weight: 600; }
+.combo-list li.combo-empty { height: auto; padding: 8px 9px; white-space: normal; color: var(--fg-65); line-height: 1.45; }
 .tr-fields label.tr-switch { grid-template-columns: 1fr auto; padding-top: 2px; }
 .tr-fields label.tr-switch > span { font-size: 12.5px; color: var(--fg); }
 .tr-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--fg-08); flex: none; }
 .tr-seg button { height: 26px; padding: 0 11px; border: 0; border-radius: 6px; background: transparent; color: var(--fg-78); font: inherit; font-size: 12.5px; cursor: default; }
 .tr-seg button.on { background: var(--accent); color: #fff; }
+.combo-list::-webkit-scrollbar { width: 10px; }
+.combo-list::-webkit-scrollbar-button { display: none; height: 0; }
+.combo-list::-webkit-scrollbar-track { background: transparent; }
+.combo-list::-webkit-scrollbar-thumb { background: var(--fg-16); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
+.combo-list::-webkit-scrollbar-thumb:hover { background-color: var(--fg-30); }
 

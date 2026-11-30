@@ -78,7 +78,8 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
         return;
       }
       if (!recording) {
-        if (e.key === "Escape") onClose();
+        // An open drop-down takes Esc for itself (Combo).
+        if (e.key === "Escape" && !document.querySelector(".combo.open")) onClose();
         return;
       }
       e.preventDefault();

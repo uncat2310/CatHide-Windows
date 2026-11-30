@@ -177,6 +177,12 @@ pub fn text_of(lines: &[crate::detect::Line]) -> String {
 
 /// Translates `text` with the configured service. Call from a thread of its own (WinRT waits).
 pub fn translate(text: &str) -> Result<Translated, String> {
+    translate_streaming(text, &|_| {})
+}
+
+/// Like `translate`, calling `partial` with the translation so far as it streams in, so the panel
+/// can show the first sentence long before a large model has finished.
+pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Translated, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("没有识别到文字".into());
@@ -195,7 +201,7 @@ pub fn translate(text: &str) -> Result<Translated, String> {
     let mut body = if custom {
         serde_json::json!({
             "model": model,
-            "stream": false,
+            "stream": true,
             "messages": [
                 { "role": "system", "content": format!("你是专业翻译。把用户发来的文本翻译成{target}，保留原有换行，只输出译文，不要解释，不要加引号。") },
                 { "role": "user", "content": text },
@@ -207,6 +213,7 @@ pub fn translate(text: &str) -> Result<Translated, String> {
             "model": model,
             "temperature": 0,
             "max_tokens": 2048,
+            "stream": true,
             "enable_thinking": false,
             "messages": [{ "role": "user", "content": format!("请将以下文本翻译为{target}，直接输出翻译结果，不要进行任何解释。\n\n{text}") }],
         })
@@ -223,9 +230,17 @@ pub fn translate(text: &str) -> Result<Translated, String> {
             with[k] = v.clone();
         }
     }
-    let json = match post_json(&url, &with, key.as_deref(), timeout) {
+    // Shows the text so far, minus a reasoning model's <think>…</think> preamble.
+    let show = |so_far: &str| {
+        let t = so_far.trim_start();
+        let visible = if t.starts_with("<think>") { t.find("</think>").map(|e| &t[e + "</think>".len()..]) } else { Some(t) };
+        if let Some(v) = visible.map(str::trim_start).filter(|v| !v.is_empty()) {
+            partial(v);
+        }
+    };
+    let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)) {
         // A service that doesn't know the thinking switch: once more without it.
-        Err(Failure::Status(400, _)) if thinking.is_some() => post_json(&url, &body, key.as_deref(), timeout),
+        Err(Failure::Status(400, _)) if thinking.is_some() => request("POST", &url, Some(&body), key.as_deref(), timeout, Some(&show)),
         r => r,
     }
     .map_err(|f| f.message(timeout))?;
@@ -250,7 +265,7 @@ pub fn translate(text: &str) -> Result<Translated, String> {
 pub fn models(base_url: &str) -> Result<Vec<String>, String> {
     let url = endpoint(base_url, "models")?;
     let key = load_key().filter(|k| !k.is_empty());
-    let json = request("GET", &url, None, key.as_deref(), TIMEOUT).map_err(|f| f.message(TIMEOUT))?;
+    let json = request("GET", &url, None, key.as_deref(), TIMEOUT, None).map_err(|f| f.message(TIMEOUT))?;
     let mut ids: Vec<String> = json["data"].as_array().or(json["models"].as_array()).map(|a| a.iter().filter_map(|m| m["id"].as_str().or(m["name"].as_str()).map(String::from)).collect()).unwrap_or_default();
     ids.sort();
     ids.dedup();
@@ -284,20 +299,48 @@ impl Failure {
     }
 }
 
-fn post_json(url: &str, body: &serde_json::Value, key: Option<&str>, timeout: Duration) -> Result<serde_json::Value, Failure> {
-    request("POST", url, Some(body), key, timeout)
+/// One HTTP client for every request, so a second translation reuses the open connection
+/// instead of a fresh TLS handshake.
+fn client() -> Result<windows::Web::Http::HttpClient, windows::core::Error> {
+    static CLIENT: std::sync::OnceLock<windows::Web::Http::HttpClient> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = windows::Web::Http::HttpClient::new()?;
+    Ok(CLIENT.get_or_init(|| c).clone())
 }
 
-fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Option<&str>, timeout: Duration) -> Result<serde_json::Value, Failure> {
+/// Waits for a WinRT operation, giving up after `timeout` (HttpClient has no timeout of its own).
+fn wait<T: windows::core::RuntimeType + 'static, P: windows::core::RuntimeType + 'static>(op: &windows_future::IAsyncOperationWithProgress<T, P>, timeout: Duration) -> Result<T, Failure> {
+    use windows_future::AsyncStatus;
+    let net = |e: windows::core::Error| Failure::Net(e.message().to_string());
+    let start = Instant::now();
+    loop {
+        match op.Status().map_err(net)? {
+            AsyncStatus::Started if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(15)),
+            AsyncStatus::Started => {
+                let _ = op.Cancel();
+                return Err(Failure::Timeout);
+            }
+            _ => return op.GetResults().map_err(net),
+        }
+    }
+}
+
+/// Sends one request. With `partial`, a streamed ("text/event-stream") answer is read as it
+/// comes and `partial` gets the content so far; the result is then put together as if it had
+/// arrived whole. A plain JSON answer works either way.
+fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Option<&str>, timeout: Duration, partial: Option<&dyn Fn(&str)>) -> Result<serde_json::Value, Failure> {
     use windows::core::HSTRING;
     use windows::Foundation::Uri;
+    use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
     use windows::Web::Http::Headers::HttpCredentialsHeaderValue;
-    use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage, HttpStringContent};
+    use windows::Web::Http::{HttpCompletionOption, HttpMethod, HttpRequestMessage, HttpStringContent};
     let net = |e: windows::core::Error| Failure::Net(e.message().to_string());
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
-    let client = HttpClient::new().map_err(net)?;
+    let client = client().map_err(net)?;
     let verb = if method == "GET" { HttpMethod::Get() } else { HttpMethod::Post() }.map_err(net)?;
     let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|_| Failure::Net("接口地址格式不对".into()))?;
     let req = HttpRequestMessage::Create(&verb, &uri).map_err(net)?;
@@ -312,23 +355,58 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
         let key = key.trim().trim_start_matches("Bearer ").trim();
         headers.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&HSTRING::from("Bearer"), &HSTRING::from(key)).map_err(net)?).map_err(net)?;
     }
-    // WinRT's HttpClient has no timeout of its own: poll, and give up after `timeout`.
-    let op = client.SendRequestAsync(&req).map_err(net)?;
-    let start = Instant::now();
+    // Headers first: the body may be a stream that takes a while.
+    let resp = wait(&client.SendRequestWithOptionAsync(&req, HttpCompletionOption::ResponseHeadersRead).map_err(net)?, timeout)?;
+    let status = resp.StatusCode().map_err(net)?.0 as u16;
+    let input = wait(&resp.Content().map_err(net)?.ReadAsInputStreamAsync().map_err(net)?, timeout)?;
+    let mut bytes = Vec::new();
+    let mut pending = String::new(); // a stream's unfinished line
+    let mut content = String::new();
+    let mut streamed = false;
+    let mut last_partial = Instant::now();
     loop {
-        use windows_future::AsyncStatus;
-        match op.Status().map_err(net)? {
-            AsyncStatus::Started if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(40)),
-            AsyncStatus::Started => {
-                let _ = op.Cancel();
-                return Err(Failure::Timeout);
+        let buf = Buffer::Create(16 * 1024).map_err(net)?;
+        let got = wait(&input.ReadAsync(&buf, 16 * 1024, InputStreamOptions::Partial).map_err(net)?, timeout)?;
+        let n = got.Length().map_err(net)? as usize;
+        if n == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; n];
+        DataReader::FromBuffer(&got).map_err(net)?.ReadBytes(&mut chunk).map_err(net)?;
+        bytes.extend_from_slice(&chunk);
+        // Server-sent events: "data: {json}" lines, then "data: [DONE]".
+        if (200..300).contains(&status) && (streamed || bytes.starts_with(b"data:") || bytes.starts_with(b": ") || bytes.starts_with(b"event:")) {
+            streamed = true;
+            pending.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(end) = pending.find('\n') {
+                let line = pending[..end].trim().to_string();
+                pending.drain(..=end);
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+                if data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                    if let Some(msg) = v["error"]["message"].as_str() {
+                        return Err(Failure::Status(500, msg.to_string()));
+                    }
+                    if let Some(d) = v["choices"][0]["delta"]["content"].as_str() {
+                        content.push_str(d);
+                    }
+                }
             }
-            _ => break,
+            if let Some(p) = partial {
+                // A few updates a second are plenty for the panel.
+                if last_partial.elapsed() > Duration::from_millis(80) && !content.is_empty() {
+                    last_partial = Instant::now();
+                    p(&content);
+                }
+            }
         }
     }
-    let resp = op.GetResults().map_err(net)?;
-    let status = resp.StatusCode().map_err(net)?.0 as u16;
-    let raw = resp.Content().map_err(net)?.ReadAsStringAsync().map_err(net)?.join().map_err(net)?.to_string();
+    if streamed {
+        return Ok(serde_json::json!({ "choices": [{ "message": { "content": content } }] }));
+    }
+    let raw = String::from_utf8_lossy(&bytes).to_string();
     if !(200..300).contains(&status) {
         let v = serde_json::from_str::<serde_json::Value>(&raw).ok();
         let msg = v

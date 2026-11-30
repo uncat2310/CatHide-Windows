@@ -634,6 +634,11 @@ export default function App() {
       if (!item?.tex || !c) return;
       const job = ++translateJob.current;
       setTranslateView({ kind: "busy", title: ocr ? "正在识别文字…" : "正在识别并翻译…", ocr });
+      // The translation streams in: show it as it comes.
+      const { listen } = await import("@tauri-apps/api/event");
+      const off = await listen<{ original: string; text: string }>("translate-partial", (e) => {
+        if (job === translateJob.current) setTranslateView((v) => (v && v.kind !== "done" && v.kind !== "error" ? { kind: "partial", original: e.payload.original, text: e.payload.text } : v));
+      });
       try {
         const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture });
         const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
@@ -641,6 +646,8 @@ export default function App() {
         if (job === translateJob.current) setTranslateView({ kind: "done", result, ocr });
       } catch (err) {
         if (job === translateJob.current) setTranslateView({ kind: "error", message: err instanceof Error ? err.message : String(err), ocr });
+      } finally {
+        off();
       }
     },
     [item],
