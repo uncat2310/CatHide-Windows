@@ -1068,15 +1068,13 @@ struct Prefs {
     tray: bool,
     /// 自动检查更新 (off unless the user turns it on).
     auto_update: bool,
-    /// Rounded corners filled with the screenshot's edge colour instead of transparent.
-    corner_fill: bool,
     /// When updates were last checked (Unix seconds).
     last_check: u64,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { rounded: true, tray: true, auto_update: false, corner_fill: false, last_check: 0 }
+        Prefs { rounded: true, tray: true, auto_update: false, last_check: 0 }
     }
 }
 
@@ -1101,8 +1099,6 @@ impl Prefs {
     fn apply(&self, app: &AppHandle) {
         #[cfg(windows)]
         snip::set_rounded(self.rounded);
-        #[cfg(windows)]
-        snip::set_corner_fill(self.corner_fill);
         if let Some(tray) = app.tray_by_id("main") {
             let _ = tray.set_visible(self.tray);
         }
@@ -1146,8 +1142,6 @@ struct PrefsState {
     autostart: bool,
     #[serde(rename = "autoUpdate")]
     auto_update: bool,
-    #[serde(rename = "cornerFill")]
-    corner_fill: bool,
     version: String,
 }
 
@@ -1160,7 +1154,7 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     let version = update::current();
     #[cfg(not(windows))]
     let version = env!("CARGO_PKG_VERSION").to_string();
-    PrefsState { rounded: p.rounded, tray: p.tray, autostart, auto_update: p.auto_update, corner_fill: p.corner_fill, version }
+    PrefsState { rounded: p.rounded, tray: p.tray, autostart, auto_update: p.auto_update, version }
 }
 
 #[tauri::command]
@@ -1176,7 +1170,6 @@ fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, St
         "rounded" => p.rounded = on,
         "tray" => p.tray = on,
         "autoUpdate" => p.auto_update = on,
-        "cornerFill" => p.corner_fill = on,
         #[cfg(windows)]
         "autostart" => autostart::set(on)?,
         _ => return Err("未知的设置".into()),

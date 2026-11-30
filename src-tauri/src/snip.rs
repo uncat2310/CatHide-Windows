@@ -45,7 +45,8 @@ pub struct Shot {
     pub marks: Vec<PixelMark>,
     /// 精修 with 圆角 on: corner radius in pixels for the editor to show and export (0 = square).
     pub radius: f32,
-    /// With 圆角外填充: the colour the editor fills the corners with on export.
+    /// The screenshot's edge colour: the editor fills the rounded corners with it when copying
+    /// (and for JPEG), where transparency would turn white in chat apps.
     pub fill: Option<[u8; 3]>,
 }
 
@@ -63,15 +64,6 @@ static ROUNDED: AtomicBool = AtomicBool::new(true);
 
 pub fn set_rounded(on: bool) {
     ROUNDED.store(on, Ordering::Relaxed);
-}
-
-/// Instead of transparent, the rounded corners are filled with the screenshot's own edge colour:
-/// chat apps such as Telegram turn transparency white (they send photos as JPEG) and round
-/// pictures themselves, so a filled corner just disappears there.
-static CORNER_FILL: AtomicBool = AtomicBool::new(false);
-
-pub fn set_corner_fill(on: bool) {
-    CORNER_FILL.store(on, Ordering::Relaxed);
 }
 
 /// Average colour of a picture's outermost pixels (RGBA in, RGB out).
@@ -1186,9 +1178,13 @@ impl Overlay {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
         let rounded = ROUNDED.load(Ordering::Relaxed);
-        let fill = (rounded && CORNER_FILL.load(Ordering::Relaxed)).then(|| edge_colour(&rgba, w as usize, h as usize));
+        // Copied pictures get their corners filled with the screenshot's own edge colour, not
+        // made transparent: chat apps such as Telegram and WeChat turn transparency white when
+        // they send a photo (and round pictures themselves), so a filled corner looks right in
+        // every app. Saved files keep the transparent rounded corners.
+        let fill = rounded.then(|| edge_colour(&rgba, w as usize, h as usize));
         if !edit && rounded {
-            round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale), fill);
+            round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale), if action == Action::Copy { fill } else { None });
         }
         let s = self.scale;
         let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];

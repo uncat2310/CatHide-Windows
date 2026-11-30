@@ -155,18 +155,9 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               <label className="switch-row">
                 <span>
                   截图带圆角
-                  <small>复制、保存和送进这里精修的截图四角变圆（圆角外透明），像 macOS 的窗口截图。导出为 JPEG 时圆角外是白色。</small>
+                  <small>截图四角变圆，像 macOS 的窗口截图。保存的 PNG 圆角外透明；复制时圆角外用截图边缘的颜色填满，粘贴到 Telegram、微信也不会有白边。</small>
                 </span>
                 <input type="checkbox" role="switch" checked={prefs.rounded} onChange={(e) => prefs.set("rounded", e.target.checked)} />
-              </label>
-            )}
-            {prefs.available && prefs.rounded && (
-              <label className="switch-row">
-                <span>
-                  圆角外填充背景色
-                  <small>Telegram、微信等聊天软件发图时会把透明部分变成白色。打开后圆角外改用截图边缘的颜色填充，发过去不会有白边（这些软件本身会给图片加圆角）。</small>
-                </span>
-                <input type="checkbox" role="switch" checked={prefs.cornerFill} onChange={(e) => prefs.set("cornerFill", e.target.checked)} />
               </label>
             )}
           </section>

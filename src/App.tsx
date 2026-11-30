@@ -751,7 +751,8 @@ export default function App() {
     const c = compositor.current;
     if (!item || !c) return;
     try {
-      const bytes = await withTex(item, (q) => renderAndEncode(c, q, "png"));
+      // Opaque: transparent rounded corners would turn white when pasted into chat apps.
+      const bytes = await withTex(item, (q) => renderAndEncode(c, q, "png", null, true));
       await navigator.clipboard.write([new ClipboardItem({ "image/png": new Blob([bytes as BlobPart], { type: "image/png" }) })]);
       say("已复制打码结果");
     } catch (err) {
@@ -1291,7 +1292,7 @@ export default function App() {
             )}
             {compressOpen && item && (
               <SmartCompressDialog
-                render={() => withTex(item, async (q) => renderOutput(compositor.current!, q))}
+                render={() => withTex(item, async (q) => renderOutput(compositor.current!, q, false, true))}
                 onClose={() => setCompressOpen(false)}
                 onCopy={(r) => void copyCompressed(r)}
                 onSave={(r) => void saveCompressed(r)}
