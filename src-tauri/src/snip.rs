@@ -580,17 +580,17 @@ enum Item {
 /// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
 const SLOTS: [Option<(Item, u16, &str)>; 14] = [
-    Some((Item::Tool(Tool::Pen), 0xE70F, "画笔 (P)")),
-    Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 (A)：拖动画出；或点两下定起点和终点，右键确认")),
-    Some((Item::Tool(Tool::Blur), 0xEB42, "模糊 (B)")),
-    Some((Item::Tool(Tool::Eraser), 0xE75C, "橡皮擦 (X)：擦掉划过的画笔、箭头和模糊")),
+    Some((Item::Tool(Tool::Pen), 0xE70F, "画笔")),
+    Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头：拖动画出，或点两下定起点和终点后右键确认")),
+    Some((Item::Tool(Tool::Blur), 0xEB42, "模糊")),
+    Some((Item::Tool(Tool::Eraser), 0xE75C, "橡皮擦")),
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
-    Some((Item::Ocr, 0xE8C1, "识别文字 (O)：读出选区里的文字，可以复制")),
-    Some((Item::Translate, 0xF2B7, "翻译 (T)：识别选区里的文字并翻译")),
+    Some((Item::Ocr, 0xE8C1, "识别文字 (O)")),
+    Some((Item::Translate, 0xF2B7, "翻译 (T)")),
     Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
-    Some((Item::Edit, 0xE9E9, "精修 (E)：在猫猫藏藏里继续打码、自动识别；标注仍可修改")),
+    Some((Item::Edit, 0xE9E9, "精修 (E)：送进猫猫藏藏继续打码")),
     None,
     Some((Item::Cancel, 0xE711, "取消 (Esc)")),
     Some((Item::Copy, 0xE8FB, "复制到剪贴板 (Enter 或双击)")),
@@ -1844,11 +1844,6 @@ impl Overlay {
         } else if self.sel.is_some() {
             match letter {
                 'e' => self.perform(Action::Edit),
-                'p' => self.toggle(Tool::Pen),
-                'a' => self.toggle(Tool::Arrow),
-                // B for 模糊 (M still works, as the Mac's 马赛克 key).
-                'b' | 'm' => self.toggle(Tool::Blur),
-                'x' => self.toggle(Tool::Eraser),
                 'o' => self.start_reading(false),
                 't' => self.start_reading(true),
                 _ => {}

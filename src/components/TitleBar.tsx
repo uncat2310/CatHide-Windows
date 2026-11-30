@@ -170,7 +170,7 @@ function SettingsButton(p: Props) {
 
 function BackButton(p: Props) {
   return (
-    <button className="tbtn" onClick={p.onBack} data-tip={`关闭全部文件并返回主界面 (${p.sc("closeToHome")})`} aria-label="返回">
+    <button className="tbtn" onClick={p.onBack} data-tip="关闭全部文件并返回主界面" aria-label="返回">
       <ChevronLeft {...ICON} strokeWidth={2} />
     </button>
   );
@@ -214,7 +214,6 @@ function ExportButton(p: Props) {
                   <b>批量导出…</b>
                   <small>{p.batchCount ? `已修改的 ${p.batchCount} 个文件一次导出` : "还没有修改过的文件"}</small>
                 </span>
-                <kbd>{p.sc("batchExport")}</kbd>
               </button>
             )}
             <span className="mi-sep" />
@@ -224,7 +223,6 @@ function ExportButton(p: Props) {
                 <b>智能压缩…</b>
                 <small>自动选格式和质量，复制或保存更小的图</small>
               </span>
-              <kbd>{p.sc("smartCompress")}</kbd>
             </button>
           </div>
         </Menu>
@@ -242,11 +240,11 @@ function EditButtons(p: Props & { grouped?: boolean }) {
       <button className="tbtn" onClick={p.onRedo} disabled={!p.canRedo} data-tip={`重做 (${p.sc("redo")})`} aria-label="重做">
         <Redo2 {...ICON} />
       </button>
-      <button className="tbtn" onClick={p.onClear} disabled={!p.canUndo} data-tip={`清空所有打码 (${p.sc("clearAll")})`} aria-label="清空">
+      <button className="tbtn" onClick={p.onClear} disabled={!p.canUndo} data-tip="清空所有打码" aria-label="清空">
         <RotateCcw {...ICON} />
       </button>
       {p.grouped && <span className="cap-gap" aria-hidden="true" />}
-      <button className={p.cropActive ? "tbtn strong active" : "tbtn strong"} onClick={p.onCrop} data-tip={`裁剪与旋转 (${p.sc("toggleCrop")})`} aria-label="裁剪" aria-pressed={p.cropActive}>
+      <button className={p.cropActive ? "tbtn strong active" : "tbtn strong"} onClick={p.onCrop} data-tip="裁剪与旋转" aria-label="裁剪" aria-pressed={p.cropActive}>
         <Crop {...ICON} />
       </button>
       <button
