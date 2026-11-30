@@ -39,8 +39,8 @@ const GAP = 8;
 const ARROW = 30;
 
 /**
- * Glass thumbnail Dock from the web prototype: hover magnifies in an arch (the glass widens with
- * it), the name shows above the hovered tile, press-and-drag sideways switches images. Longer
+ * Glass thumbnail Dock as in the Mac app: hover magnifies in an arch, press-and-drag sideways
+ * switches images. Longer
  * lists show one window of tiles at a time, with arrows; the window follows the current tile.
  */
 export function Filmstrip(p: Props) {
@@ -73,7 +73,6 @@ function Dock(p: Props) {
   const engine = useEngine();
   const strip = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLDivElement>(null);
-  const tip = useRef<HTMLDivElement>(null);
   const ctl = useRef<DockController | null>(null);
   const select = useRef(p.onSelect);
   select.current = p.onSelect;
@@ -82,7 +81,7 @@ function Dock(p: Props) {
   useEffect(() => ctl.current?.setFrozen(!!ctx), [ctx]);
 
   useEffect(() => {
-    const c = new DockController(engine, area.current!, strip.current!, tip.current, (i) => select.current(i));
+    const c = new DockController(engine, area.current!, strip.current!, (i) => select.current(i));
     ctl.current = c;
     return () => c.destroy();
   }, [engine]);
@@ -111,12 +110,11 @@ function Dock(p: Props) {
     if (missing.length) need(missing);
   });
 
-  const extraWidth = useCallback(() => ctl.current?.extraWidth ?? 0, []);
   const ctxTile = ctx ? p.tiles[ctx.i] : null;
 
   return (
     <>
-      <Glass className="dock pop" radius={22} frost={0.12} extraWidth={extraWidth}>
+      <Glass className="dock pop" radius={22} frost={0.12}>
         <div className="dock-row" ref={area}>
           {paged && (
             <button className="dock-arrow" onClick={() => setStart(Math.max(0, first - size + 1))} disabled={first === 0} aria-label="向前翻" data-tip="向前翻">
@@ -133,7 +131,6 @@ function Dock(p: Props) {
                   className={["th", t.page && "page", i === p.current && "on", t.exported ? "exported" : t.edited && "edited"].filter(Boolean).join(" ")}
                   data-dock-item
                   data-index={i}
-                  data-label={t.page ? `${t.label} · 第 ${t.page} 页` : t.label}
                   style={t.thumb ? { backgroundImage: `url(${t.thumb})` } : undefined}
                   role="option"
                   aria-selected={i === p.current}
@@ -163,7 +160,6 @@ function Dock(p: Props) {
           )}
         </div>
       </Glass>
-      <div className="dock-tip" ref={tip} aria-hidden="true" />
       {ctx && ctxTile && (
         <ContextMenu x={ctx.x} y={ctx.y} onClose={closeCtx}>
           <button
