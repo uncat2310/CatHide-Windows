@@ -65,7 +65,16 @@ pub fn detect(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path:
 /// main reader got wrong there.
 #[cfg(windows)]
 pub fn read_text(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path::Path>) -> String {
-    let read_by_paddle = enhanced.and_then(|dir| crate::paddle::recognize(dir, bgra, width, height).ok()).filter(|l| !l.is_empty());
+    // PaddleOCR's detection may split one row into overlapping pieces: find the rows, then read
+    // each row again whole, so words and the spaces between them come out right.
+    let read_by_paddle = enhanced
+        .and_then(|dir| {
+            let pieces = crate::paddle::recognize(dir, bgra, width, height).ok()?;
+            let rows = crate::translate::row_rects(&pieces);
+            let again = crate::paddle::recognize_rects(dir, bgra, width, height, &rows).ok();
+            again.filter(|l| !l.is_empty()).or(Some(pieces))
+        })
+        .filter(|l| !l.is_empty());
     let paddle = read_by_paddle.is_some();
     let mut lines = read_by_paddle.unwrap_or_else(|| ocr::recognize(bgra, width, height).0);
     // Scripts the main reader can't do: Korean always, Japanese when Windows OCR read it.
