@@ -1,6 +1,6 @@
 [package]
 name = "cathide"
-version = "2.3.4"
+version = "2.3.5"
 description = "猫猫藏藏 CatHide - Windows 版图片打码工具"
 edition = "2021"
 
@@ -21,6 +21,8 @@ serde_json = "1"
 # PNG encoding for screenshots (already part of Tauri's dependency tree).
 png = "0.18"
 rxing = { version = "0.8", default-features = false, features = ["encoding_rs"] }
+# OpenEXR (HDR) images: decoded here and shown as ordinary 8-bit pictures. No rayon thread pool.
+exr = { version = "1.74", default-features = false }
 
 # Windows' built-in OCR (Windows.Media.Ocr); same crate version Tauri already uses.
 [target.'cfg(windows)'.dependencies]
