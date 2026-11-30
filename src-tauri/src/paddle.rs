@@ -541,11 +541,16 @@ fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::
             // Each step covers width / steps input pixels; map to the box's x axis.
             let step_px = width as f32 / steps as f32 * (f.len_x / widths[k] as f32);
             let mut words = Vec::new();
+            // Spaces are characters of their own here: note them for the next character (text
+            // for 识别文字 / 翻译 keeps them), but give them no box.
+            let mut space = false;
             for (j, &(t, class, _)) in picked.iter().enumerate() {
                 let text = engine.chars.get(class).cloned().unwrap_or_default();
                 if text.trim().is_empty() {
+                    space = true;
                     continue;
                 }
+                let space_before = Some(std::mem::take(&mut space) && !words.is_empty());
                 let start = if j == 0 { (t as f32 - 0.5).max(0.0) } else { (picked[j - 1].0 + t) as f32 / 2.0 + 0.5 };
                 let end = picked.get(j + 1).map(|n| (t + n.0) as f32 / 2.0 + 0.5).unwrap_or(t as f32 + 1.5);
                 let (x0, x1) = ((start * step_px).max(0.0), (end * step_px).min(f.len_x));
@@ -558,7 +563,7 @@ fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::
                     r = r.max(p.0);
                     b = b.max(p.1);
                 }
-                words.push(Word { text, rect: Rect { x: l, y: t0, w: r - l, h: b - t0 } });
+                words.push(Word { text, rect: Rect { x: l, y: t0, w: r - l, h: b - t0 }, space_before });
             }
             if !words.is_empty() {
                 lines.push((i, Line { words }));

@@ -160,7 +160,11 @@ pub fn text_of(lines: &[crate::detect::Line]) -> String {
             // the digit height); a real space between numbers is wider. Words always get one.
             let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
             let split_number = prev.is_some_and(|p| digits(&p.text) && digits(&w.text) && w.rect.x - (p.rect.x + p.rect.w) < p.rect.h.max(w.rect.h) * 0.42);
-            if latin && !split_number {
+            let space = match w.space_before {
+                Some(known) => known && !s.is_empty(),
+                None => latin && !split_number,
+            };
+            if space {
                 s.push(' ');
             }
             s.push_str(&w.text);
