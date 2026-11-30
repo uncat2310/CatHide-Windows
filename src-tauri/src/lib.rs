@@ -8,6 +8,8 @@ mod paddle;
 mod pdf;
 #[cfg(windows)]
 mod snip;
+#[cfg(windows)]
+mod update;
 
 const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr"];
 
@@ -461,6 +463,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出猫猫藏藏", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &shot, &quit])?;
     let _ = SHOT_ITEM.set(shot);
+    let _ = TRAY_ITEMS.set((open, quit));
     let mut tray = TrayIconBuilder::with_id("main").tooltip("猫猫藏藏").menu(&menu).show_menu_on_left_click(false);
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
@@ -470,6 +473,12 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         #[cfg(windows)]
         "shot" => snip::trigger(),
         "quit" => request_quit(app),
+        "update" => {
+            open_main(app);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("show-update", ());
+            }
+        }
         _ => {}
     })
     .on_tray_icon_event(|tray, e| {
@@ -479,6 +488,139 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     })
     .build(app)?;
     Ok(())
+}
+
+/// The tray menu's fixed items (打开 / 退出; 截图 is SHOT_ITEM), to rebuild it with an update entry.
+static TRAY_ITEMS: std::sync::OnceLock<(tauri::menu::MenuItem<tauri::Wry>, tauri::menu::MenuItem<tauri::Wry>)> = std::sync::OnceLock::new();
+
+/// Adds 「更新到 vX…」 to the tray menu (and the tooltip) once a newer release is known.
+#[cfg(windows)]
+fn show_update_in_tray(app: &AppHandle, version: &str) {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let (Some((open, quit)), Some(shot), Some(tray)) = (TRAY_ITEMS.get(), SHOT_ITEM.get(), app.tray_by_id("main")) else { return };
+    let Ok(update) = MenuItem::with_id(app, "update", format!("更新到 {version}…"), true, None::<&str>) else { return };
+    let Ok(sep) = PredefinedMenuItem::separator(app) else { return };
+    if let Ok(menu) = Menu::with_items(app, &[&update, &sep, open, shot, quit]) {
+        let _ = tray.set_menu(Some(menu));
+    }
+    let _ = tray.set_tooltip(Some(format!("猫猫藏藏 · 有新版本 {version}")));
+}
+
+/// A newer release found by a check, until it is installed.
+#[cfg(windows)]
+static UPDATE: std::sync::Mutex<Option<update::Release>> = std::sync::Mutex::new(None);
+
+#[derive(serde::Serialize)]
+struct UpdateCheck {
+    current: String,
+    /// The latest release, when it is newer than this build.
+    release: Option<serde_json::Value>,
+}
+
+/// Runs `f` on a thread of its own (WinRT's HttpClient never completes on a pooled STA thread).
+async fn on_own_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let worker = std::thread::spawn(f);
+    tauri::async_runtime::spawn_blocking(move || worker.join().unwrap_or_else(|_| Err("后台线程意外退出".into())))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn remember_release(app: &AppHandle, r: &update::Release) -> Option<serde_json::Value> {
+    if !update::newer(&r.version, &update::current()) {
+        *UPDATE.lock().unwrap() = None;
+        return None;
+    }
+    *UPDATE.lock().unwrap() = Some(r.clone());
+    show_update_in_tray(app, &r.version);
+    serde_json::to_value(r).ok()
+}
+
+/// 检查更新 (settings button).
+#[tauri::command]
+async fn update_check(app: AppHandle) -> Result<UpdateCheck, String> {
+    #[cfg(windows)]
+    {
+        let r = on_own_thread(update::latest).await?;
+        let mut p = Prefs::load(&app);
+        p.last_check = now_secs();
+        p.save(&app);
+        Ok(UpdateCheck { current: update::current(), release: remember_release(&app, &r) })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("这个平台暂不支持检查更新".into())
+    }
+}
+
+/// A newer release already found (by the automatic check), if any.
+#[tauri::command]
+fn update_pending() -> UpdateCheck {
+    #[cfg(windows)]
+    return UpdateCheck { current: update::current(), release: UPDATE.lock().unwrap().as_ref().and_then(|r| serde_json::to_value(r).ok()) };
+    #[cfg(not(windows))]
+    UpdateCheck { current: env!("CARGO_PKG_VERSION").into(), release: None }
+}
+
+/// 立即更新: download, verify, swap the exe and restart into it. "NO_WRITE" when the exe's folder
+/// can't be written (the page then offers the download page instead).
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let release = UPDATE.lock().unwrap().clone().ok_or("没有可用的新版本")?;
+        let a = app.clone();
+        on_own_thread(move || update::install(&release, |done, total| drop(a.emit("update-progress", [done, total])))).await?;
+        // Back where the user was: with the window if it is open, else in the tray.
+        let tray = app.get_webview_window("main").is_none();
+        update::restart(tray)?;
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("这个平台暂不支持自动更新".into())
+    }
+}
+
+/// Opens the release page (or another page of this repository) in the browser.
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    #[cfg(windows)]
+    return update::open_page(&url);
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("这个平台暂不支持".into())
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// 自动检查更新: once a day at most, a little after start, in the background.
+#[cfg(windows)]
+fn auto_check(app: &AppHandle) {
+    let p = Prefs::load(app);
+    if !p.auto_update || now_secs().saturating_sub(p.last_check) < 20 * 3600 {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        let Ok(r) = update::latest() else { return };
+        let mut p = Prefs::load(&app);
+        p.last_check = now_secs();
+        p.save(&app);
+        if let Some(v) = remember_release(&app, &r) {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("update-available", v);
+            }
+        }
+    });
 }
 
 /// The last screenshot sent to the editor (PNG), until the page takes it.
@@ -725,11 +867,15 @@ struct Prefs {
     rounded: bool,
     /// Icon in the notification area.
     tray: bool,
+    /// 自动检查更新 (off unless the user turns it on).
+    auto_update: bool,
+    /// When updates were last checked (Unix seconds).
+    last_check: u64,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { rounded: true, tray: true }
+        Prefs { rounded: true, tray: true, auto_update: false, last_check: 0 }
     }
 }
 
@@ -795,6 +941,9 @@ struct PrefsState {
     rounded: bool,
     tray: bool,
     autostart: bool,
+    #[serde(rename = "autoUpdate")]
+    auto_update: bool,
+    version: String,
 }
 
 fn prefs_state(p: &Prefs) -> PrefsState {
@@ -802,7 +951,11 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     let autostart = autostart::enabled();
     #[cfg(not(windows))]
     let autostart = false;
-    PrefsState { rounded: p.rounded, tray: p.tray, autostart }
+    #[cfg(windows)]
+    let version = update::current();
+    #[cfg(not(windows))]
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    PrefsState { rounded: p.rounded, tray: p.tray, autostart, auto_update: p.auto_update, version }
 }
 
 #[tauri::command]
@@ -810,13 +963,14 @@ fn app_prefs(app: AppHandle) -> PrefsState {
     prefs_state(&Prefs::load(&app))
 }
 
-/// Changes one switch: "rounded", "tray" or "autostart".
+/// Changes one switch: "rounded", "tray", "autostart" or "autoUpdate".
 #[tauri::command]
 fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, String> {
     let mut p = Prefs::load(&app);
     match name.as_str() {
         "rounded" => p.rounded = on,
         "tray" => p.tray = on,
+        "autoUpdate" => p.auto_update = on,
         #[cfg(windows)]
         "autostart" => autostart::set(on)?,
         _ => return Err("未知的设置".into()),
@@ -936,6 +1090,9 @@ static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Restarted by an update: let the old process finish exiting before claiming the instance.
+    #[cfg(windows)]
+    update::finish_update();
     #[cfg(windows)]
     if !claim_single_instance(|paths| {
         let Some(app) = APP.get() else { return };
@@ -956,7 +1113,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -972,6 +1129,8 @@ pub fn run() {
                 show_hotkey(app.handle(), &key, ok);
             }
             Prefs::load(app.handle()).apply(app.handle());
+            #[cfg(windows)]
+            auto_check(app.handle());
             #[cfg(windows)]
             if autostart::enabled() {
                 // Keep the entry pointing at this exe, wherever it has been moved.

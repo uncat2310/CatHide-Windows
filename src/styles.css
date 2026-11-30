@@ -268,6 +268,11 @@ button:disabled { cursor: default; }
   animation: toast-in 0.18s ease-out; pointer-events: none;
 }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
+/* "发现新版本" banner from the automatic update check */
+.update-banner {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 14px; margin-bottom: 14px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; animation: toast-in 0.18s ease-out; pointer-events: auto;
+}
 
 .pill { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 999px; max-width: 100%; }
 

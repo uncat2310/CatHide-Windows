@@ -11,10 +11,16 @@ export interface AppPrefs {
   tray: boolean;
   /** Starts (in the background) when the user signs in. */
   autostart: boolean;
+  /** 自动检查更新 (off by default). */
+  autoUpdate: boolean;
+  /** This build's version. */
+  version: string;
   /** Last failure, e.g. the registry refused the autostart entry. */
   message: string | null;
-  set: (name: "rounded" | "tray" | "autostart", on: boolean) => void;
+  set: (name: PrefName, on: boolean) => void;
 }
+
+export type PrefName = "rounded" | "tray" | "autostart" | "autoUpdate";
 
 type State = Omit<AppPrefs, "available" | "message" | "set">;
 
@@ -25,7 +31,7 @@ export function useAppPrefs(): AppPrefs {
     if (!inTauri) return;
     void import("@tauri-apps/api/core").then(({ invoke }) => invoke<State>("app_prefs").then(setState, () => undefined));
   }, []);
-  const set = useCallback((name: "rounded" | "tray" | "autostart", on: boolean) => {
+  const set = useCallback((name: PrefName, on: boolean) => {
     setState((s) => (s ? { ...s, [name]: on } : s));
     setMessage(null);
     void import("@tauri-apps/api/core").then(({ invoke }) =>
@@ -40,6 +46,8 @@ export function useAppPrefs(): AppPrefs {
     rounded: state?.rounded ?? true,
     tray: state?.tray ?? true,
     autostart: state?.autostart ?? false,
+    autoUpdate: state?.autoUpdate ?? false,
+    version: state?.version ?? "",
     message,
     set,
   };

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { ControlPill } from "./components/ControlPill";
 import { DropChoice } from "./components/DropChoice";
 import { EmptyState } from "./components/EmptyState";
@@ -149,6 +150,32 @@ export default function App() {
   const [confirmQuit, setConfirmQuit] = useState(false);
   const [cropping, setCropping] = useState<CropDraft | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Section to show when settings open from the "new version" banner. */
+  const [settingsFocus, setSettingsFocus] = useState<"update" | null>(null);
+  const openSettings = useCallback((focus: "update" | null = null) => {
+    setSettingsFocus(focus);
+    setSettingsOpen(true);
+  }, []);
+  /** A newer release found by the automatic check (banner until dismissed). */
+  const [newVersion, setNewVersion] = useState<string | null>(null);
+  useEffect(() => {
+    if (!inTauri) return;
+    let gone = false;
+    const offs: (() => void)[] = [];
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<{ release: { version: string } | null }>("update_pending").then((c) => !gone && c.release && setNewVersion(c.release.version), () => undefined),
+    );
+    void import("@tauri-apps/api/event").then(({ listen }) =>
+      Promise.all([
+        listen<{ version: string }>("update-available", (e) => setNewVersion(e.payload.version)),
+        listen("show-update", () => openSettings("update")),
+      ]).then((us) => (gone ? us.forEach((u) => u()) : offs.push(...us))),
+    );
+    return () => {
+      gone = true;
+      offs.forEach((u) => u());
+    };
+  }, [openSettings]);
   const [compressOpen, setCompressOpen] = useState(false);
   // 自动识别: suggested boxes waiting for the user to confirm.
   const [suggest, setSuggest] = useState<SuggestState | null>(null);
@@ -1110,6 +1137,17 @@ export default function App() {
                   {toast}
                 </Glass>
               )}
+              {newVersion && !settingsOpen && (
+                <Glass className="update-banner" role="status">
+                  <span>发现新版本 {newVersion}</span>
+                  <button className="btn small primary" onClick={() => openSettings("update")}>
+                    查看
+                  </button>
+                  <button className="icon-btn" aria-label="稍后再说" data-tip="稍后再说" onClick={() => setNewVersion(null)}>
+                    <X size={13} strokeWidth={2} />
+                  </button>
+                </Glass>
+              )}
               {hasImage && cropping && (
                 <CropPill
                   draft={cropping}
@@ -1220,7 +1258,9 @@ export default function App() {
                 onStripExif={setStripExif}
                 enhanced={enhanced}
                 onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
-                onClose={() => setSettingsOpen(false)}
+                unsaved={unsaved}
+                focusUpdate={settingsFocus === "update"}
+                onClose={() => (setSettingsOpen(false), setSettingsFocus(null))}
               />}
 
             {pending && (
