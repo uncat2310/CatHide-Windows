@@ -88,15 +88,26 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
   const ch = Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)));
   const out = new OffscreenCanvas(cw, ch);
   const g = out.getContext("2d")!;
-  if (white) {
-    // JPEG has no alpha: flatten onto white instead of black.
-    g.fillStyle = "#fff";
-    g.fillRect(0, 0, cw, ch);
-  }
   g.translate(-cx, -cy);
   g.rotate((item.rotation * Math.PI) / 2);
   const [ox, oy] = ([[0, 0], [0, -h], [-w, -h], [-w, 0]] as const)[item.rotation];
   g.drawImage(full, ox, oy);
+  g.resetTransform();
+  if (item.cornerRadius) {
+    // Screenshot taken with 圆角: transparent outside the rounded rectangle.
+    const r = Math.min((item.cornerRadius * w) / item.width, cw / 2, ch / 2);
+    g.globalCompositeOperation = "destination-in";
+    g.beginPath();
+    g.roundRect(0, 0, cw, ch, r);
+    g.fill();
+  }
+  if (white) {
+    // JPEG has no alpha: flatten onto white instead of black.
+    g.globalCompositeOperation = "destination-over";
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, cw, ch);
+  }
+  g.globalCompositeOperation = "source-over";
   return out;
 }
 

@@ -99,13 +99,16 @@ interface CaptureMark {
  * A screenshot waiting on the Rust side (精修), as a file to load, and its quick marks as editor
  * strokes: undoable one by one, hidden while comparing with the original.
  */
-async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null> {
+async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[]; radius: number } | null> {
   const { invoke } = await import("@tauri-apps/api/core");
   const png = await invoke<ArrayBuffer>("take_capture");
   if (!png.byteLength) return null;
   let marks: CaptureMark[] = [];
+  let radius = 0;
   try {
-    marks = JSON.parse(await invoke<string>("take_capture_marks"));
+    const info = JSON.parse(await invoke<string>("take_capture_marks")) as { marks?: CaptureMark[]; radius?: number };
+    marks = info.marks ?? [];
+    radius = info.radius ?? 0;
   } catch {
     /* no marks */
   }
@@ -116,7 +119,7 @@ async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null
         ? { tool: "eraser", diameter: m.width, points: m.points, effect: "mosaic", granularity: "medium" }
         : { tool: m.kind, diameter: m.width, points: m.points, effect: "mosaic", granularity: "fine", color: "red" },
   );
-  return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes };
+  return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes, radius };
 }
 
 export default function App() {
@@ -315,10 +318,10 @@ export default function App() {
   );
 
   const load = useCallback(
-    async (src: Pending, append: boolean, strokes?: Stroke[]) => {
+    async (src: Pending, append: boolean, strokes?: Stroke[], cornerRadius?: number) => {
       if (!engine) return;
       const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
-      if (strokes?.length && r.items[0]) r.items[0] = { ...r.items[0], strokes };
+      if ((strokes?.length || cornerRadius) && r.items[0]) r.items[0] = { ...r.items[0], strokes: strokes ?? [], cornerRadius: cornerRadius || undefined };
       applyLoaded(r, append);
     },
     [engine, applyLoaded],
@@ -361,7 +364,7 @@ export default function App() {
       const paths = await invoke<string[]>("launch_paths");
       if (paths.length) void load({ kind: "paths", paths }, false);
       const shot = await takeCapture();
-      if (shot) void load(shot.src, paths.length > 0, shot.strokes);
+      if (shot) void load(shot.src, paths.length > 0, shot.strokes, shot.radius);
     });
   }, [engine, load]);
 
@@ -876,7 +879,7 @@ export default function App() {
         Promise.all([
           listen<string[]>("open-paths", (e) => e.payload.length && incoming({ kind: "paths", paths: e.payload })),
           // New screenshots are added to the list, never replacing what is open.
-          listen("capture-ready", () => void takeCapture().then((shot) => shot && load(shot.src, true, shot.strokes))),
+          listen("capture-ready", () => void takeCapture().then((shot) => shot && load(shot.src, true, shot.strokes, shot.radius))),
         ]).then((us) => (cancelled ? us.forEach((u) => u()) : unlistenMore.push(...us))),
       );
       return () => {
