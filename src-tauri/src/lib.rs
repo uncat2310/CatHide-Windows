@@ -658,10 +658,12 @@ async fn translate_test() -> Result<String, String> {
     Err("这个平台暂不支持翻译".into())
 }
 
-/// 翻译 in the main window: reads the text of the picture it is sent (RGBA, x-width × x-height;
-/// the page sends the masked result, so hidden text stays hidden) and translates it.
+/// 识别文字 / 翻译 in the main window: reads the text of the picture it is sent (RGBA,
+/// x-width × x-height; the page sends the masked result, so hidden text stays hidden) with
+/// Windows OCR, and translates it unless x-only-text is "1".
 #[tauri::command]
 async fn translate_image(request: Request<'_>) -> Result<serde_json::Value, String> {
+    let only_text = request.headers().get("x-only-text").is_some_and(|v| v == "1");
     let dim = |name: &str| -> Result<u32, String> {
         request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
     };
@@ -680,6 +682,10 @@ async fn translate_image(request: Request<'_>) -> Result<serde_json::Value, Stri
             let text = detect::read_text(&bgra, w, h);
             if text.trim().is_empty() {
                 return Err("图里没有识别到文字".to_string());
+            }
+            if only_text {
+                let text = text.trim().to_string();
+                return Ok(translate::Translated { original: text.clone(), text, target: "", provider: "Windows 文字识别（本机）".into() });
             }
             translate::translate(&text)
         })
@@ -739,11 +745,11 @@ fn take_capture() -> Response {
     Response::new(CAPTURE.lock().unwrap().take().unwrap_or_default())
 }
 
-/// The waiting screenshot's marks and corner radius, as JSON ({"marks": [...], "radius": px}).
+/// The marks drawn on the waiting screenshot, as JSON ("[]" when none).
 #[tauri::command]
 fn take_capture_marks() -> String {
     let marks = std::mem::take(&mut *CAPTURE_MARKS.lock().unwrap());
-    if marks.is_empty() { "{}".into() } else { marks }
+    if marks.is_empty() { "[]".into() } else { marks }
 }
 
 /// Decodes the first RGB(A) layer of an OpenEXR file into an sRGB PNG, the way image editors
@@ -806,7 +812,7 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
     match action {
         snip::Action::Edit => {
             let Ok(png) = encode_png(shot.width, shot.height, &shot.rgba) else { return };
-            *CAPTURE_MARKS.lock().unwrap() = serde_json::json!({ "marks": shot.marks, "radius": shot.radius, "fill": shot.fill }).to_string();
+            *CAPTURE_MARKS.lock().unwrap() = serde_json::to_string(&shot.marks).unwrap_or_default();
             drop(shot);
             *CAPTURE.lock().unwrap() = Some(png);
             if let Some(w) = app.get_webview_window("main") {
@@ -895,43 +901,13 @@ fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
     set_clipboard(items)
 }
 
-/// A screenshot on the clipboard, transparent rounded corners kept wherever the app can take them:
-/// - "PNG" (browsers, Office, WeChat…);
-/// - CF_DIBV5 with an alpha channel (Qt apps such as Telegram read this one, not the PNG);
-/// - CF_DIB flattened onto white, for programs that ignore transparency (Paint).
+/// A screenshot on the clipboard: "PNG" (browsers, Office, chat apps) plus a plain bitmap for
+/// older programs such as Paint.
 #[cfg(windows)]
 fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     const CF_DIB: u32 = 8;
-    const CF_DIBV5: u32 = 17;
     let png = encode_png(width, height, rgba)?;
     let (w, h) = (width as usize, height as usize);
-    // BITMAPV5HEADER (124 bytes): 32-bit BI_BITFIELDS, BGRA masks, sRGB; then bottom-up rows.
-    let mut v5 = Vec::with_capacity(124 + w * h * 4);
-    v5.extend(124u32.to_le_bytes());
-    v5.extend((width as i32).to_le_bytes());
-    v5.extend((height as i32).to_le_bytes());
-    v5.extend(1u16.to_le_bytes());
-    v5.extend(32u16.to_le_bytes());
-    v5.extend(3u32.to_le_bytes()); // BI_BITFIELDS
-    v5.extend(((w * h * 4) as u32).to_le_bytes());
-    v5.extend([0u8; 16]); // resolution, colours used / important
-    for mask in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000] {
-        v5.extend(mask.to_le_bytes());
-    }
-    v5.extend(0x7352_4742u32.to_le_bytes()); // LCS_sRGB
-    v5.extend([0u8; 36 + 12]); // endpoints, gamma
-    v5.extend(4u32.to_le_bytes()); // LCS_GM_IMAGES
-    v5.extend([0u8; 12]); // profile data / size, reserved
-    for y in (0..h).rev() {
-        for px in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
-            // Straight alpha; fully clear pixels are 0 so a premultiplying reader agrees too.
-            if px[3] == 0 {
-                v5.extend([0, 0, 0, 0]);
-            } else {
-                v5.extend([px[2], px[1], px[0], px[3]]);
-            }
-        }
-    }
     let mut dib = Vec::with_capacity(40 + w * h * 4);
     for v in [40u32, width, height] {
         dib.extend(v.to_le_bytes());
@@ -939,79 +915,13 @@ fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     dib.extend(1u16.to_le_bytes());
     dib.extend(32u16.to_le_bytes());
     dib.extend([0u8; 24]);
-    // Bottom-up rows, BGRA, corners blended onto white.
+    // Bottom-up rows, BGRA.
     for y in (0..h).rev() {
         for px in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
-            let a = px[3] as u32;
-            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
-            dib.extend([mix(px[2]), mix(px[1]), mix(px[0]), 255]);
+            dib.extend([px[2], px[1], px[0], 255]);
         }
     }
-    set_clipboard(vec![(Clip::Named("PNG"), png), (Clip::Id(CF_DIBV5), v5), (Clip::Id(CF_DIB), dib)])
-}
-
-#[cfg(all(test, windows))]
-mod clipboard_tests {
-    /// Copies a 40 × 30 picture with a clear top-left corner, then reads every format back.
-    #[test]
-    fn rounded_corners_survive_every_format() {
-        use windows::core::w;
-        use windows::Win32::System::DataExchange::{CloseClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, RegisterClipboardFormatW};
-        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-        let (w, h) = (40usize, 30usize);
-        let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[30, 30, 30, 255]); // dark grey, opaque
-        }
-        rgba[3] = 0; // top-left pixel fully transparent
-        rgba[4 + 3] = 128; // its neighbour half
-        super::clipboard_image(w as u32, h as u32, &rgba).unwrap();
-        unsafe {
-            OpenClipboard(None).unwrap();
-            let mut formats = Vec::new();
-            let mut f = 0;
-            loop {
-                f = EnumClipboardFormats(f);
-                if f == 0 {
-                    break;
-                }
-                formats.push(f);
-            }
-            let png_id = RegisterClipboardFormatW(w!("PNG"));
-            println!("formats in order: {formats:?} (PNG = {png_id})");
-            let read = |id: u32| -> Vec<u8> {
-                let hdl = GetClipboardData(id).expect("format present");
-                let g = windows::Win32::Foundation::HGLOBAL(hdl.0);
-                let p = GlobalLock(g) as *const u8;
-                let v = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
-                let _ = GlobalUnlock(g);
-                v
-            };
-            // CF_DIBV5: bottom-up, so the top-left pixel is in the last row.
-            let v5 = read(17);
-            let header = u32::from_le_bytes(v5[0..4].try_into().unwrap()) as usize;
-            let top_left = header + (h - 1) * w * 4;
-            println!("DIBV5 header {header}, top-left BGRA {:?}, next {:?}, centre alpha {}", &v5[top_left..top_left + 4], &v5[top_left + 4..top_left + 8], v5[header + (h / 2 * w + w / 2) * 4 + 3]);
-            assert_eq!(header, 124);
-            assert_eq!(v5[top_left + 3], 0, "corner must be transparent in CF_DIBV5");
-            assert_eq!(v5[top_left + 7], 128);
-            assert_eq!(v5[header + (h / 2 * w + w / 2) * 4 + 3], 255);
-            // CF_DIB: flattened onto white.
-            let dib = read(8);
-            let top_left = 40 + (h - 1) * w * 4;
-            println!("DIB top-left BGRA {:?}", &dib[top_left..top_left + 4]);
-            assert_eq!(&dib[top_left..top_left + 3], &[255, 255, 255]);
-            // PNG: decodes with the clear corner.
-            let png = read(png_id);
-            let decoder = png::Decoder::new(std::io::Cursor::new(png));
-            let mut reader = decoder.read_info().unwrap();
-            let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-            reader.next_frame(&mut buf).unwrap();
-            println!("PNG top-left RGBA {:?}", &buf[0..4]);
-            assert_eq!(buf[3], 0, "corner must be transparent in PNG");
-            let _ = CloseClipboard();
-        }
-    }
+    set_clipboard(vec![(Clip::Named("PNG"), png), (Clip::Id(CF_DIB), dib)])
 }
 
 #[cfg(windows)]
@@ -1062,8 +972,6 @@ fn set_clipboard(items: Vec<(Clip, Vec<u8>)>) -> Result<(), String> {
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct Prefs {
-    /// Copied / saved screenshots get rounded corners.
-    rounded: bool,
     /// Icon in the notification area.
     tray: bool,
     /// 自动检查更新 (off unless the user turns it on).
@@ -1074,7 +982,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { rounded: true, tray: true, auto_update: false, last_check: 0 }
+        Prefs { tray: true, auto_update: false, last_check: 0 }
     }
 }
 
@@ -1097,8 +1005,6 @@ impl Prefs {
     }
 
     fn apply(&self, app: &AppHandle) {
-        #[cfg(windows)]
-        snip::set_rounded(self.rounded);
         if let Some(tray) = app.tray_by_id("main") {
             let _ = tray.set_visible(self.tray);
         }
@@ -1137,7 +1043,6 @@ mod autostart {
 
 #[derive(serde::Serialize)]
 struct PrefsState {
-    rounded: bool,
     tray: bool,
     autostart: bool,
     #[serde(rename = "autoUpdate")]
@@ -1154,7 +1059,7 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     let version = update::current();
     #[cfg(not(windows))]
     let version = env!("CARGO_PKG_VERSION").to_string();
-    PrefsState { rounded: p.rounded, tray: p.tray, autostart, auto_update: p.auto_update, version }
+    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, version }
 }
 
 #[tauri::command]
@@ -1162,12 +1067,11 @@ fn app_prefs(app: AppHandle) -> PrefsState {
     prefs_state(&Prefs::load(&app))
 }
 
-/// Changes one switch: "rounded", "tray", "autostart" or "autoUpdate".
+/// Changes one switch: "tray", "autostart" or "autoUpdate".
 #[tauri::command]
 fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, String> {
     let mut p = Prefs::load(&app);
     match name.as_str() {
-        "rounded" => p.rounded = on,
         "tray" => p.tray = on,
         "autoUpdate" => p.auto_update = on,
         #[cfg(windows)]

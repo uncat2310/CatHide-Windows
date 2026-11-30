@@ -151,15 +151,6 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               {snipNote && <small className="warn">{snipNote}</small>}
               {!snipNote && snip.enabled && !snip.ok && <small className="warn">{snip.label} 已被其他程序（例如 Snipaste）占用，请换一个组合键。也可以在任务栏右下角的猫猫藏藏图标上右键选「截图」。</small>}
             </div>
-            {prefs.available && (
-              <label className="switch-row">
-                <span>
-                  截图带圆角
-                  <small>截图四角变圆，像 macOS 的窗口截图。保存的 PNG 圆角外透明；复制时圆角外用截图边缘的颜色填满，粘贴到 Telegram、微信也不会有白边。</small>
-                </span>
-                <input type="checkbox" role="switch" checked={prefs.rounded} onChange={(e) => prefs.set("rounded", e.target.checked)} />
-              </label>
-            )}
           </section>
         )}
 

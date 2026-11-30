@@ -43,11 +43,6 @@ pub struct Shot {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub marks: Vec<PixelMark>,
-    /// 精修 with 圆角 on: corner radius in pixels for the editor to show and export (0 = square).
-    pub radius: f32,
-    /// The screenshot's edge colour: the editor fills the rounded corners with it when copying
-    /// (and for JPEG), where transparency would turn white in chat apps.
-    pub fill: Option<[u8; 3]>,
 }
 
 const WM_APP_SNIP: u32 = WM_APP + 1;
@@ -58,36 +53,6 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static HOTKEY: AtomicBool = AtomicBool::new(false);
 /// Bumped by the hotkey thread after each (re)registration, so `set_hotkey` can wait for it.
 static DONE: AtomicU32 = AtomicU32::new(0);
-
-/// Copied and saved screenshots get rounded corners (transparent outside), like macOS windows.
-static ROUNDED: AtomicBool = AtomicBool::new(true);
-
-pub fn set_rounded(on: bool) {
-    ROUNDED.store(on, Ordering::Relaxed);
-}
-
-/// Average colour of a picture's outermost pixels (RGBA in, RGB out).
-fn edge_colour(rgba: &[u8], w: usize, h: usize) -> [u8; 3] {
-    let mut sum = [0u64; 3];
-    let mut n = 0u64;
-    let mut add = |x: usize, y: usize| {
-        let i = (y * w + x) * 4;
-        for c in 0..3 {
-            sum[c] += rgba[i + c] as u64;
-        }
-        n += 1;
-    };
-    for x in 0..w {
-        add(x, 0);
-        add(x, h - 1);
-    }
-    for y in 1..h.saturating_sub(1) {
-        add(0, y);
-        add(w - 1, y);
-    }
-    let n = n.max(1);
-    [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
-}
 
 /// Whether the current hotkey is registered (another program may own the combination).
 pub fn hotkey_registered() -> bool {
@@ -184,8 +149,6 @@ const BLUR_WIDTH: f32 = 30.0;
 /// Gaussian blur strength (sigma) of the 模糊 brush.
 const BLUR_SIGMA: f32 = 9.0;
 const ERASER_RADIUS: f32 = 8.0;
-/// Corner radius of copied / saved screenshots, in points (macOS windows use about 10).
-const CORNER_RADIUS: f32 = 10.0;
 /// Mark colour (#FF3B30) as ARGB.
 const INK: u32 = 0xFFFF3B30;
 
@@ -461,50 +424,6 @@ unsafe fn round_path(l: f32, t: f32, r: f32, b: f32, radius: f32) -> *mut gp::Gp
     path
 }
 
-/// Makes the pixels outside a rounded rectangle transparent (RGBA, straight alpha), or blends them
-/// into `fill` when given, with anti-aliased edges: 4×4 samples per pixel, only in the corners.
-fn round_corners(rgba: &mut [u8], w: usize, h: usize, radius: f32, fill: Option<[u8; 3]>) {
-    let rad = radius.floor() as usize;
-    if rad < 1 {
-        return;
-    }
-    for cy in 0..rad.min(h) {
-        for cx in 0..rad.min(w) {
-            let mut inside = 0;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let (x, y) = (cx as f32 + (sx as f32 + 0.5) / 4.0, cy as f32 + (sy as f32 + 0.5) / 4.0);
-                    let (dx, dy) = (radius - x, radius - y);
-                    if dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= radius * radius {
-                        inside += 1;
-                    }
-                }
-            }
-            if inside == 16 {
-                continue;
-            }
-            let a = (inside * 255 / 16) as u8;
-            // The same coverage at all four corners (mirrored).
-            for (x, y) in [(cx, cy), (w - 1 - cx, cy), (cx, h - 1 - cy), (w - 1 - cx, h - 1 - cy)] {
-                let i = (y * w + x) * 4;
-                match fill {
-                    None => rgba[i + 3] = a,
-                    Some(f) => {
-                        for c in 0..3 {
-                            rgba[i + c] = ((rgba[i + c] as u32 * a as u32 + f[c] as u32 * (255 - a as u32)) / 255) as u8;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Corner radius in pixels for a selection, never more than half its shorter side.
-fn corner_px(r: &RECT, scale: f32) -> f32 {
-    (CORNER_RADIUS * scale).min((r.right - r.left).min(r.bottom - r.top) as f32 / 2.0)
-}
-
 impl Drop for Gfx {
     fn drop(&mut self) {
         unsafe {
@@ -654,12 +573,13 @@ enum Item {
     Edit,
     Cancel,
     Copy,
+    Ocr,
     Translate,
 }
 
-/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 翻译 保存 精修 | ✕ ✓ — None is a separator.
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
-const SLOTS: [Option<(Item, u16, &str)>; 13] = [
+const SLOTS: [Option<(Item, u16, &str)>; 14] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔 (P)")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 (A)：拖动画出；或点两下定起点和终点，右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊 (B)")),
@@ -667,6 +587,7 @@ const SLOTS: [Option<(Item, u16, &str)>; 13] = [
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
+    Some((Item::Ocr, 0xE8C1, "识别文字 (O)：读出选区里的文字，可以复制")),
     Some((Item::Translate, 0xF2B7, "翻译 (T)：识别选区里的文字并翻译")),
     Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
     Some((Item::Edit, 0xE9E9, "精修 (E)：在猫猫藏藏里继续打码、自动识别；标注仍可修改")),
@@ -693,6 +614,8 @@ enum TransButton {
 }
 
 struct Trans {
+    /// Only read the text (识别文字), no translation.
+    ocr: bool,
     state: TransState,
     /// The selection it was made for; moving or resizing the selection drops the panel.
     sel: RECT,
@@ -1166,7 +1089,7 @@ impl Overlay {
             self.ensure_blur();
         }
         let Some(out) = Surface::new(w, h) else {
-            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), radius: 0.0, fill: None };
+            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new() };
         };
         let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
         if !edit {
@@ -1176,15 +1099,6 @@ impl Overlay {
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for px in out.pixels().as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-        }
-        let rounded = ROUNDED.load(Ordering::Relaxed);
-        // Copied pictures get their corners filled with the screenshot's own edge colour, not
-        // made transparent: chat apps such as Telegram and WeChat turn transparency white when
-        // they send a photo (and round pictures themselves), so a filled corner looks right in
-        // every app. Saved files keep the transparent rounded corners.
-        let fill = rounded.then(|| edge_colour(&rgba, w as usize, h as usize));
-        if !edit && rounded {
-            round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale), if action == Action::Copy { fill } else { None });
         }
         let s = self.scale;
         let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];
@@ -1201,8 +1115,7 @@ impl Overlay {
         } else {
             Vec::new()
         };
-        let radius = if edit && rounded { corner_px(&r, self.scale) } else { 0.0 };
-        Shot { width: w as u32, height: h as u32, rgba, marks, radius, fill: if edit { fill } else { None } }
+        Shot { width: w as u32, height: h as u32, rgba, marks }
     }
 
     // ----- layout and painting
@@ -1263,22 +1176,6 @@ impl Overlay {
             all.extend(self.live.clone());
             draw_marks(dc, 0, 0, sel, &all, self.blur.as_ref(), self.scale);
         }
-        let rounded = ROUNDED.load(Ordering::Relaxed);
-        if let Some(r) = shown.filter(|_| rounded) {
-            // Preview of the rounded result: the corners outside it stay dimmed.
-            let g = Gfx::new(dc);
-            let path = round_path(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32, corner_px(&r, self.scale));
-            gp::GdipAddPathRectangleI(path, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
-            let mut bmp = std::ptr::null_mut();
-            gp::GdipCreateBitmapFromScan0(self.dim.w, self.dim.h, self.dim.w * 4, PIXEL_FORMAT_32BPP_RGB, Some(self.dim.bits as *const u8), &mut bmp);
-            let mut tex = std::ptr::null_mut();
-            gp::GdipCreateTexture(bmp as *mut gp::GpImage, gp::WrapModeClamp, &mut tex);
-            gp::GdipFillPath(g.0, tex as *mut gp::GpBrush, path);
-            gp::GdipDeleteBrush(tex as *mut gp::GpBrush);
-            gp::GdipDisposeImage(bmp as *mut gp::GpImage);
-            gp::GdipDeletePath(path);
-        }
 
         // "1280 × 720" above the selection's top-left corner (inside it when there is no room).
         let label = shown.map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top));
@@ -1325,16 +1222,7 @@ impl Overlay {
             }
             if let Some(r) = shown {
                 let o = 0.75 * self.scale;
-                if rounded {
-                    let path = round_path(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, corner_px(&r, self.scale) + o);
-                    let mut pen = std::ptr::null_mut();
-                    gp::GdipCreatePen1(ACCENT, 1.5 * self.scale, gp::UnitPixel, &mut pen);
-                    gp::GdipDrawPath(g.0, pen, path);
-                    gp::GdipDeletePen(pen);
-                    gp::GdipDeletePath(path);
-                } else {
-                    g.rect_outline(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, ACCENT, 1.5 * self.scale);
-                }
+                g.rect_outline(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, ACCENT, 1.5 * self.scale);
             }
             if let Some(r) = self.sel {
                 if !matches!(self.drag, Drag::Selecting(_)) && !self.marking() {
@@ -1426,13 +1314,14 @@ impl Overlay {
             Item::Edit => self.perform(Action::Edit),
             Item::Cancel => self.finish(None),
             Item::Copy => self.perform(Action::Copy),
-            Item::Translate => self.start_translate(),
+            Item::Ocr => self.start_reading(false),
+            Item::Translate => self.start_reading(true),
         }
     }
 
-    /// 翻译: reads the selection (marks burned in, so blurred text stays hidden) on a worker
-    /// thread, then translates it; the panel follows along through WM_APP_TRANS.
-    fn start_translate(&mut self) {
+    /// 识别文字 / 翻译: reads the selection (marks burned in, so blurred text stays hidden) on a
+    /// worker thread, then translates it if asked; the panel follows along through WM_APP_TRANS.
+    fn start_reading(&mut self, translate: bool) {
         let Some(sel) = self.sel else { return };
         self.commit_pending_arrow();
         self.tool = None;
@@ -1442,7 +1331,7 @@ impl Overlay {
         }
         self.trans_job += 1;
         let job = self.trans_job;
-        self.trans = Some(Trans { state: TransState::Working("正在识别文字…"), sel, scroll: 0, panel: None, buttons: Vec::new() });
+        self.trans = Some(Trans { ocr: !translate, state: TransState::Working("正在识别文字…"), sel, scroll: 0, panel: None, buttons: Vec::new() });
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             let post = |m: TransMsg| {
@@ -1457,6 +1346,10 @@ impl Overlay {
             drop(bgra);
             if text.trim().is_empty() {
                 return post(TransMsg::Done(Err("选区里没有识别到文字".into())));
+            }
+            if !translate {
+                let text = text.trim().to_string();
+                return post(TransMsg::Done(Ok(crate::translate::Translated { original: text.clone(), text, target: "", provider: "Windows 文字识别（本机）".into() })));
             }
             post(TransMsg::Recognized);
             post(TransMsg::Done(crate::translate::translate(&text)));
@@ -1486,7 +1379,10 @@ impl Overlay {
         let hit = t.buttons.iter().find(|(r, _)| contains(r, p)).map(|b| b.1);
         match hit {
             Some(TransButton::Close) => self.trans = None,
-            Some(TransButton::Retry) => self.start_translate(),
+            Some(TransButton::Retry) => {
+                let ocr = self.trans.as_ref().is_some_and(|t| t.ocr);
+                self.start_reading(!ocr);
+            }
             Some(TransButton::CopyText) => {
                 if let Some(TransState::Done(r)) = self.trans.as_ref().map(|t| &t.state) {
                     let text = r.text.clone();
@@ -1531,7 +1427,9 @@ impl Overlay {
         // Text blocks: (font, colour, text).
         let (head, blocks): (String, Vec<(HFONT, COLORREF, String)>) = match &t.state {
             TransState::Working(msg) => (msg.to_string(), Vec::new()),
-            TransState::Failed(e) => ("翻译没有完成".into(), vec![(self.body_font, rgb(255, 150, 140), e.clone())]),
+            TransState::Failed(e) => (if t.ocr { "识别没有完成" } else { "翻译没有完成" }.into(), vec![(self.body_font, rgb(255, 150, 140), e.clone())]),
+            // 识别文字: just the text.
+            TransState::Done(r) if t.ocr => ("识别出的文字".into(), vec![(self.body_font, rgb(248, 248, 250), r.text.clone())]),
             // Original on top (smaller, dimmer), the translation below it.
             TransState::Done(r) => (
                 format!("翻译为{}", r.target),
@@ -1568,6 +1466,7 @@ impl Overlay {
         let mut buttons = vec![(RECT { left: panel.right - pad - px(22.0), top: y + pad - px(2.0), right: panel.right - pad + px(2.0), bottom: y + pad + px(22.0) }, TransButton::Close)];
         let by = panel.bottom - pad - px(30.0);
         let labels: &[(TransButton, &str)] = match t.state {
+            TransState::Done(_) if t.ocr => &[(TransButton::CopyText, "复制文字")],
             TransState::Done(_) => &[(TransButton::CopyText, "复制译文")],
             TransState::Failed(_) => &[(TransButton::Retry, "重试")],
             TransState::Working(_) => &[],
@@ -1932,7 +1831,8 @@ impl Overlay {
                 // B for 模糊 (M still works, as the Mac's 马赛克 key).
                 'b' | 'm' => self.toggle(Tool::Blur),
                 'x' => self.toggle(Tool::Eraser),
-                't' => self.start_translate(),
+                'o' => self.start_reading(false),
+                't' => self.start_reading(true),
                 _ => {}
             }
         }
@@ -2025,48 +1925,4 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
-}
-
-#[cfg(test)]
-mod corner_tests {
-    use super::{edge_colour, round_corners};
-
-    fn picture(w: usize, h: usize) -> Vec<u8> {
-        // Dark edge (like a chat app's background), light inside.
-        let mut v = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
-                let c = if edge { 30 } else { 200 };
-                v[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[c, c, c, 255]);
-            }
-        }
-        v
-    }
-
-    #[test]
-    fn transparent_corners() {
-        let (w, h) = (60, 40);
-        let mut v = picture(w, h);
-        round_corners(&mut v, w, h, 10.0, None);
-        assert_eq!(v[3], 0, "outer corner clear");
-        assert_eq!(v[((h - 1) * w + w - 1) * 4 + 3], 0, "opposite corner clear");
-        assert_eq!(v[((h / 2) * w + w / 2) * 4 + 3], 255, "middle opaque");
-        assert_eq!(v[((h / 2) * w) * 4 + 3], 255, "left edge middle opaque");
-        // Anti-aliased: some corner pixel is partly covered.
-        assert!(v.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
-    }
-
-    #[test]
-    fn filled_corners_have_no_transparency() {
-        let (w, h) = (60, 40);
-        let mut v = picture(w, h);
-        let fill = edge_colour(&v, w, h);
-        assert_eq!(fill, [30, 30, 30]);
-        round_corners(&mut v, w, h, 10.0, Some(fill));
-        assert!(v.chunks_exact(4).all(|p| p[3] == 255), "no transparent pixel at all");
-        // A pixel just inside the corner square (light inside the picture) became the edge colour.
-        let i = (2 * w + 2) * 4;
-        assert_eq!(&v[i..i + 3], &[30, 30, 30]);
-    }
 }

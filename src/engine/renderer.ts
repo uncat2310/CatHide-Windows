@@ -103,7 +103,6 @@ export class GlassRenderer {
     gl.uniform4f(u.uCrop, c.x, c.y, c.w, c.h);
     gl.uniform2f(u.uPan, f.view.x * dpr, f.view.y * dpr);
     gl.uniform1f(u.uZoom, f.view.zoom * dpr);
-    gl.uniform1f(u.uRad, (f.image?.radius ?? 0) * f.view.zoom * dpr);
     gl.uniform3fv(u.uBg, f.image ? f.theme.bg : f.theme.surface);
     gl.uniform1f(u.uDpr, dpr);
     gl.uniform1f(u.uDark, dark);

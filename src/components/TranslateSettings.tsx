@@ -40,7 +40,7 @@ export function TranslateSettings() {
       <div className="switch-row stacked">
         <span>
           翻译服务
-          <small>截图时框选后按 T 或点工具栏「翻译」；主窗口按 T 翻译当前图片或 PDF 页面。文字由 Windows 在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</small>
+          <small>截图时框选后按 T 或点工具栏「翻译」；主窗口按 T 翻译当前图片或 PDF 页面（只识别不翻译按 O，不联网）。文字由 Windows 在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</small>
         </span>
         <div className="tr-choice" role="radiogroup" aria-label="翻译服务">
           <label className={provider === "bilibili" ? "on" : ""}>

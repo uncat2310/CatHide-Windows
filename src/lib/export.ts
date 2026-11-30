@@ -63,8 +63,8 @@ export function exportBaseName(item: ImageItem) {
  * Render the masked image at full size and encode it. Re-encoding through a canvas writes only
  * pixels, so EXIF / GPS / camera metadata from the source never reaches the exported file.
  */
-export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null, share = false): Promise<Uint8Array> {
-  const out = renderOutput(c, item, format === "jpeg", share);
+export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
+  const out = renderOutput(c, item, format === "jpeg");
   // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
   // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
   const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
@@ -72,13 +72,8 @@ export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex
   return exif ? embedExif(bytes, format, exif) : bytes;
 }
 
-/**
- * The masked image at full size, rotated and cropped, on a canvas. `white` (JPEG): no
- * transparency. `share` (copy, smart compression): a rounded screenshot's corners are filled with
- * its own edge colour instead of left transparent, since chat apps turn transparency white; other
- * pictures keep their transparency.
- */
-export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false, share = false): OffscreenCanvas {
+/** The masked image at full size, rotated and cropped, on a canvas (`white`: no transparency). */
+export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false): OffscreenCanvas {
   const w = item.texWidth;
   const h = item.texHeight;
   const px = c.renderFull(item, item.strokes);
@@ -93,25 +88,15 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
   const ch = Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)));
   const out = new OffscreenCanvas(cw, ch);
   const g = out.getContext("2d")!;
+  if (white) {
+    // JPEG has no alpha: flatten onto white instead of black.
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, cw, ch);
+  }
   g.translate(-cx, -cy);
   g.rotate((item.rotation * Math.PI) / 2);
   const [ox, oy] = ([[0, 0], [0, -h], [-w, -h], [-w, 0]] as const)[item.rotation];
   g.drawImage(full, ox, oy);
-  g.resetTransform();
-  if (item.cornerRadius) {
-    // Screenshot taken with 圆角: transparent outside the rounded rectangle.
-    const r = Math.min((item.cornerRadius * w) / item.width, cw / 2, ch / 2);
-    g.globalCompositeOperation = "destination-in";
-    g.beginPath();
-    g.roundRect(0, 0, cw, ch, r);
-    g.fill();
-  }
-  if (white || (share && item.cornerFill)) {
-    g.globalCompositeOperation = "destination-over";
-    g.fillStyle = item.cornerFill ? `rgb(${item.cornerFill.join(",")})` : "#fff";
-    g.fillRect(0, 0, cw, ch);
-  }
-  g.globalCompositeOperation = "source-over";
   return out;
 }
 

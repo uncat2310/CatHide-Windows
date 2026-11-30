@@ -5,8 +5,6 @@ import { inTauri } from "./platform";
 export interface AppPrefs {
   /** False outside the Windows app. */
   available: boolean;
-  /** Copied / saved screenshots get rounded corners. */
-  rounded: boolean;
   /** Icon in the notification area. */
   tray: boolean;
   /** Starts (in the background) when the user signs in. */
@@ -20,7 +18,7 @@ export interface AppPrefs {
   set: (name: PrefName, on: boolean) => void;
 }
 
-export type PrefName = "rounded" | "tray" | "autostart" | "autoUpdate";
+export type PrefName = "tray" | "autostart" | "autoUpdate";
 
 type State = Omit<AppPrefs, "available" | "message" | "set">;
 
@@ -43,7 +41,6 @@ export function useAppPrefs(): AppPrefs {
   }, []);
   return {
     available: !!state,
-    rounded: state?.rounded ?? true,
     tray: state?.tray ?? true,
     autostart: state?.autostart ?? false,
     autoUpdate: state?.autoUpdate ?? false,

@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, TextSelect, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -47,7 +47,9 @@ interface Props {
   canDetect: boolean;
   detectActive: boolean;
   onDetect: () => void;
-  /** 翻译 the current image / page (Windows app); undefined hides the button. */
+  /** 识别文字 / 翻译 the current image / page (Windows app); undefined hides the buttons. */
+  onOcr?: () => void;
+  ocrActive: boolean;
   onTranslate?: () => void;
   translateActive: boolean;
   onCompare: (on: boolean) => void;
@@ -257,6 +259,18 @@ function EditButtons(p: Props & { grouped?: boolean }) {
       >
         <ScanText {...ICON} />
       </button>
+      {p.onOcr && (
+        <button
+          className={p.ocrActive ? "tbtn strong active" : "tbtn strong"}
+          onClick={p.onOcr}
+          disabled={!p.canDetect && !p.ocrActive}
+          data-tip={`识别图中文字 (${p.sc("ocrText")})`}
+          aria-label="识别图中文字"
+          aria-pressed={p.ocrActive}
+        >
+          <TextSelect {...ICON} />
+        </button>
+      )}
       {p.onTranslate && (
         <button
           className={p.translateActive ? "tbtn strong active" : "tbtn strong"}
