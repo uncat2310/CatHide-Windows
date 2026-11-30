@@ -10,12 +10,30 @@ export interface Translated {
   provider: string;
 }
 
+export type TargetLang = "zh" | "en" | "ja" | "ko";
+
 export interface TranslateConfig {
   provider: "bilibili" | "custom";
   baseUrl: string;
   model: string;
+  target: TargetLang;
+  thinking: boolean;
   hasKey: boolean;
 }
+
+/** OpenAI-compatible services: picking one fills in its address (and a model when it is certain). */
+export const PRESETS: { name: string; url: string; model?: string }[] = [
+  { name: "DeepSeek", url: "https://api.deepseek.com", model: "deepseek-flash" },
+  { name: "通义千问（阿里云百炼）", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+  { name: "Kimi（月之暗面）", url: "https://api.moonshot.cn/v1" },
+  { name: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4" },
+  { name: "豆包（火山方舟）", url: "https://ark.cn-beijing.volces.com/api/v3" },
+  { name: "硅基流动", url: "https://api.siliconflow.cn/v1" },
+  { name: "OpenAI", url: "https://api.openai.com/v1" },
+  { name: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+  { name: "Ollama（本机）", url: "http://localhost:11434/v1" },
+  { name: "LM Studio（本机）", url: "http://localhost:1234/v1" },
+];
 
 async function invoke<T>(cmd: string, args?: unknown, options?: { headers: Record<string, string> }) {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -38,9 +56,8 @@ export function useTranslateConfig() {
   }, []);
   /** `key`: undefined keeps the saved key, "" removes it. */
   const save = useCallback(async (next: Omit<TranslateConfig, "hasKey">, key?: string) => {
-    setNote(null);
     try {
-      setCfg(await invoke<TranslateConfig>("set_translate_config", { provider: next.provider, baseUrl: next.baseUrl, model: next.model, key: key ?? null }));
+      setCfg(await invoke<TranslateConfig>("set_translate_config", { ...next, key: key ?? null }));
       return true;
     } catch (e) {
       setNote({ ok: false, text: String(e) });
@@ -52,12 +69,13 @@ export function useTranslateConfig() {
     setNote(null);
     try {
       const text = await invoke<string>("translate_test");
-      setNote({ ok: true, text: `连接正常：${text}` });
+      setNote({ ok: true, text: `连接正常，测试译文：${text}` });
     } catch (e) {
       setNote({ ok: false, text: String(e) });
     } finally {
       setTesting(false);
     }
   }, []);
-  return { cfg, save, test, testing, note };
+  const models = useCallback((baseUrl: string) => invoke<string[]>("translate_models", { baseUrl }), []);
+  return { cfg, save, test, testing, note, setNote, models };
 }

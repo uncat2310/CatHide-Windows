@@ -720,4 +720,16 @@ button:disabled { cursor: default; }
 }
 .tr-fields input:focus { border-color: var(--accent); }
 .switch-row small.ok { color: #34c759; }
+.tr-fields select {
+  height: 28px; padding: 0 6px; border: 1px solid var(--fg-16); border-radius: 7px; background: var(--fg-08); color: var(--fg);
+  font: inherit; font-size: 12.5px; outline: none;
+}
+.tr-fields select option { background: var(--surface); color: var(--fg); }
+.tr-model { display: flex; gap: 6px; min-width: 0; }
+.tr-model input { flex: 1; min-width: 0; }
+.tr-fields label.tr-switch { grid-template-columns: 1fr auto; padding-top: 2px; }
+.tr-fields label.tr-switch > span { font-size: 12.5px; color: var(--fg); }
+.tr-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--fg-08); flex: none; }
+.tr-seg button { height: 26px; padding: 0 11px; border: 0; border-radius: 6px; background: transparent; color: var(--fg-78); font: inherit; font-size: 12.5px; cursor: default; }
+.tr-seg button.on { background: var(--accent); color: #fff; }
 

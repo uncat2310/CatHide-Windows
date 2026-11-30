@@ -1342,7 +1342,7 @@ impl Overlay {
             };
             let mut bgra = shot.rgba;
             bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
-            let text = crate::detect::read_text(&bgra, shot.width, shot.height);
+            let text = crate::detect::read_text(&bgra, shot.width, shot.height, crate::translate::addon().as_deref());
             drop(bgra);
             if text.trim().is_empty() {
                 return post(TransMsg::Done(Err("选区里没有识别到文字".into())));
