@@ -2,6 +2,7 @@ import { RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { ACTIONS, actionTitle, comboFromEvent, formatCombo, GROUPS, type Action, type ShortcutStore } from "../lib/shortcuts";
+import { useAppPrefs } from "../lib/appPrefs";
 import { standaloneKey, useSnipHotkey } from "../lib/snipHotkey";
 import { Glass } from "./Glass";
 
@@ -10,11 +11,14 @@ interface Props {
   stripExif: boolean;
   onStripExif: (v: boolean) => void;
   enhanced: EnhancedOcr;
+  /** 退出猫猫藏藏 (asks first when edits are unexported). */
+  onQuit: () => void;
   onClose: () => void;
 }
 
 /** Settings (Ctrl+,): export metadata option and in-app shortcut customisation (ShortcutSettingsView). */
-export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onClose }: Props) {
+export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onQuit, onClose }: Props) {
+  const prefs = useAppPrefs();
   const [recording, setRecording] = useState<Action | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const snip = useSnipHotkey();
@@ -104,7 +108,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               <div className="switch-line">
                 <span>
                   截图快捷键
-                  <small>在任何地方按下即可框选截图，可直接打码编辑、复制或保存。关掉窗口后猫猫藏藏会留在任务栏右下角，几乎不占内存；在那里右键选「退出」才会完全关闭。</small>
+                  <small>在任何地方按下即可框选截图，可直接标注、复制或保存，按 E 送进这里精修。</small>
                 </span>
                 <span className="snip-key">
                   <button className={recordingSnip ? "kbd recording" : "kbd"} onClick={() => recordSnip(!recordingSnip)} aria-label={`截图快捷键：${snip.enabled ? snip.label : "未设置"}，点击修改`}>
@@ -121,6 +125,50 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               {snipNote && <small className="warn">{snipNote}</small>}
               {!snipNote && snip.enabled && !snip.ok && <small className="warn">{snip.label} 已被其他程序（例如 Snipaste）占用，请换一个组合键。也可以在任务栏右下角的猫猫藏藏图标上右键选「截图」。</small>}
             </div>
+            {prefs.available && (
+              <label className="switch-row">
+                <span>
+                  截图带圆角
+                  <small>复制和保存的截图四角变圆（圆角外透明），像 macOS 的窗口截图。送进这里精修的截图保持直角。</small>
+                </span>
+                <input type="checkbox" role="switch" checked={prefs.rounded} onChange={(e) => prefs.set("rounded", e.target.checked)} />
+              </label>
+            )}
+          </section>
+        )}
+
+        {prefs.available && (
+          <section className="settings-sec">
+            <h3>启动与常驻</h3>
+            <label className="switch-row">
+              <span>
+                开机时自动启动
+                <small>登录 Windows 后在后台启动，不弹出窗口，随时可以按快捷键截图。</small>
+              </span>
+              <input type="checkbox" role="switch" checked={prefs.autostart} onChange={(e) => prefs.set("autostart", e.target.checked)} />
+            </label>
+            <div className="switch-row stacked">
+              <label className="switch-line">
+                <span>
+                  在任务栏右下角显示图标
+                  <small>
+                    {prefs.tray
+                      ? "关掉窗口后猫猫藏藏留在这里，几乎不占内存；右键图标可以截图或退出。"
+                      : "图标已隐藏：关掉窗口后猫猫藏藏仍在后台，快捷键照常可用。再次打开猫猫藏藏就能回到窗口，要完全退出请点右边的按钮。"}
+                  </small>
+                </span>
+                <input type="checkbox" role="switch" checked={prefs.tray} onChange={(e) => prefs.set("tray", e.target.checked)} />
+              </label>
+              {!prefs.tray && (
+                <div className="addon">
+                  <small>后台运行中</small>
+                  <button className="btn small" onClick={onQuit}>
+                    退出猫猫藏藏
+                  </button>
+                </div>
+              )}
+            </div>
+            {prefs.message && <small className="warn">{prefs.message}</small>}
           </section>
         )}
 

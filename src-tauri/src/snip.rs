@@ -29,7 +29,7 @@ pub enum Action {
 /// editable there.
 #[derive(serde::Serialize, Clone)]
 pub struct PixelMark {
-    /// "pen", "arrow" or "blur".
+    /// "pen", "arrow", "blur" or "eraser" (wipes what was drawn before it, like a real eraser).
     pub kind: &'static str,
     pub points: Vec<[f32; 2]>,
     /// Line width (or blur brush width) in pixels.
@@ -51,6 +51,13 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static HOTKEY: AtomicBool = AtomicBool::new(false);
 /// Bumped by the hotkey thread after each (re)registration, so `set_hotkey` can wait for it.
 static DONE: AtomicU32 = AtomicU32::new(0);
+
+/// Copied and saved screenshots get rounded corners (transparent outside), like macOS windows.
+static ROUNDED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_rounded(on: bool) {
+    ROUNDED.store(on, Ordering::Relaxed);
+}
 
 /// Whether the current hotkey is registered (another program may own the combination).
 pub fn hotkey_registered() -> bool {
@@ -147,6 +154,8 @@ const BLUR_WIDTH: f32 = 30.0;
 /// Gaussian blur strength (sigma) of the 模糊 brush.
 const BLUR_SIGMA: f32 = 9.0;
 const ERASER_RADIUS: f32 = 8.0;
+/// Corner radius of copied / saved screenshots, in points (macOS windows use about 10).
+const CORNER_RADIUS: f32 = 10.0;
 /// Mark colour (#FF3B30) as ARGB.
 const INK: u32 = 0xFFFF3B30;
 
@@ -178,6 +187,8 @@ enum Mark {
     Pen(Vec<P>),
     Arrow(P, P),
     Blur(Vec<P>),
+    /// Eraser path: wipes the pixels of earlier marks it passes over, back to the screenshot.
+    Erase(Vec<P>),
 }
 
 fn dist_to_segment(p: P, a: P, b: P) -> f32 {
@@ -316,6 +327,16 @@ impl Gfx {
     unsafe fn new(dc: HDC) -> Gfx {
         let mut g = std::ptr::null_mut();
         gp::GdipCreateFromHDC(dc, &mut g);
+        Self::setup(g)
+    }
+
+    unsafe fn on_image(img: *mut gp::GpBitmap) -> Gfx {
+        let mut g = std::ptr::null_mut();
+        gp::GdipGetImageGraphicsContext(img as *mut gp::GpImage, &mut g);
+        Self::setup(g)
+    }
+
+    unsafe fn setup(g: *mut gp::GpGraphics) -> Gfx {
         gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
         gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHalf);
         Gfx(g)
@@ -382,15 +403,7 @@ impl Gfx {
     }
 
     unsafe fn round_rect(&self, r: RECT, radius: f32, fill: u32, stroke: Option<(u32, f32)>) {
-        let (l, t, rr, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
-        let d = (radius * 2.0).min(rr - l).min(b - t);
-        let mut path = std::ptr::null_mut();
-        gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
-        gp::GdipAddPathArc(path, l, t, d, d, 180.0, 90.0);
-        gp::GdipAddPathArc(path, rr - d, t, d, d, 270.0, 90.0);
-        gp::GdipAddPathArc(path, rr - d, b - d, d, d, 0.0, 90.0);
-        gp::GdipAddPathArc(path, l, b - d, d, d, 90.0, 90.0);
-        gp::GdipClosePathFigure(path);
+        let path = round_path(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32, radius);
         let mut brush = std::ptr::null_mut();
         gp::GdipCreateSolidFill(fill, &mut brush);
         gp::GdipFillPath(self.0, brush as *mut gp::GpBrush, path);
@@ -405,6 +418,55 @@ impl Gfx {
     }
 }
 
+/// A rounded rectangle as a new GDI+ path (the caller deletes it).
+unsafe fn round_path(l: f32, t: f32, r: f32, b: f32, radius: f32) -> *mut gp::GpPath {
+    let d = (radius * 2.0).min(r - l).min(b - t).max(0.01);
+    let mut path = std::ptr::null_mut();
+    gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
+    gp::GdipAddPathArc(path, l, t, d, d, 180.0, 90.0);
+    gp::GdipAddPathArc(path, r - d, t, d, d, 270.0, 90.0);
+    gp::GdipAddPathArc(path, r - d, b - d, d, d, 0.0, 90.0);
+    gp::GdipAddPathArc(path, l, b - d, d, d, 90.0, 90.0);
+    gp::GdipClosePathFigure(path);
+    path
+}
+
+/// Makes the pixels outside a rounded rectangle transparent (RGBA, straight alpha), with
+/// anti-aliased edges: 4×4 samples per pixel, only in the corner squares.
+fn round_corners(rgba: &mut [u8], w: usize, h: usize, radius: f32) {
+    let rad = radius.floor() as usize;
+    if rad < 1 {
+        return;
+    }
+    for cy in 0..rad.min(h) {
+        for cx in 0..rad.min(w) {
+            let mut inside = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let (x, y) = (cx as f32 + (sx as f32 + 0.5) / 4.0, cy as f32 + (sy as f32 + 0.5) / 4.0);
+                    let (dx, dy) = (radius - x, radius - y);
+                    if dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= radius * radius {
+                        inside += 1;
+                    }
+                }
+            }
+            if inside == 16 {
+                continue;
+            }
+            let a = (inside * 255 / 16) as u8;
+            // The same coverage at all four corners (mirrored).
+            for (x, y) in [(cx, cy), (w - 1 - cx, cy), (cx, h - 1 - cy), (w - 1 - cx, h - 1 - cy)] {
+                rgba[(y * w + x) * 4 + 3] = a;
+            }
+        }
+    }
+}
+
+/// Corner radius in pixels for a selection, never more than half its shorter side.
+fn corner_px(r: &RECT, scale: f32) -> f32 {
+    (CORNER_RADIUS * scale).min((r.right - r.left).min(r.bottom - r.top) as f32 / 2.0)
+}
+
 impl Drop for Gfx {
     fn drop(&mut self) {
         unsafe {
@@ -413,46 +475,127 @@ impl Drop for Gfx {
     }
 }
 
+/// A pen that paints the blurred screen (a texture brush in overlay coordinates): overlapping
+/// blur strokes just paint the same blur again, never cancel out.
+struct BlurPen {
+    bmp: *mut gp::GpBitmap,
+    tex: *mut gp::GpTexture,
+    pen: *mut gp::GpPen,
+}
+
+impl BlurPen {
+    unsafe fn new(blur: &Surface, width: f32) -> BlurPen {
+        const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
+        let mut bmp = std::ptr::null_mut();
+        gp::GdipCreateBitmapFromScan0(blur.w, blur.h, blur.w * 4, PIXEL_FORMAT_32BPP_RGB, Some(blur.bits as *const u8), &mut bmp);
+        let mut tex = std::ptr::null_mut();
+        gp::GdipCreateTexture(bmp as *mut gp::GpImage, gp::WrapModeClamp, &mut tex);
+        let mut pen = std::ptr::null_mut();
+        gp::GdipCreatePen2(tex as *mut gp::GpBrush, width, gp::UnitPixel, &mut pen);
+        round_caps(pen);
+        BlurPen { bmp, tex, pen }
+    }
+}
+
+impl Drop for BlurPen {
+    fn drop(&mut self) {
+        unsafe {
+            gp::GdipDeletePen(self.pen);
+            gp::GdipDeleteBrush(self.tex as *mut gp::GpBrush);
+            gp::GdipDisposeImage(self.bmp as *mut gp::GpImage);
+        }
+    }
+}
+
+unsafe fn round_caps(pen: *mut gp::GpPen) {
+    gp::GdipSetPenStartCap(pen, gp::LineCapRound);
+    gp::GdipSetPenEndCap(pen, gp::LineCapRound);
+    gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
+}
+
+unsafe fn stroke_path(g: &Gfx, pen: *mut gp::GpPen, pts: &[P]) {
+    let mut v: Vec<gp::PointF> = pts.iter().map(|p| gp::PointF { X: p.x, Y: p.y }).collect();
+    if v.len() == 1 {
+        v.push(gp::PointF { X: v[0].X + 0.01, Y: v[0].Y });
+    }
+    if !v.is_empty() {
+        gp::GdipDrawLines(g.0, pen, v.as_ptr(), v.len() as i32);
+    }
+}
+
 /// Draws the marks onto `dc`, whose (0, 0) is overlay point (`ox`, `oy`), clipped to `clip`
-/// (overlay coordinates). Blur first, then ink, as on the Mac.
+/// (overlay coordinates). Blur below ink, as on the Mac. Eraser paths wipe the earlier marks
+/// they cross back to the screenshot, pixel by pixel.
 unsafe fn draw_marks(dc: HDC, ox: i32, oy: i32, clip: RECT, marks: &[Mark], blur: Option<&Surface>, scale: f32) {
     let local = RECT { left: clip.left - ox, top: clip.top - oy, right: clip.right - ox, bottom: clip.bottom - oy };
     let g = Gfx::new(dc);
     g.clip(local);
     g.translate(-(ox as f32), -(oy as f32));
-    // Blur strokes are drawn with a pen whose paint is the blurred screen (a texture brush in
-    // overlay coordinates): overlapping strokes just paint the same blur again, never cancel out.
-    if let Some(blur) = blur {
-        let lines: Vec<&Vec<P>> = marks.iter().filter_map(|m| if let Mark::Blur(p) = m { Some(p) } else { None }).collect();
-        if !lines.is_empty() {
-            const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
-            let mut bmp = std::ptr::null_mut();
-            gp::GdipCreateBitmapFromScan0(blur.w, blur.h, blur.w * 4, PIXEL_FORMAT_32BPP_RGB, Some(blur.bits as *const u8), &mut bmp);
-            let mut tex = std::ptr::null_mut();
-            gp::GdipCreateTexture(bmp as *mut gp::GpImage, gp::WrapModeClamp, &mut tex);
-            let mut pen = std::ptr::null_mut();
-            gp::GdipCreatePen2(tex as *mut gp::GpBrush, BLUR_WIDTH * scale, gp::UnitPixel, &mut pen);
-            gp::GdipSetPenStartCap(pen, gp::LineCapRound);
-            gp::GdipSetPenEndCap(pen, gp::LineCapRound);
-            gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
-            for pts in lines {
-                let mut v: Vec<gp::PointF> = pts.iter().map(|p| gp::PointF { X: p.x, Y: p.y }).collect();
-                if v.len() == 1 {
-                    v.push(gp::PointF { X: v[0].X + 0.01, Y: v[0].Y });
+    let blur_pen = blur.filter(|_| marks.iter().any(|m| matches!(m, Mark::Blur(_)))).map(|b| BlurPen::new(b, BLUR_WIDTH * scale));
+    if !marks.iter().any(|m| matches!(m, Mark::Erase(_))) {
+        // Nothing to wipe: draw straight onto the target.
+        if let Some(bp) = &blur_pen {
+            for m in marks {
+                if let Mark::Blur(pts) = m {
+                    stroke_path(&g, bp.pen, pts);
                 }
-                gp::GdipDrawLines(g.0, pen, v.as_ptr(), v.len() as i32);
             }
-            gp::GdipDeletePen(pen);
-            gp::GdipDeleteBrush(tex as *mut gp::GpBrush);
-            gp::GdipDisposeImage(bmp as *mut gp::GpImage);
         }
+        for m in marks {
+            draw_ink(&g, m, scale);
+        }
+        return;
     }
-    for m in marks {
-        match m {
-            Mark::Pen(pts) => g.lines(pts, INK, PEN_WIDTH * scale),
-            Mark::Arrow(a, b) => draw_arrow(&g, *a, *b, INK, scale),
-            Mark::Blur(_) => {}
+    // With an eraser: blur and ink each go to a transparent layer the size of the clip, in
+    // order, the eraser clearing both; then the layers are laid over the screenshot.
+    let (w, h) = ((clip.right - clip.left).max(1), (clip.bottom - clip.top).max(1));
+    const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+    let mut layers = [std::ptr::null_mut(), std::ptr::null_mut()];
+    for l in layers.iter_mut() {
+        gp::GdipCreateBitmapFromScan0(w, h, 0, PIXEL_FORMAT_32BPP_PARGB, None, l);
+    }
+    {
+        let lg = layers.map(|l| {
+            let lg = Gfx::on_image(l);
+            gp::GdipGraphicsClear(lg.0, 0);
+            lg.translate(-(clip.left as f32), -(clip.top as f32));
+            lg
+        });
+        let mut eraser = std::ptr::null_mut();
+        gp::GdipCreatePen1(0, ERASER_RADIUS * 2.0 * scale, gp::UnitPixel, &mut eraser);
+        round_caps(eraser);
+        for m in marks {
+            match m {
+                Mark::Blur(pts) => {
+                    if let Some(bp) = &blur_pen {
+                        stroke_path(&lg[0], bp.pen, pts);
+                    }
+                }
+                Mark::Erase(pts) => {
+                    for l in &lg {
+                        gp::GdipSetCompositingMode(l.0, gp::CompositingModeSourceCopy);
+                        stroke_path(l, eraser, pts);
+                        gp::GdipSetCompositingMode(l.0, gp::CompositingModeSourceOver);
+                    }
+                }
+                _ => draw_ink(&lg[1], m, scale),
+            }
         }
+        gp::GdipDeletePen(eraser);
+    }
+    gp::GdipSetPixelOffsetMode(g.0, gp::PixelOffsetModeNone);
+    gp::GdipSetInterpolationMode(g.0, gp::InterpolationModeNearestNeighbor);
+    for l in layers {
+        gp::GdipDrawImageRectI(g.0, l as *mut gp::GpImage, clip.left, clip.top, w, h);
+        gp::GdipDisposeImage(l as *mut gp::GpImage);
+    }
+}
+
+unsafe fn draw_ink(g: &Gfx, m: &Mark, scale: f32) {
+    match m {
+        Mark::Pen(pts) => g.lines(pts, INK, PEN_WIDTH * scale),
+        Mark::Arrow(a, b) => draw_arrow(g, *a, *b, INK, scale),
+        Mark::Blur(_) | Mark::Erase(_) => {}
     }
 }
 
@@ -481,7 +624,7 @@ const SLOTS: [Option<(Item, u16, &str)>; 12] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔 (P)")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 (A)：拖动画出；或点两下定起点和终点，右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊 (B)")),
-    Some((Item::Tool(Tool::Eraser), 0xE75C, "橡皮擦 (X)：划过标注即可擦掉")),
+    Some((Item::Tool(Tool::Eraser), 0xE75C, "橡皮擦 (X)：擦掉划过的画笔、箭头和模糊")),
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
@@ -507,7 +650,7 @@ enum Drag {
     Drawing,
     /// Dragging out an arrow, or (if the mouse barely moves) the first of two clicks.
     Arrowing(P),
-    /// Wiping marks away.
+    /// Wiping marks away along a path.
     Erasing,
 }
 
@@ -539,8 +682,6 @@ struct Overlay {
     marks: Vec<Mark>,
     /// Earlier states of `marks`, for 撤销 (also brings back what the eraser removed).
     history: Vec<Vec<Mark>>,
-    erased_in_drag: bool,
-    last_eraser: Option<P>,
     /// The line being drawn right now.
     live: Option<Mark>,
     /// Arrow by clicks: first point set, waiting for the second.
@@ -654,8 +795,6 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             tool: None,
             marks: Vec::new(),
             history: Vec::new(),
-            erased_in_drag: false,
-            last_eraser: None,
             live: None,
             arrow_start: None,
             pending_arrow: None,
@@ -858,27 +997,27 @@ impl Overlay {
         }
     }
 
-    fn erase(&mut self, p: P) {
+    /// Whether an eraser path passes over any mark (otherwise it is not worth an undo step).
+    fn wipes_anything(&self, path: &[P]) -> bool {
         let s = self.scale;
-        let before = self.marks.len();
-        self.marks.retain(|m| {
-            let near = |pts: &[P], half: f32| {
-                let reach = (ERASER_RADIUS + half) * s;
-                match pts {
-                    [] => false,
-                    [one] => p.dist(*one) <= reach,
-                    _ => pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach),
+        path.iter().any(|&p| {
+            self.marks.iter().any(|m| {
+                let near = |pts: &[P], half: f32| {
+                    let reach = (ERASER_RADIUS + half) * s;
+                    match pts {
+                        [] => false,
+                        [one] => p.dist(*one) <= reach,
+                        _ => pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach),
+                    }
+                };
+                match m {
+                    Mark::Pen(pts) => near(pts, PEN_WIDTH / 2.0),
+                    Mark::Blur(pts) => near(pts, BLUR_WIDTH / 2.0),
+                    Mark::Arrow(a, b) => near(&[*a, *b], ARROW_WIDTH * 2.5),
+                    Mark::Erase(_) => false,
                 }
-            };
-            !match m {
-                Mark::Pen(pts) => near(pts, PEN_WIDTH / 2.0),
-                Mark::Blur(pts) => near(pts, BLUR_WIDTH / 2.0),
-                Mark::Arrow(a, b) => near(&[*a, *b], ARROW_WIDTH * 2.0),
-            }
-        });
-        if self.marks.len() != before {
-            self.erased_in_drag = true;
-        }
+            })
+        })
     }
 
     fn ensure_blur(&mut self) {
@@ -925,6 +1064,9 @@ impl Overlay {
         for px in out.pixels().as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
+        if !edit && ROUNDED.load(Ordering::Relaxed) {
+            round_corners(&mut rgba, w as usize, h as usize, corner_px(&r, self.scale));
+        }
         let s = self.scale;
         let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];
         let marks = if edit {
@@ -934,6 +1076,7 @@ impl Overlay {
                     Mark::Pen(pts) => PixelMark { kind: "pen", points: pts.iter().map(local).collect(), width: PEN_WIDTH * s },
                     Mark::Arrow(a, b) => PixelMark { kind: "arrow", points: vec![local(a), local(b)], width: ARROW_WIDTH * s },
                     Mark::Blur(pts) => PixelMark { kind: "blur", points: pts.iter().map(local).collect(), width: BLUR_WIDTH * s },
+                    Mark::Erase(pts) => PixelMark { kind: "eraser", points: pts.iter().map(local).collect(), width: ERASER_RADIUS * 2.0 * s },
                 })
                 .collect()
         } else {
@@ -1000,6 +1143,22 @@ impl Overlay {
             all.extend(self.live.clone());
             draw_marks(dc, 0, 0, sel, &all, self.blur.as_ref(), self.scale);
         }
+        let rounded = ROUNDED.load(Ordering::Relaxed);
+        if let Some(r) = shown.filter(|_| rounded) {
+            // Preview of the rounded result: the corners outside it stay dimmed.
+            let g = Gfx::new(dc);
+            let path = round_path(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32, corner_px(&r, self.scale));
+            gp::GdipAddPathRectangleI(path, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
+            let mut bmp = std::ptr::null_mut();
+            gp::GdipCreateBitmapFromScan0(self.dim.w, self.dim.h, self.dim.w * 4, PIXEL_FORMAT_32BPP_RGB, Some(self.dim.bits as *const u8), &mut bmp);
+            let mut tex = std::ptr::null_mut();
+            gp::GdipCreateTexture(bmp as *mut gp::GpImage, gp::WrapModeClamp, &mut tex);
+            gp::GdipFillPath(g.0, tex as *mut gp::GpBrush, path);
+            gp::GdipDeleteBrush(tex as *mut gp::GpBrush);
+            gp::GdipDisposeImage(bmp as *mut gp::GpImage);
+            gp::GdipDeletePath(path);
+        }
 
         // "1280 × 720" above the selection's top-left corner (inside it when there is no room).
         let label = shown.map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top));
@@ -1046,7 +1205,16 @@ impl Overlay {
             }
             if let Some(r) = shown {
                 let o = 0.75 * self.scale;
-                g.rect_outline(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, ACCENT, 1.5 * self.scale);
+                if rounded {
+                    let path = round_path(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, corner_px(&r, self.scale) + o);
+                    let mut pen = std::ptr::null_mut();
+                    gp::GdipCreatePen1(ACCENT, 1.5 * self.scale, gp::UnitPixel, &mut pen);
+                    gp::GdipDrawPath(g.0, pen, path);
+                    gp::GdipDeletePen(pen);
+                    gp::GdipDeletePath(path);
+                } else {
+                    g.rect_outline(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, ACCENT, 1.5 * self.scale);
+                }
             }
             if let Some(r) = self.sel {
                 if !matches!(self.drag, Drag::Selecting(_)) && !self.marking() {
@@ -1166,11 +1334,8 @@ impl Overlay {
                     }
                     Tool::Eraser => {
                         self.commit_pending_arrow();
-                        self.history.push(self.marks.clone());
-                        self.erased_in_drag = false;
+                        self.live = Some(Mark::Erase(vec![q]));
                         self.drag = Drag::Erasing;
-                        self.last_eraser = Some(q);
-                        self.erase(q);
                     }
                     Tool::Arrow => {
                         if let Some(a) = self.arrow_start.take() {
@@ -1218,7 +1383,7 @@ impl Overlay {
             Drag::Drawing => {
                 let Some(sel) = self.sel else { return };
                 let q = P::of(clamp_point(p, &sel));
-                if let Some(Mark::Pen(pts) | Mark::Blur(pts)) = &mut self.live {
+                if let Some(Mark::Pen(pts) | Mark::Blur(pts) | Mark::Erase(pts)) = &mut self.live {
                     pts.push(q);
                 }
             }
@@ -1228,15 +1393,11 @@ impl Overlay {
                 self.live = (q.dist(start) > 4.0).then_some(Mark::Arrow(start, q));
             }
             Drag::Erasing => {
-                // Check along the whole way the pointer went, not only where events landed.
-                let to = P::of(p);
-                let from = self.last_eraser.unwrap_or(to);
-                let steps = ((to.dist(from) / 3.0) as usize).max(1);
-                for i in 1..=steps {
-                    let t = i as f32 / steps as f32;
-                    self.erase(P { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t });
+                let Some(sel) = self.sel else { return };
+                let q = P::of(clamp_point(p, &sel));
+                if let Some(Mark::Erase(pts)) = &mut self.live {
+                    pts.push(q);
                 }
-                self.last_eraser = Some(to);
             }
             Drag::Pending(start) => {
                 if (p.x - start.x).abs().max((p.y - start.y).abs()) > 3 {
@@ -1285,11 +1446,12 @@ impl Overlay {
         }
         match self.drag {
             Drag::Erasing => {
-                // Nothing was wiped: this drag is not an undo step.
-                if !self.erased_in_drag {
-                    self.history.pop();
+                // Only a path that wiped something becomes an undo step.
+                if let Some(Mark::Erase(pts)) = self.live.take() {
+                    if self.wipes_anything(&pts) {
+                        self.add_mark(Mark::Erase(pts));
+                    }
                 }
-                self.last_eraser = None;
             }
             Drag::Drawing => {
                 if let Some(m) = self.live.take() {
