@@ -9,7 +9,7 @@ mod pdf;
 #[cfg(windows)]
 mod snip;
 
-const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
+const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr"];
 
 fn is_pdf(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
@@ -25,11 +25,15 @@ fn is_image(path: &Path) -> bool {
 /// Reads an image file chosen by the user (open dialog or drag-and-drop) and
 /// returns the raw bytes; the WebView decodes them with createImageBitmap.
 /// Only image extensions are accepted, so the page can't use this to read arbitrary files.
+/// OpenEXR, which no browser reads, comes back already converted to PNG.
 #[tauri::command]
 fn read_image(path: String) -> Result<Response, String> {
     let p = Path::new(&path);
     if !is_image(p) {
         return Err(format!("不支持的文件格式：{}", p.display()));
+    }
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+        return exr_to_png(p).map(Response::new);
     }
     std::fs::read(p)
         .map(Response::new)
@@ -493,6 +497,36 @@ fn take_capture() -> Response {
 fn take_capture_marks() -> String {
     let marks = std::mem::take(&mut *CAPTURE_MARKS.lock().unwrap());
     if marks.is_empty() { "{}".into() } else { marks }
+}
+
+/// Decodes the first RGB(A) layer of an OpenEXR file into an sRGB PNG, the way image editors
+/// show EXR at exposure 0: linear light converted to sRGB, values above 1 clipped to white.
+/// The float pixels exist only while converting; the 8-bit result is all that is kept.
+fn exr_to_png(path: &Path) -> Result<Vec<u8>, String> {
+    use exr::prelude::{read_first_rgba_layer_from_file, Vec2};
+    struct Pixels {
+        width: usize,
+        rgba: Vec<u8>,
+    }
+    fn srgb(v: f32) -> u8 {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0 + 0.5) as u8
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let image = read_first_rgba_layer_from_file(
+        path,
+        |size: Vec2<usize>, _| Pixels { width: size.width(), rgba: vec![0; size.width() * size.height() * 4] },
+        |px: &mut Pixels, pos: Vec2<usize>, (r, g, b, a): (f32, f32, f32, f32)| {
+            let i = (pos.y() * px.width + pos.x()) * 4;
+            let alpha = if a.is_finite() { (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 } else { 255 };
+            px.rgba[i..i + 4].copy_from_slice(&[srgb(r), srgb(g), srgb(b), alpha]);
+        },
+    )
+    .map_err(|e| format!("无法读取 EXR 图片 {name}：{e}"))?;
+    let size = image.layer_data.size;
+    let pixels = image.layer_data.channel_data.pixels;
+    encode_png(size.width() as u32, size.height() as u32, &pixels.rgba)
 }
 
 fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
