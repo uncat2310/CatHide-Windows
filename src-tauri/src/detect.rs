@@ -55,10 +55,55 @@ pub fn detect(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path:
     Detection { lines, codes: codes(bgra, width, height), language, enhanced_error }
 }
 
-/// Just the text (Windows OCR), lines in reading order, for 翻译.
+/// Just the text, lines in reading order, for 识别文字 / 翻译. With the 增强识别 add-on
+/// (`enhanced`), PaddleOCR reads it (Chinese, Japanese, English); otherwise Windows OCR does.
+/// Lines in Korean or Japanese that Windows OCR has a language pack for replace the lines the
+/// main reader got wrong there.
 #[cfg(windows)]
-pub fn read_text(bgra: &[u8], width: u32, height: u32) -> String {
-    crate::translate::text_of(&ocr::recognize(bgra, width, height).0)
+pub fn read_text(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path::Path>) -> String {
+    let read_by_paddle = enhanced.and_then(|dir| crate::paddle::recognize(dir, bgra, width, height).ok()).filter(|l| !l.is_empty());
+    let paddle = read_by_paddle.is_some();
+    let mut lines = read_by_paddle.unwrap_or_else(|| ocr::recognize(bgra, width, height).0);
+    // Scripts the main reader can't do: Korean always, Japanese when Windows OCR read it.
+    let mut extra: Vec<(&str, fn(char) -> bool)> = vec![("ko", |c| matches!(c as u32, 0xAC00..=0xD7AF))];
+    if !paddle {
+        extra.push(("ja", |c| matches!(c as u32, 0x3040..=0x30FF)));
+    }
+    for (lang, script) in extra {
+        let Some(found) = ocr::recognize_in(lang, bgra, width, height) else { continue };
+        for line in found {
+            let text: String = line.words.iter().map(|w| w.text.as_str()).collect();
+            if text.chars().filter(|&c| script(c)).count() < 2 {
+                continue;
+            }
+            let r = line_rect(&line);
+            // Drop what the main reader made of the same spot.
+            lines.retain(|l| {
+                let o = line_rect(l);
+                let overlap_y = (r.y + r.h).min(o.y + o.h) - r.y.max(o.y);
+                let overlap_x = (r.x + r.w).min(o.x + o.w) - r.x.max(o.x);
+                !(overlap_y > 0.5 * r.h.min(o.h) && overlap_x > 0.0)
+            });
+            lines.push(line);
+        }
+    }
+    lines.sort_by(|a, b| {
+        let (ra, rb) = (line_rect(a), line_rect(b));
+        if (ra.y - rb.y).abs() < 0.5 * ra.h.min(rb.h) { ra.x.total_cmp(&rb.x) } else { ra.y.total_cmp(&rb.y) }
+    });
+    crate::translate::text_of(&lines)
+}
+
+#[cfg(windows)]
+fn line_rect(l: &Line) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for w in &l.words {
+        x0 = x0.min(w.rect.x);
+        y0 = y0.min(w.rect.y);
+        x1 = x1.max(w.rect.x + w.rect.w);
+        y1 = y1.max(w.rect.y + w.rect.h);
+    }
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
 }
 
 fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
@@ -184,11 +229,21 @@ mod ocr {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
-        run(bgra, width, height).unwrap_or_default()
+        engine().and_then(|e| run(&e, bgra, width, height)).unwrap_or_default()
     }
 
-    fn run(bgra: &[u8], width: u32, height: u32) -> windows::core::Result<(Vec<Line>, Option<String>)> {
-        let engine = engine()?;
+    /// With the OCR language pack for `lang` ("ja", "ko"…), if Windows has one installed.
+    pub fn recognize_in(lang: &str, bgra: &[u8], width: u32, height: u32) -> Option<Vec<Line>> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let langs = OcrEngine::AvailableRecognizerLanguages().ok()?;
+        let l = (0..langs.Size().ok()?).filter_map(|i| langs.GetAt(i).ok()).find(|l| l.LanguageTag().is_ok_and(|t| t.to_string().starts_with(lang)))?;
+        let engine = OcrEngine::TryCreateFromLanguage(&l).ok()?;
+        run(&engine, bgra, width, height).ok().map(|r| r.0)
+    }
+
+    fn run(engine: &OcrEngine, bgra: &[u8], width: u32, height: u32) -> windows::core::Result<(Vec<Line>, Option<String>)> {
         let language = engine.RecognizerLanguage()?.LanguageTag()?.to_string();
         // The engine takes at most MaxImageDimension (2600 today) per side: read big images in
         // overlapping tiles; the page drops the duplicates from the overlaps.

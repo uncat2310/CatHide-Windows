@@ -605,6 +605,8 @@ struct TranslateState {
     #[serde(rename = "baseUrl")]
     base_url: String,
     model: String,
+    target: String,
+    thinking: bool,
     /// An API key is saved (it is never sent back to the page).
     #[serde(rename = "hasKey")]
     has_key: bool,
@@ -613,7 +615,7 @@ struct TranslateState {
 #[cfg(windows)]
 fn translate_state() -> TranslateState {
     let c = translate::config();
-    TranslateState { provider: c.provider, base_url: c.base_url, model: c.model, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
+    TranslateState { provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
 }
 
 #[tauri::command]
@@ -626,10 +628,12 @@ fn translate_config() -> Result<TranslateState, String> {
 
 /// Saves the service settings; `key`: None keeps the saved key, "" deletes it.
 #[tauri::command]
-fn set_translate_config(app: AppHandle, provider: String, base_url: String, model: String, key: Option<String>) -> Result<TranslateState, String> {
+#[allow(clippy::too_many_arguments)]
+fn set_translate_config(app: AppHandle, provider: String, base_url: String, model: String, target: String, thinking: bool, key: Option<String>) -> Result<TranslateState, String> {
     #[cfg(windows)]
     {
-        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into() };
+        let target = if ["zh", "en", "ja", "ko"].contains(&target.as_str()) { target } else { "zh".into() };
+        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking };
         if let Some(key) = key {
             translate::save_key(key.trim())?;
         }
@@ -644,7 +648,19 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, provider, base_url, model, key);
+        let _ = (app, provider, base_url, model, target, thinking, key);
+        Err("这个平台暂不支持翻译".into())
+    }
+}
+
+/// The models the custom service offers (with the saved key), for the settings' picker.
+#[tauri::command]
+async fn translate_models(base_url: String) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    return on_own_thread(move || translate::models(&base_url)).await;
+    #[cfg(not(windows))]
+    {
+        let _ = base_url;
         Err("这个平台暂不支持翻译".into())
     }
 }
@@ -679,7 +695,7 @@ async fn translate_image(request: Request<'_>) -> Result<serde_json::Value, Stri
         let mut bgra = rgba.clone();
         bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
         let r = on_own_thread(move || {
-            let text = detect::read_text(&bgra, w, h);
+            let text = detect::read_text(&bgra, w, h, translate::addon().as_deref());
             if text.trim().is_empty() {
                 return Err("图里没有识别到文字".to_string());
             }
@@ -1219,7 +1235,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_test, translate_image])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -1238,7 +1254,10 @@ pub fn run() {
             #[cfg(windows)]
             auto_check(app.handle());
             #[cfg(windows)]
-            translate::set_config(load_translate_config(app.handle()));
+            {
+                translate::set_config(load_translate_config(app.handle()));
+                translate::set_addon_dir(addon_dir(app.handle()));
+            }
             #[cfg(windows)]
             if autostart::enabled() {
                 // Keep the entry pointing at this exe, wherever it has been moved.

@@ -17,18 +17,34 @@ const TIMEOUT: Duration = Duration::from_secs(40);
 pub struct Config {
     /// "bilibili" or "custom".
     pub provider: String,
-    /// Custom service: base URL (".../v1") or the full ".../chat/completions" address.
+    /// Custom service: base URL ("https://api.deepseek.com", ".../v1") or the full
+    /// ".../chat/completions" address.
     pub base_url: String,
     pub model: String,
+    /// Language to translate into: "zh", "en", "ja" or "ko".
+    pub target: String,
+    /// Let a reasoning model think first (slower; off unless the user turns it on).
+    pub thinking: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new() }
+        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false }
     }
 }
 
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
+/// The 增强识别 add-on folder: when it is installed, text is read with PaddleOCR (detect.rs).
+static ADDON: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
+
+pub fn set_addon_dir(dir: Option<std::path::PathBuf>) {
+    *ADDON.write().unwrap() = dir;
+}
+
+/// The add-on folder, if the add-on is installed now.
+pub fn addon() -> Option<std::path::PathBuf> {
+    ADDON.read().unwrap().clone().filter(|d| crate::paddle::installed(d))
+}
 
 pub fn set_config(c: Config) {
     *CONFIG.write().unwrap() = Some(c);
@@ -42,7 +58,7 @@ pub fn config() -> Config {
 pub struct Translated {
     pub original: String,
     pub text: String,
-    /// "英语" / "简体中文".
+    /// "简体中文", "英语", "日语" or "韩语" ("" for 识别文字).
     pub target: &'static str,
     /// Shown under the result: "哔哩哔哩 Index-Translate" or the custom model's name.
     pub provider: String,
@@ -52,12 +68,82 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
 }
 
-/// Chinese text goes to English; everything else (English, Japanese, Korean…) to Chinese.
-fn target_for(text: &str) -> &'static str {
-    let han = text.chars().filter(|&c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF)).count();
-    let kana_hangul = text.chars().filter(|&c| matches!(c as u32, 0x3040..=0x30FF | 0xAC00..=0xD7AF)).count();
+/// Language names as the prompt says them.
+fn language_name(code: &str) -> &'static str {
+    match code {
+        "en" => "英语",
+        "ja" => "日语",
+        "ko" => "韩语",
+        _ => "简体中文",
+    }
+}
+
+/// The text's own language, by script: kana → Japanese, hangul → Korean, mostly Han → Chinese.
+fn source_of(text: &str) -> &'static str {
+    let count = |f: fn(u32) -> bool| text.chars().filter(|&c| f(c as u32)).count();
+    let kana = count(|c| matches!(c, 0x3040..=0x30FF));
+    let hangul = count(|c| matches!(c, 0xAC00..=0xD7AF | 0x1100..=0x11FF));
+    let han = count(|c| matches!(c, 0x3400..=0x4DBF | 0x4E00..=0x9FFF));
     let letters = text.chars().filter(|c| c.is_alphabetic()).count().max(1);
-    if kana_hangul == 0 && han * 10 >= letters * 3 { "英语" } else { "简体中文" }
+    if kana * 20 >= letters { "ja" } else if hangul * 10 >= letters { "ko" } else if han * 10 >= letters * 3 { "zh" } else { "en" }
+}
+
+/// Into the chosen language; text already in it goes to English (or, for English, to Chinese).
+fn target_for(text: &str, chosen: &str) -> &'static str {
+    let chosen = match chosen {
+        "en" => "en",
+        "ja" => "ja",
+        "ko" => "ko",
+        _ => "zh",
+    };
+    if source_of(text) != chosen {
+        chosen
+    } else if chosen == "en" {
+        "zh"
+    } else {
+        "en"
+    }
+}
+
+/// The chat-completions address for whatever the user typed: "api.deepseek.com",
+/// "https://host/v1/", or the full ".../chat/completions".
+pub fn endpoint(base: &str, path: &str) -> Result<String, String> {
+    let mut b = base.trim().trim_end_matches('/').to_string();
+    if b.is_empty() {
+        return Err("请先填好接口地址".into());
+    }
+    if !b.contains("://") {
+        let local = b.starts_with("localhost") || b.starts_with("127.") || b.starts_with("192.168.") || b.starts_with("10.");
+        b = format!("{}{b}", if local { "http://" } else { "https://" });
+    }
+    if !(b.starts_with("https://") || b.starts_with("http://")) {
+        return Err("接口地址要以 https:// 或 http:// 开头".into());
+    }
+    for tail in ["/chat/completions", "/completions", "/models"] {
+        if let Some(stripped) = b.strip_suffix(tail) {
+            b = stripped.to_string();
+        }
+    }
+    Ok(format!("{}/{path}", b.trim_end_matches('/')))
+}
+
+/// Fields that switch a reasoning model's thinking on or off, in the dialect of the service.
+fn thinking_fields(url: &str, on: bool) -> serde_json::Value {
+    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("").to_ascii_lowercase();
+    let typed = serde_json::json!({ "thinking": { "type": if on { "enabled" } else { "disabled" } } });
+    if host.contains("deepseek.com") || host.contains("bigmodel.cn") || host.contains("z.ai") || host.contains("volces.com") || host.contains("moonshot") {
+        typed
+    } else if host.contains("openrouter.ai") {
+        serde_json::json!({ "reasoning": { "enabled": on } })
+    } else if host.contains("openai.com") {
+        // Only reasoning models take this; leave other models alone unless asked.
+        if on { serde_json::json!({ "reasoning_effort": "medium" }) } else { serde_json::json!({}) }
+    } else if host.starts_with("localhost:11434") || host.starts_with("127.0.0.1:11434") {
+        serde_json::json!({ "think": on })
+    } else {
+        // Qwen (DashScope), SiliconFlow, vLLM / SGLang servers and most others.
+        serde_json::json!({ "enable_thinking": on })
+    }
 }
 
 /// OCR lines as text, lines on lines of their own, in reading order. Words get a space between
@@ -89,43 +175,26 @@ pub fn text_of(lines: &[crate::detect::Line]) -> String {
     out.into_iter().map(|(_, _, s)| s).collect::<Vec<_>>().join("\n")
 }
 
-fn net(e: windows::core::Error) -> String {
-    format!("连接翻译服务失败（{}）", e.message())
-}
-
 /// Translates `text` with the configured service. Call from a thread of its own (WinRT waits).
 pub fn translate(text: &str) -> Result<Translated, String> {
-    use windows::core::HSTRING;
-    use windows::Foundation::Uri;
-    use windows::Web::Http::Headers::HttpCredentialsHeaderValue;
-    use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage, HttpStringContent};
     let text = text.trim();
     if text.is_empty() {
         return Err("没有识别到文字".into());
     }
-    unsafe {
-        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
-    }
     let cfg = config();
-    let target = target_for(text);
+    let target = language_name(target_for(text, &cfg.target));
     let custom = cfg.provider == "custom";
     let (url, model, provider) = if custom {
-        let base = cfg.base_url.trim().trim_end_matches('/');
-        if base.is_empty() || cfg.model.trim().is_empty() {
-            return Err("请先在设置 →「翻译」里填好接口地址和模型".into());
+        if cfg.model.trim().is_empty() {
+            return Err("请先在设置 →「翻译」里填好模型".into());
         }
-        let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
-        (url, cfg.model.trim().to_string(), cfg.model.trim().to_string())
+        (endpoint(&cfg.base_url, "chat/completions")?, cfg.model.trim().to_string(), cfg.model.trim().to_string())
     } else {
         (format!("{BILIBILI_URL}/chat/completions"), BILIBILI_MODEL.to_string(), "哔哩哔哩 Index-Translate".to_string())
     };
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("接口地址要以 https:// 或 http:// 开头".into());
-    }
-    let body = if custom {
+    let mut body = if custom {
         serde_json::json!({
             "model": model,
-            "temperature": 0,
             "stream": false,
             "messages": [
                 { "role": "system", "content": format!("你是专业翻译。把用户发来的文本翻译成{target}，保留原有换行，只输出译文，不要解释，不要加引号。") },
@@ -142,55 +211,133 @@ pub fn translate(text: &str) -> Result<Translated, String> {
             "messages": [{ "role": "user", "content": format!("请将以下文本翻译为{target}，直接输出翻译结果，不要进行任何解释。\n\n{text}") }],
         })
     };
-
-    let client = HttpClient::new().map_err(net)?;
-    let req = HttpRequestMessage::Create(&HttpMethod::Post().map_err(net)?, &Uri::CreateUri(&HSTRING::from(url.as_str())).map_err(|_| "接口地址格式不对".to_string())?).map_err(net)?;
-    let content = HttpStringContent::CreateFromStringWithEncodingAndMediaType(&HSTRING::from(body.to_string()), windows::Storage::Streams::UnicodeEncoding::Utf8, &HSTRING::from("application/json")).map_err(net)?;
-    req.SetContent(&content).map_err(net)?;
-    let headers = req.Headers().map_err(net)?;
-    headers.UserAgent().map_err(net)?.TryParseAdd(&HSTRING::from("CatHide-Windows")).map_err(net)?;
-    if custom {
-        if let Some(key) = load_key().filter(|k| !k.is_empty()) {
-            headers.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&HSTRING::from("Bearer"), &HSTRING::from(key)).map_err(net)?).map_err(net)?;
+    let thinking = custom.then(|| thinking_fields(&url, cfg.thinking)).filter(|f| f.as_object().is_some_and(|o| !o.is_empty()));
+    if custom && !cfg.thinking {
+        body["temperature"] = 0.into();
+    }
+    let key = if custom { load_key().filter(|k| !k.is_empty()) } else { None };
+    let timeout = if custom && cfg.thinking { Duration::from_secs(120) } else { TIMEOUT };
+    let mut with = body.clone();
+    if let Some(f) = &thinking {
+        for (k, v) in f.as_object().unwrap() {
+            with[k] = v.clone();
         }
     }
-    // WinRT's HttpClient has no timeout of its own: poll, and give up after TIMEOUT.
-    let op = client.SendRequestAsync(&req).map_err(net)?;
-    let start = Instant::now();
-    loop {
-        use windows_future::AsyncStatus;
-        match op.Status().map_err(net)? {
-            AsyncStatus::Started if start.elapsed() < TIMEOUT => std::thread::sleep(Duration::from_millis(40)),
-            AsyncStatus::Started => {
-                let _ = op.Cancel();
-                return Err("翻译服务超过 40 秒没有回应，请稍后再试".into());
-            }
-            _ => break,
-        }
+    let json = match post_json(&url, &with, key.as_deref(), timeout) {
+        // A service that doesn't know the thinking switch: once more without it.
+        Err(Failure::Status(400, _)) if thinking.is_some() => post_json(&url, &body, key.as_deref(), timeout),
+        r => r,
     }
-    let resp = op.GetResults().map_err(net)?;
-    let status = resp.StatusCode().map_err(net)?.0;
-    let raw = resp.Content().map_err(net)?.ReadAsStringAsync().map_err(net)?.join().map_err(net)?.to_string();
-    if !(200..300).contains(&status) {
-        let msg = serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or_else(|| raw.chars().take(160).collect());
-        return Err(match status {
-            401 | 403 => format!("翻译服务拒绝了请求（{status}），请检查 API Key：{msg}"),
-            404 => format!("找不到接口或模型（404），请检查接口地址和模型名：{msg}"),
-            429 => "请求太频繁或额度用完了（429），请稍后再试".into(),
-            _ => format!("翻译服务出错（{status}）：{msg}"),
-        });
-    }
-    let json: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "翻译服务返回的内容看不懂".to_string())?;
-    let mut out = json["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string();
-    // Reasoning models (e.g. deepseek-r1 through Ollama) may wrap their thinking in <think>.
+    .map_err(|f| f.message(timeout))?;
+    let mut out = match &json["choices"][0]["message"]["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        // Some services send content as a list of parts.
+        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    };
+    // Reasoning models may wrap their thinking in <think> (DeepSeek-R1 through Ollama, Qwen3…).
     if let Some(end) = out.find("</think>") {
         out = out[end + "</think>".len()..].to_string();
     }
     let out = out.trim().to_string();
     if out.is_empty() {
-        return Err("翻译服务没有返回译文".into());
+        return Err("翻译服务没有返回译文（可能是模型只输出了思考过程，可以关掉思考模式再试）".into());
     }
     Ok(Translated { original: text.to_string(), text: out, target, provider })
+}
+
+/// The models a custom service offers (GET /models), for the settings' picker.
+pub fn models(base_url: &str) -> Result<Vec<String>, String> {
+    let url = endpoint(base_url, "models")?;
+    let key = load_key().filter(|k| !k.is_empty());
+    let json = request("GET", &url, None, key.as_deref(), TIMEOUT).map_err(|f| f.message(TIMEOUT))?;
+    let mut ids: Vec<String> = json["data"].as_array().or(json["models"].as_array()).map(|a| a.iter().filter_map(|m| m["id"].as_str().or(m["name"].as_str()).map(String::from)).collect()).unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err("这个服务没有返回模型列表，请手动填写模型名".into());
+    }
+    Ok(ids)
+}
+
+enum Failure {
+    Net(String),
+    Timeout,
+    Status(u16, String),
+    Garbled,
+}
+
+impl Failure {
+    fn message(self, timeout: Duration) -> String {
+        match self {
+            Failure::Net(m) => format!("连接翻译服务失败（{m}）"),
+            Failure::Timeout => format!("翻译服务超过 {} 秒没有回应，请稍后再试（开着思考模式时会慢很多）", timeout.as_secs()),
+            Failure::Garbled => "翻译服务返回的内容看不懂，请检查接口地址".into(),
+            Failure::Status(status, msg) => match status {
+                401 | 403 => format!("翻译服务拒绝了请求（{status}），请检查 API Key：{msg}"),
+                402 => format!("账户余额不足（402）：{msg}"),
+                404 => format!("找不到接口或模型（404），请检查接口地址和模型名：{msg}"),
+                429 => "请求太频繁或额度用完了（429），请稍后再试".into(),
+                _ => format!("翻译服务出错（{status}）：{msg}"),
+            },
+        }
+    }
+}
+
+fn post_json(url: &str, body: &serde_json::Value, key: Option<&str>, timeout: Duration) -> Result<serde_json::Value, Failure> {
+    request("POST", url, Some(body), key, timeout)
+}
+
+fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Option<&str>, timeout: Duration) -> Result<serde_json::Value, Failure> {
+    use windows::core::HSTRING;
+    use windows::Foundation::Uri;
+    use windows::Web::Http::Headers::HttpCredentialsHeaderValue;
+    use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage, HttpStringContent};
+    let net = |e: windows::core::Error| Failure::Net(e.message().to_string());
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+    }
+    let client = HttpClient::new().map_err(net)?;
+    let verb = if method == "GET" { HttpMethod::Get() } else { HttpMethod::Post() }.map_err(net)?;
+    let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|_| Failure::Net("接口地址格式不对".into()))?;
+    let req = HttpRequestMessage::Create(&verb, &uri).map_err(net)?;
+    if let Some(body) = body {
+        let content = HttpStringContent::CreateFromStringWithEncodingAndMediaType(&HSTRING::from(body.to_string()), windows::Storage::Streams::UnicodeEncoding::Utf8, &HSTRING::from("application/json")).map_err(net)?;
+        req.SetContent(&content).map_err(net)?;
+    }
+    let headers = req.Headers().map_err(net)?;
+    headers.UserAgent().map_err(net)?.TryParseAdd(&HSTRING::from("CatHide-Windows")).map_err(net)?;
+    if let Some(key) = key {
+        // "Bearer sk-…" pasted whole works too.
+        let key = key.trim().trim_start_matches("Bearer ").trim();
+        headers.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&HSTRING::from("Bearer"), &HSTRING::from(key)).map_err(net)?).map_err(net)?;
+    }
+    // WinRT's HttpClient has no timeout of its own: poll, and give up after `timeout`.
+    let op = client.SendRequestAsync(&req).map_err(net)?;
+    let start = Instant::now();
+    loop {
+        use windows_future::AsyncStatus;
+        match op.Status().map_err(net)? {
+            AsyncStatus::Started if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(40)),
+            AsyncStatus::Started => {
+                let _ = op.Cancel();
+                return Err(Failure::Timeout);
+            }
+            _ => break,
+        }
+    }
+    let resp = op.GetResults().map_err(net)?;
+    let status = resp.StatusCode().map_err(net)?.0 as u16;
+    let raw = resp.Content().map_err(net)?.ReadAsStringAsync().map_err(net)?.join().map_err(net)?.to_string();
+    if !(200..300).contains(&status) {
+        let v = serde_json::from_str::<serde_json::Value>(&raw).ok();
+        let msg = v
+            .as_ref()
+            .and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).map(String::from))
+            .unwrap_or_else(|| raw.chars().take(160).collect());
+        return Err(Failure::Status(status, msg));
+    }
+    serde_json::from_str(&raw).map_err(|_| Failure::Garbled)
 }
 
 // ----- API key in Windows' Credential Manager (per user, never in a file)
