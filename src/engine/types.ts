@@ -42,7 +42,8 @@ export const DEFAULT_GLASS: GlassParams = {
   refract: 38,
   bezel: 28,
   blur: 4,
-  ca: 0.2,
+  // Just a trace of colour at the edge.
+  ca: 0.07,
   spec: 1,
   // 0 = every glass panel keeps its own clean outline. Above 0, nearby panels flow into each other
   // (the "liquid" merge from the prototype), which stretches capsule ends into droplets in a toolbar.
