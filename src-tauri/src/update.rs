@@ -148,6 +148,9 @@ pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), Str
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             hash.update(&bytes);
             done += n as u64;
+            if done > total {
+                break; // more than the release says: fails the check below
+            }
             if done >= reported + (1 << 19) || done == total {
                 reported = done;
                 progress(done.min(total), total);

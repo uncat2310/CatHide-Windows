@@ -44,7 +44,8 @@ pub fn capture(area: RECT, done: impl FnOnce(Vec<u8>, u32, u32) + Send + 'static
     });
 }
 
-unsafe fn grab(area: RECT) -> Vec<u32> {
+/// The screen's pixels in `area` (BGRA as u32), nothing saved.
+pub(crate) unsafe fn grab(area: RECT) -> Vec<u32> {
     let (w, h) = (area.right - area.left, area.bottom - area.top);
     let screen = GetDC(None);
     let mem = CreateCompatibleDC(Some(screen));
@@ -384,6 +385,8 @@ unsafe fn render_bar(hwnd: HWND) {
     let radius = bh as f32 / 2.0;
     let glass = crate::glass::panel(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark);
     // The window: the glass with a soft shadow around it.
+    let pixels = crate::glass::with_shadow(&glass, bw, bh, pad, radius, s);
+    drop(glass);
     let (ww, wh) = (bw + pad * 2, bh + pad * 2);
     let screen = GetDC(None);
     let mem = CreateCompatibleDC(Some(screen));
@@ -395,40 +398,10 @@ unsafe fn render_bar(hwnd: HWND) {
     if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
         let old = SelectObject(mem, bmp.into());
         let out = std::slice::from_raw_parts_mut(bits as *mut u8, (ww * wh * 4) as usize);
-        for y in 0..wh {
-            for x in 0..ww {
-                let o = ((y * ww + x) * 4) as usize;
-                let (gx, gy) = (x - pad, y - pad);
-                if gx >= 0 && gy >= 0 && gx < bw && gy < bh {
-                    let i = ((gy * bw + gx) * 4) as usize;
-                    if glass[i + 3] > 0 {
-                        // Glass over its shadow.
-                        let a = glass[i + 3] as u32;
-                        let sh = shadow_alpha(gx as f32 + 0.5, gy as f32 + 0.5 - 2.0 * s, bw as f32, bh as f32, radius, pad as f32);
-                        let under = sh * (255 - a) / 255;
-                        out[o] = glass[i];
-                        out[o + 1] = glass[i + 1];
-                        out[o + 2] = glass[i + 2];
-                        out[o + 3] = (a + under).min(255) as u8;
-                        continue;
-                    }
-                }
-                let sh = shadow_alpha(gx as f32 + 0.5, gy as f32 + 0.5 - 2.0 * s, bw as f32, bh as f32, radius, pad as f32);
-                out[o..o + 4].copy_from_slice(&[0, 0, 0, sh as u8]);
-            }
-        }
+        out.copy_from_slice(&pixels);
         draw_bar_text(bits as *mut u8, ww, wh, RECT { left: pad, top: pad, right: pad + bw, bottom: pad + bh }, dark);
         if TEST_DUMP.swap(false, Ordering::Relaxed) {
-            // Over a mid grey, as a picture to look at.
-            let rgba: Vec<u8> = out
-                .chunks(4)
-                .flat_map(|p| {
-                    let a = p[3] as u32;
-                    let over = |c: u8| (c as u32 + 128 * (255 - a) / 255).min(255) as u8;
-                    [over(p[2]), over(p[1]), over(p[0]), 255]
-                })
-                .collect();
-            if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &rgba) {
+            if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &crate::glass::over_grey(out)) {
                 let _ = std::fs::write(TEST_OUT, png);
             }
         }
@@ -442,15 +415,6 @@ unsafe fn render_bar(hwnd: HWND) {
     }
     let _ = DeleteDC(mem);
     ReleaseDC(None, screen);
-}
-
-/// A soft drop shadow's alpha at (x, y) around a rounded rectangle of `w`×`h`.
-fn shadow_alpha(x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) -> u32 {
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    let (qx, qy) = ((x - cx).abs() - (cx - r), (y - cy).abs() - (cy - r));
-    let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-    let t = (1.0 - d.max(0.0) / spread).clamp(0.0, 1.0);
-    (t * t * 70.0) as u32
 }
 
 /// "长截图 · 已截 3 屏" and the hint, on the glass (GDI+ onto the premultiplied pixels).

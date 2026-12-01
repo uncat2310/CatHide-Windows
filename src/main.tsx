@@ -1,9 +1,12 @@
-import { StrictMode } from "react";
+import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
-import { Popup } from "./components/Popup";
-import { LongShot } from "./components/LongShot";
 import "./styles.css";
+
+// Each window loads only its own code: the 划词 popup and the 长截图 window open faster and use
+// less memory without the editor.
+const App = lazy(() => import("./App"));
+const Popup = lazy(() => import("./components/Popup").then((m) => ({ default: m.Popup })));
+const LongShot = lazy(() => import("./components/LongShot").then((m) => ({ default: m.LongShot })));
 
 // .soft-scroll shows its scrollbar only while it scrolls (and a moment after).
 const timers = new WeakMap<Element, number>();
@@ -40,15 +43,23 @@ window.addEventListener(
 const label = (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } }).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
 const popup = location.hash === "#popup" || label === "popup";
 const long = location.hash === "#long" || label === "long";
-if (popup) {
-  document.documentElement.classList.add("popup-page");
+if (popup) document.documentElement.classList.add("popup-page");
+if (long) document.documentElement.classList.add("long-page");
+// The small windows follow the app's own light / dark choice, as the main window does (the long
+// window's Acrylic too).
+if (popup || long) {
   try {
     const theme = localStorage.getItem("catHide.appearance");
-    if (theme === "light" || theme === "dark") document.documentElement.setAttribute("data-theme", theme);
+    if (theme === "light" || theme === "dark") {
+      document.documentElement.setAttribute("data-theme", theme);
+      if (long) void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme)).catch(() => undefined);
+    }
   } catch {
     /* follow the system */
   }
 }
-
-if (long) document.documentElement.classList.add("long-page");
-createRoot(document.getElementById("root")!).render(<StrictMode>{popup ? <Popup /> : long ? <LongShot /> : <App />}</StrictMode>);
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <Suspense fallback={null}>{popup ? <Popup /> : long ? <LongShot /> : <App />}</Suspense>
+  </StrictMode>,
+);

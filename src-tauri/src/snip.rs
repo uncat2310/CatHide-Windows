@@ -489,7 +489,7 @@ impl Gfx {
 }
 
 /// A rounded rectangle as a new GDI+ path (the caller deletes it).
-unsafe fn round_path(l: f32, t: f32, r: f32, b: f32, radius: f32) -> *mut gp::GpPath {
+pub(crate) unsafe fn round_path(l: f32, t: f32, r: f32, b: f32, radius: f32) -> *mut gp::GpPath {
     let d = (radius * 2.0).min(r - l).min(b - t).max(0.01);
     let mut path = std::ptr::null_mut();
     gp::GdipCreatePath(gp::FillModeAlternate, &mut path);

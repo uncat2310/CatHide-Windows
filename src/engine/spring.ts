@@ -60,8 +60,14 @@ export class Spring {
   }
 }
 
+/** Steps every spring; true while any of them is still moving. */
 export function stepSprings(dt: number) {
-  for (const s of springs) s.step(dt);
+  let moving = false;
+  for (const s of springs) {
+    s.step(dt);
+    if (!s.settled) moving = true;
+  }
+  return moving;
 }
 
 export const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));

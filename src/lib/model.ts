@@ -46,4 +46,3 @@ export const THEME_NEXT: Record<ThemeMode, ThemeMode> = { system: "light", light
 export const MIN_BRUSH = 8;
 export const MAX_BRUSH = 120;
 export const DEFAULT_BRUSH = 36;
-export const BRUSH_STEP = 4;

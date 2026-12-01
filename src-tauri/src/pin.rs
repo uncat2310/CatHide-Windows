@@ -158,16 +158,22 @@ fn with<R>(f: impl FnOnce(&mut Pin) -> R) -> Option<R> {
     PIN.with(|p| p.borrow_mut().as_mut().map(f))
 }
 
+/// The pin's menu (glass, as the screenshot toolbar).
+pub fn entries() -> Vec<crate::menu::Entry> {
+    use crate::menu::Entry::{Item, Separator};
+    vec![
+        Item { id: MENU_COPY, label: "复制", key: "Ctrl+C" },
+        Item { id: MENU_SAVE, label: "另存为…", key: "Ctrl+S" },
+        Item { id: MENU_ACTUAL, label: "原始大小", key: "" },
+        Separator,
+        Item { id: MENU_CLOSE, label: "关闭", key: "Esc" },
+    ]
+}
+
 unsafe fn menu(hwnd: HWND, at: POINT) {
-    let Ok(m) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(m, MF_STRING, MENU_COPY, w!("复制\tCtrl+C"));
-    let _ = AppendMenuW(m, MF_STRING, MENU_SAVE, w!("另存为…\tCtrl+S"));
-    let _ = AppendMenuW(m, MF_STRING, MENU_ACTUAL, w!("原始大小"));
-    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(m, MF_STRING, MENU_CLOSE, w!("关闭\tEsc"));
-    let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None);
-    let _ = DestroyMenu(m);
-    command(hwnd, picked.0 as usize);
+    if let Some(id) = crate::menu::pick(Some(hwnd), at, entries()) {
+        command(hwnd, id);
+    }
 }
 
 unsafe fn command(hwnd: HWND, id: usize) {
