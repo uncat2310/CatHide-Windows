@@ -26,7 +26,8 @@ export const inkRgb = (c: InkColor | undefined) => (INK_COLORS.find((x) => x.id 
 export type InkWidth = "thin" | "medium" | "thick";
 export const INK_WIDTH_TITLE: Record<InkWidth, string> = { thin: "细", medium: "中", thick: "粗" };
 export function inkPixels(width: InkWidth, w: number, h: number) {
-  const m = Math.max(w, h);
+  // The width for a long screenshot (as referenceSide in strokes.ts).
+  const m = Math.max(w, h) > 2.5 * Math.min(w, h) ? Math.min(w, h) : Math.max(w, h);
   if (width === "thin") return Math.max(3, Math.round(m / 400));
   if (width === "medium") return Math.max(4, Math.round(m / 220));
   return Math.max(6, Math.round(m / 120));

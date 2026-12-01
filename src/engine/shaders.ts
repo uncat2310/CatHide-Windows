@@ -121,9 +121,10 @@ void main(){
     // to bring the backdrop to a readable brightness. Over suitable content nothing changes.
     if (fr > 0.001) {
       float tl = dot(uTintColor, vec3(0.299, 0.587, 0.114));
-      float needLight = (0.74 - l) / max(tl - l, 1e-3);
-      float needDark = (l - 0.30) / max(l - tl, 1e-3);
-      tint = max(tint, clamp(mix(needLight, needDark, uDark), 0.0, 0.9) * smoothstep(0.0, 0.08, fr));
+      // Only as much as reading needs, and never a solid sheet: the glass stays glass.
+      float needLight = (0.62 - l) / max(tl - l, 1e-3);
+      float needDark = (l - 0.36) / max(l - tl, 1e-3);
+      tint = max(tint, clamp(mix(needLight, needDark, uDark), 0.0, 0.58) * smoothstep(0.0, 0.08, fr));
     }
     g = mix(g, uTintColor, tint);
     g += mix(0.10, 0.05, uDark) * pow(1.0 - x, 4.0) * uSpec * 2.0;

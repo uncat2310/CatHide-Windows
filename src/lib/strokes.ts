@@ -58,9 +58,18 @@ export function sourceKey(s: Stroke) {
   return s.tool === "eraser" ? "original" : specKey(s);
 }
 
+/**
+ * The side sizes are measured against: the long side, except for a long screenshot (a page tall),
+ * where it is the width, so its brush, blur and lines match an ordinary screenshot's.
+ */
+export function referenceSide(w: number, h: number) {
+  const long = Math.max(w, h), short = Math.min(w, h);
+  return long > 2.5 * short ? short : long;
+}
+
 /** MosaicGranularity.blockSize(forPixelDimensions:) */
 export function blockSize(g: Granularity, w: number, h: number) {
-  const m = Math.max(w, h);
+  const m = referenceSide(w, h);
   if (g === "fine") return Math.max(6, Math.round(m / 110));
   if (g === "medium") return Math.max(10, Math.round(m / 65));
   return Math.max(16, Math.round(m / 38));
@@ -68,7 +77,7 @@ export function blockSize(g: Granularity, w: number, h: number) {
 
 /** MosaicGranularity.blurRadius(forPixelDimensions:) */
 export function blurRadius(g: Granularity, w: number, h: number) {
-  const m = Math.max(w, h);
+  const m = referenceSide(w, h);
   if (g === "fine") return Math.max(4, Math.round(m / 150));
   if (g === "medium") return Math.max(8, Math.round(m / 80));
   return Math.max(14, Math.round(m / 44));
@@ -81,5 +90,5 @@ export function solidGray(g: Granularity) {
 
 /** MosaicDocumentState.brushDiameterInOriginalPixels: the slider value is per 1000 px of the long side. */
 export function brushDiameter(brushSize: number, w: number, h: number) {
-  return Math.max(4, brushSize * (Math.max(w, h) / 1000));
+  return Math.max(4, brushSize * (referenceSide(w, h) / 1000));
 }

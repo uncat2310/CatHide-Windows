@@ -38,16 +38,17 @@ export interface GlassParams {
 
 /** Defaults tuned in the browser prototype. */
 export const DEFAULT_GLASS: GlassParams = {
-  refract: 22,
-  bezel: 18,
-  blur: 8,
-  ca: 0.12,
-  spec: 0.5,
+  // Liquid rather than frosted: a wide bending rim, little blur, bright specular edges.
+  refract: 32,
+  bezel: 24,
+  blur: 4.5,
+  ca: 0.16,
+  spec: 0.85,
   // 0 = every glass panel keeps its own clean outline. Above 0, nearby panels flow into each other
   // (the "liquid" merge from the prototype), which stretches capsule ends into droplets in a toolbar.
   merge: 0,
-  tint: 0.12,
-  sat: 1.25,
+  tint: 0.07,
+  sat: 1.5,
 };
 
 /** Image placement: screen position of the image's top-left corner and its scale, in CSS px. */
