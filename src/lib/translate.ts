@@ -51,9 +51,9 @@ export function translatePixels(rgba: Uint8Array, width: number, height: number,
 
 /** 原位翻译: the picture's paragraphs, where they are and their colours, and their translations
  * (null: already in the target language). Partial results arrive as "translate-overlay-partial". */
-export function translateOverlay(rgba: Uint8Array, width: number, height: number, job: number) {
+export function translateOverlay(rgba: Uint8Array, width: number, height: number, job: number, target?: TargetLang) {
   return invoke<{ blocks: import("./inplace").Block[]; translated: (string | null)[]; target: string; provider: string }>("translate_overlay", rgba, {
-    headers: { "x-width": String(width), "x-height": String(height), "x-job": String(job) },
+    headers: { "x-width": String(width), "x-height": String(height), "x-job": String(job), "x-target": target ?? "" },
   });
 }
 
@@ -97,3 +97,12 @@ export function useTranslateConfig() {
   }, []);
   return { cfg, save, test, testing, note, setNote, models, setAiOcr };
 }
+
+/** The languages a result can be switched to, and the codes of the names the service reports. */
+export const TARGET_CHIPS: { id: TargetLang; label: string }[] = [
+  { id: "zh", label: "中" },
+  { id: "en", label: "英" },
+  { id: "ja", label: "日" },
+  { id: "ko", label: "韩" },
+];
+export const codeOfTarget = (name?: string): TargetLang => (name === "英语" ? "en" : name === "日语" ? "ja" : name === "韩语" ? "ko" : "zh");

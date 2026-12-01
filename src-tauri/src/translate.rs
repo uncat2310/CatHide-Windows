@@ -450,16 +450,32 @@ pub fn translate(text: &str) -> Result<Translated, String> {
 /// Like `translate`, calling `partial` with the translation so far as it streams in, so the panel
 /// can show the first sentence long before a large model has finished.
 pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Translated, String> {
-    let cfg = config();
-    let target = target_for(text.trim(), &cfg.target);
+    translate_streaming_to(text, None, partial)
+}
+
+/// A language code the user picked ("zh", "en", "ja", "ko"), if it is one.
+pub fn code(target: Option<&str>) -> Option<&'static str> {
+    match target? {
+        "zh" => Some("zh"),
+        "en" => Some("en"),
+        "ja" => Some("ja"),
+        "ko" => Some("ko"),
+        _ => None,
+    }
+}
+
+/// Into `target` when the user picked one on the result; otherwise Chinese (English for text
+/// already in Chinese).
+pub fn translate_streaming_to(text: &str, target: Option<&str>, partial: &dyn Fn(&str)) -> Result<Translated, String> {
+    let target = code(target).unwrap_or_else(|| target_for(text.trim(), "zh"));
     run(text, target, false, partial)
 }
 
 /// A page's paragraphs translated in place: one request, each paragraph numbered "[n]", the
 /// numbers read back out of the answer. Paragraphs already in the target language stay `None`;
 /// any the answer lost are asked for again one by one. `partial` gets those done so far.
-pub fn translate_paragraphs(texts: &[String], partial: &dyn Fn(&[Option<String>])) -> Result<(Vec<Option<String>>, &'static str, String), String> {
-    let cfg = config();
+pub fn translate_paragraphs(texts: &[String], target: Option<&str>, partial: &dyn Fn(&[Option<String>])) -> Result<(Vec<Option<String>>, &'static str, String), String> {
+    let picked = code(target);
     // Only paragraphs not already in the chosen language (and with letters to translate: times
     // and numbers stay). A page all in that language goes into English (or, from English, Chinese).
     let todo_for = |target: &str| -> Vec<usize> {
@@ -470,20 +486,16 @@ pub fn translate_paragraphs(texts: &[String], partial: &dyn Fn(&[Option<String>]
             })
             .collect()
     };
-    let mut chosen: &'static str = match cfg.target.as_str() {
-        "en" => "en",
-        "ja" => "ja",
-        "ko" => "ko",
-        _ => "zh",
-    };
+    // Chinese unless the user picked another language on the result.
+    let mut chosen: &'static str = picked.unwrap_or("zh");
     let mut todo = todo_for(chosen);
-    if todo.is_empty() {
-        chosen = if chosen == "en" { "zh" } else { "en" };
+    if todo.is_empty() && picked.is_none() {
+        chosen = "en";
         todo = todo_for(chosen);
     }
     let mut out: Vec<Option<String>> = vec![None; texts.len()];
     if todo.is_empty() {
-        return Err("图里没有需要翻译的文字".into());
+        return Err(if picked.is_some() { format!("图里的文字已经是{}", language_name(chosen)) } else { "图里没有需要翻译的文字".into() });
     }
     let numbered: String = todo.iter().enumerate().map(|(k, &i)| format!("[{}] {}", k + 1, texts[i].trim())).collect::<Vec<_>>().join("\n");
     let fill = |answer: &str, out: &mut Vec<Option<String>>| {

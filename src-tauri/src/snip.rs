@@ -725,8 +725,8 @@ fn face_for(target: &str) -> &'static str {
 }
 
 /// The face for the language the translation is going into, before the answer says.
-fn face_now() -> &'static str {
-    match crate::translate::config().target.as_str() {
+fn face_now(picked: Option<&str>) -> &'static str {
+    match picked.unwrap_or("zh") {
         "en" => "Segoe UI",
         "ja" => "Yu Gothic UI",
         "ko" => "Malgun Gothic",
@@ -861,6 +861,9 @@ struct Overlay {
     inplace_face: &'static str,
     /// Holding \ shows the original under the translations.
     comparing: bool,
+    /// The language picked on the status (None: Chinese, the default), and its buttons there.
+    inplace_target: Option<&'static str>,
+    inplace_chips: Vec<(RECT, &'static str)>,
     hover: Option<RECT>,
     sel: Option<RECT>,
     drag: Drag,
@@ -985,6 +988,8 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             inplace_job: 0,
             inplace_face: "Microsoft YaHei UI",
             comparing: false,
+            inplace_target: None,
+            inplace_chips: Vec::new(),
             hover,
             sel: None,
             drag: Drag::None,
@@ -1554,6 +1559,18 @@ impl Overlay {
             self.inplace_job += 1;
             return;
         }
+        self.inplace_target = None;
+        self.run_inplace();
+    }
+
+    /// Translates again into the language picked on the status.
+    fn retarget_inplace(&mut self, code: &'static str) {
+        self.inplace = None;
+        self.inplace_target = Some(code);
+        self.run_inplace();
+    }
+
+    fn run_inplace(&mut self) {
         let Some(sel) = self.sel else { return };
         self.commit_pending_arrow();
         self.tool = None;
@@ -1564,7 +1581,8 @@ impl Overlay {
         }
         self.inplace_job += 1;
         let job = self.inplace_job;
-        self.inplace_face = face_now();
+        self.inplace_face = face_now(self.inplace_target);
+        let target = self.inplace_target;
         self.inplace = Some(InPlaceShot { sel, status: InPlaceStatus::Reading, blocks: Vec::new(), translated: Vec::new(), fits: Vec::new() });
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -1592,7 +1610,7 @@ impl Overlay {
                 .collect();
             post(InPlaceMsg::Blocks(blocks));
             let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-            let r = crate::translate::translate_paragraphs(&texts, &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
+            let r = crate::translate::translate_paragraphs(&texts, target, &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
             post(InPlaceMsg::Done(r.map(|(done, target, _)| (done, target))));
         });
     }
@@ -1647,19 +1665,35 @@ impl Overlay {
         }
     }
 
-    /// The 原位翻译 status beside the selection's top-right corner.
+    /// The 原位翻译 status beside the selection's top-right corner; once done, buttons to translate
+    /// into another language (中 英 日 韩).
     unsafe fn paint_inplace_status(&mut self, dc: HDC) {
+        self.inplace_chips.clear();
         let (Some(ip), Some(sel)) = (self.inplace.as_ref(), self.sel) else { return };
         let total = ip.blocks.len();
         let done = ip.translated.iter().filter(|t| t.is_some()).count();
+        let settled = matches!(ip.status, InPlaceStatus::Done { .. } | InPlaceStatus::Failed(_));
+        let failed = matches!(ip.status, InPlaceStatus::Failed(_));
         let text = match &ip.status {
             InPlaceStatus::Reading => "正在识别文字…".to_string(),
             InPlaceStatus::Translating => format!("正在翻译 {done}/{total} 段…"),
-            InPlaceStatus::Done { target } => format!("已译为{target} · 按住 \\ 看原文 · 再按 T 关闭"),
+            InPlaceStatus::Done { target } => format!("已译为{target} · 按住 \\ 看原文"),
             InPlaceStatus::Failed(e) => format!("翻译没有完成：{e}"),
         };
+        let current = match &ip.status {
+            InPlaceStatus::Done { target } => match *target {
+                "英语" => "en",
+                "日语" => "ja",
+                "韩语" => "ko",
+                _ => "zh",
+            },
+            _ => self.inplace_target.unwrap_or("zh"),
+        };
+        const CHIPS: [(&str, &str); 4] = [("zh", "中"), ("en", "英"), ("ja", "日"), ("ko", "韩")];
         let size = self.text_size(dc, self.font, &text);
-        let (lw, lh) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
+        let chip = self.px(24.0);
+        let chips_w = if settled { CHIPS.len() as i32 * (chip + self.px(2.0)) + self.px(8.0) } else { 0 };
+        let (lw, lh) = (size.cx + self.px(16.0) + chips_w, (size.cy + self.px(8.0)).max(chip + self.px(6.0)));
         let screen = self.monitor_of(POINT { x: sel.right, y: sel.top });
         let mut r = RECT { left: sel.right - lw, top: sel.top - lh - self.px(6.0), right: sel.right, bottom: sel.top - self.px(6.0) };
         if r.top < screen.top + self.px(4.0) {
@@ -1667,15 +1701,34 @@ impl Overlay {
         }
         let dx = r.left.max(screen.left + self.px(4.0)) - r.left;
         r = RECT { left: r.left + dx, top: r.top, right: r.right + dx, bottom: r.bottom };
+        let mut text_rect = RECT { right: r.right - chips_w, ..r };
+        if settled {
+            let mut x = text_rect.right;
+            let y = r.top + (lh - chip) / 2;
+            for (code, _) in CHIPS {
+                self.inplace_chips.push((RECT { left: x, top: y, right: x + chip, bottom: y + chip }, code));
+                x += chip + self.px(2.0);
+            }
+        }
         {
             let g = Gfx::new(dc);
-            let fill = if matches!(ip.status, InPlaceStatus::Failed(_)) { 0xE0B3261E } else { 0xD0000000 };
-            g.round_rect(r, 6.0 * self.scale, fill, None);
+            g.round_rect(r, 7.0 * self.scale, if failed { 0xE0B3261E } else { 0xD8202020 }, None);
+            for (cr, code) in &self.inplace_chips {
+                let on = *code == current;
+                let hover = contains(cr, self.mouse);
+                if on || hover {
+                    g.round_rect(*cr, 5.0 * self.scale, if on { ACCENT } else { 0x30FFFFFF }, None);
+                }
+            }
         }
         SetBkMode(dc, TRANSPARENT);
         let old = SelectObject(dc, self.font.into());
         SetTextColor(dc, rgb(255, 255, 255));
-        DrawTextW(dc, &mut wide(&text), &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        for ((cr, _), (_, label)) in self.inplace_chips.clone().iter().zip(CHIPS) {
+            let mut rc = *cr;
+            DrawTextW(dc, &mut wide(label), &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         SelectObject(dc, old);
     }
 
@@ -1904,6 +1957,10 @@ impl Overlay {
     fn mouse_down(&mut self, p: POINT, double: bool) {
         let p = clamp_point(p, &self.bounds());
         if self.trans_click(p) {
+            return;
+        }
+        if let Some(code) = self.inplace_chips.iter().find(|(r, _)| contains(r, p)).map(|c| c.1) {
+            self.retarget_inplace(code);
             return;
         }
         self.tip = None;

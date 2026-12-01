@@ -1,14 +1,8 @@
 import { useEffect, useState } from "react";
-import { PRESETS, useTranslateConfig, type TargetLang, type TranslateConfig } from "../lib/translate";
+import { PRESETS, useTranslateConfig, type TranslateConfig } from "../lib/translate";
 import { Combo } from "./Combo";
 import { Help } from "./Help";
 
-const TARGETS: { id: TargetLang; label: string }[] = [
-  { id: "zh", label: "中文" },
-  { id: "en", label: "英文" },
-  { id: "ja", label: "日文" },
-  { id: "ko", label: "韩文" },
-];
 
 type Draft = Omit<TranslateConfig, "hasKey" | "aiOcr" | "visionModel">;
 
@@ -85,24 +79,9 @@ export function TranslateSettings() {
     <section className="settings-sec">
       <h3>翻译</h3>
       <div className="switch-row stacked">
-        <div className="switch-line">
-          <span>
-            翻译成
-            <Help>原文已经是这种语言时，改为译成英文（选英文时改为中文）。</Help>
-          </span>
-          <span className="tr-seg" role="radiogroup" aria-label="翻译成">
-            {TARGETS.map((x) => (
-              <button key={x.id} role="radio" aria-checked={draft.target === x.id} className={draft.target === x.id ? "on" : ""} onClick={() => apply({ target: x.id })}>
-                {x.label}
-              </button>
-            ))}
-          </span>
-        </div>
-      </div>
-      <div className="switch-row stacked">
         <span>
           翻译服务
-          <Help>截图后按 T 翻译、按 O 只识别文字（不联网）；主窗口里同样可以。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</Help>
+          <Help>默认译成中文（中文原文译成英文），在翻译结果上可以换成英、日、韩。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</Help>
         </span>
         <div className="tr-choice" role="radiogroup" aria-label="翻译服务">
           <label className={draft.provider === "bilibili" ? "on" : ""}>

@@ -152,24 +152,19 @@ struct AddonStatus {
     installed: bool,
     /// Download size in bytes.
     size: u64,
-    /// The optional Korean model, and its size.
-    korean: bool,
-    korean_size: u64,
 }
 
 #[tauri::command]
 fn enhanced_ocr_status(app: AppHandle) -> AddonStatus {
     #[cfg(windows)]
     {
-        let dir = addon_dir(&app);
-        let installed = dir.as_ref().is_some_and(|d| paddle::installed(d) && !d.join("remove-on-start").exists());
-        let korean = installed && dir.as_ref().is_some_and(|d| paddle::korean_installed(d));
-        AddonStatus { installed, size: paddle::total_size(), korean, korean_size: paddle::KOREAN.2 }
+        let installed = addon_dir(&app).is_some_and(|d| paddle::installed(&d) && !d.join("remove-on-start").exists());
+        AddonStatus { installed, size: paddle::total_size() }
     }
     #[cfg(not(windows))]
     {
         let _ = app;
-        AddonStatus { installed: false, size: 0, korean: false, korean_size: 0 }
+        AddonStatus { installed: false, size: 0 }
     }
 }
 
@@ -186,21 +181,6 @@ async fn enhanced_ocr_install(app: AppHandle) -> Result<(), String> {
         tauri::async_runtime::spawn_blocking(move || worker.join().unwrap_or_else(|_| Err("下载线程意外退出".into())))
             .await
             .map_err(|e| e.to_string())?
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Err("这个平台暂不支持增强识别".into())
-    }
-}
-
-/// Download the add-on's Korean model ("enhanced-progress" as for the add-on).
-#[tauri::command]
-async fn enhanced_korean_install(app: AppHandle) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let dir = addon_dir(&app).ok_or("找不到应用数据文件夹")?;
-        on_own_thread(move || paddle::install_korean(&dir, |done, total| drop(app.emit("enhanced-progress", [done, total])))).await
     }
     #[cfg(not(windows))]
     {
@@ -775,6 +755,8 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
     let (w, h) = (dim("x-width")?, dim("x-height")?);
     // Echoed in the events, so the page can tell this job's from an earlier one still running.
     let job = dim("x-job").unwrap_or(0);
+    // The language picked on the result ("" = Chinese, the default).
+    let target: String = request.headers().get("x-target").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let InvokeBody::Raw(rgba) = request.body() else {
         return Err("图片数据格式不对".into());
     };
@@ -802,7 +784,7 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
                 })
                 .collect();
             let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
-            let (done, target, provider) = translate::translate_paragraphs(&texts, &|so_far| drop(window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far }))))?;
+            let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), &|so_far| drop(window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far }))))?;
             Ok(serde_json::json!({ "blocks": blocks, "translated": done, "target": target, "provider": provider }))
         })
         .await
@@ -812,26 +794,6 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
 }
 
 /// Languages Windows' own text recognition can read here (for 设置 → 识别更多语言).
-/// `installing`: the pack being installed and for how many seconds so far.
-#[tauri::command]
-fn ocr_languages() -> serde_json::Value {
-    #[cfg(windows)]
-    return serde_json::json!({ "have": detect::ocr::languages(), "installing": detect::ocr::installing().map(|(lang, secs)| serde_json::json!({ "lang": lang, "secs": secs })) });
-    #[cfg(not(windows))]
-    serde_json::json!({ "have": [], "installing": null })
-}
-
-/// Installs Windows' OCR pack for Korean or Japanese (Windows asks for administrator rights).
-#[tauri::command]
-async fn install_ocr_language(lang: String) -> Result<Vec<String>, String> {
-    #[cfg(windows)]
-    return on_own_thread(move || detect::ocr::install_language(&lang).map(|_| detect::ocr::languages())).await;
-    #[cfg(not(windows))]
-    {
-        let _ = lang;
-        Err("这个平台暂不支持".into())
-    }
-}
 
 /// Opens the release page (or another page of this repository) in the browser.
 #[tauri::command]
@@ -1485,15 +1447,15 @@ fn popup_hide(window: tauri::WebviewWindow) {
 /// Translates text typed or selected (划词翻译), streaming "translate-text-partial" {job, text}
 /// to the window that asked.
 #[tauri::command]
-async fn translate_text(window: tauri::WebviewWindow, text: String, job: u32) -> Result<serde_json::Value, String> {
+async fn translate_text(window: tauri::WebviewWindow, text: String, job: u32, target: Option<String>) -> Result<serde_json::Value, String> {
     #[cfg(windows)]
     {
-        let r = on_own_thread(move || translate::translate_streaming(&text, &|so_far| drop(window.emit_to(window.label(), "translate-text-partial", serde_json::json!({ "job": job, "text": so_far }))))).await?;
+        let r = on_own_thread(move || translate::translate_streaming_to(&text, target.as_deref(), &|so_far| drop(window.emit_to(window.label(), "translate-text-partial", serde_json::json!({ "job": job, "text": so_far }))))).await?;
         serde_json::to_value(r).map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, text, job);
+        let _ = (window, text, job, target);
         Err("这个平台暂不支持翻译".into())
     }
 }
@@ -1541,12 +1503,14 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_korean_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, ocr_languages, install_ocr_language, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
             if let Some(dir) = addon_dir(app.handle()) {
                 paddle::remove_pending(&dir);
+                // An add-on from before the Korean model was part of it gets it now, quietly.
+                std::thread::spawn(move || paddle::complete(&dir));
             }
             build_tray(app)?;
             #[cfg(windows)]

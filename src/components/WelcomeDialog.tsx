@@ -61,7 +61,7 @@ export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: ()
                 <input type="checkbox" role="switch" checked={prefs.autostart} onChange={(e) => prefs.set("autostart", e.target.checked)} />
               </label>
               <label className="switch-row">
-                <span>关掉窗口后留在任务栏右下角</span>
+                <span>关掉窗口后留在系统托盘</span>
                 <input type="checkbox" role="switch" checked={prefs.tray} onChange={(e) => prefs.set("tray", e.target.checked)} />
               </label>
             </>
