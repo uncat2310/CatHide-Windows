@@ -185,6 +185,16 @@ pub fn set_hotkey(mods: u32, vk: u32) -> bool {
 }
 
 /// Opens the overlay as if the hotkey was pressed (tray menu).
+/// Test builds only: the next overlay selects a rectangle in the middle by itself, saves a strip
+/// around its toolbar to `TEST_OUT` (nothing else of the screen), and closes again.
+static TEST_AUTO: AtomicBool = AtomicBool::new(false);
+pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/snip-toolbar.png";
+const TEST_TIMER: usize = 7;
+
+pub fn test_auto() {
+    TEST_AUTO.store(true, Ordering::Relaxed);
+}
+
 pub fn trigger() {
     let t = THREAD.load(Ordering::Relaxed);
     if t != 0 {
@@ -1067,6 +1077,18 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
+        if TEST_AUTO.swap(false, Ordering::Relaxed) {
+            with(|o| {
+                let m = o.monitor_of(POINT { x: o.w / 2, y: o.h / 2 });
+                let (cx, cy) = ((m.left + m.right) / 2, (m.top + m.bottom) / 2);
+                let (hw, hh) = (o.px(360.0), o.px(180.0));
+                o.sel = Some(RECT { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh });
+                o.hovered = Some(1);
+                o.tip = Some(1);
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            SetTimer(Some(hwnd), TEST_TIMER, 900, None);
+        }
         let mut msg = MSG::default();
         while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if (msg.message == WM_HOTKEY && msg.wParam.0 != 2) || msg.message == WM_APP_SNIP {
@@ -1716,6 +1738,29 @@ impl Overlay {
         ip.fits = crate::inplace::fit_all(&ip.blocks, &ip.translated, width, &measure);
         unsafe {
             let _ = DeleteObject(font.into());
+        }
+    }
+
+    /// Test builds: the toolbar as last painted (a strip just around it, none of the selection),
+    /// to `TEST_OUT`.
+    unsafe fn test_dump(&mut self) {
+        let Some(bar) = self.toolbar_rect else { return };
+        let Some(sel) = self.sel else { return };
+        let m = self.px(30.0);
+        let _ = sel;
+        let (x0, y0) = ((bar.left - m).max(0), (bar.top - m).max(0));
+        let (x1, y1) = ((bar.right + m).min(self.w), (bar.bottom + m).min(self.h));
+        let _ = GdiFlush();
+        let px = self.back.pixels();
+        let mut rgba = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * self.w + x) * 4) as usize;
+                rgba.extend_from_slice(&[px[i + 2], px[i + 1], px[i], 255]);
+            }
+        }
+        if let Ok(png) = crate::encode_png((x1 - x0) as u32, (y1 - y0) as u32, &rgba) {
+            let _ = std::fs::write(TEST_OUT, png);
         }
     }
 
@@ -2389,6 +2434,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             redraw();
+        }
+        WM_TIMER if wp.0 == TEST_TIMER => {
+            let _ = KillTimer(Some(hwnd), TEST_TIMER);
+            with(|o| o.test_dump());
+            with(|o| o.finish(None));
+            return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIP_TIMER => {
             let _ = KillTimer(Some(hwnd), TIP_TIMER);

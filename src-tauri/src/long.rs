@@ -346,6 +346,25 @@ unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<
     BAR.with(|b| *b.borrow_mut() = None);
 }
 
+/// Test builds: shows the bar alone under `area` (nothing scrolls), saves what it drew once to
+/// `TEST_OUT`, and closes after a moment.
+pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/long-bar.png";
+static TEST_DUMP: AtomicBool = AtomicBool::new(false);
+
+pub fn test_bar(area: RECT) {
+    TEST_DUMP.store(true, Ordering::Relaxed);
+    TAKEN.store(3, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel::<isize>();
+    std::thread::spawn(move || unsafe { run_bar(area, tx, Arc::new(AtomicBool::new(false))) });
+    std::thread::spawn(move || {
+        let Ok(h) = rx.recv_timeout(Duration::from_secs(2)) else { return };
+        std::thread::sleep(Duration::from_millis(1500));
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
 /// Makes the glass from what is behind the bar now, draws the shadow and the text, and hands it
 /// to the window with per-pixel alpha.
 unsafe fn render_bar(hwnd: HWND) {
@@ -399,6 +418,20 @@ unsafe fn render_bar(hwnd: HWND) {
             }
         }
         draw_bar_text(bits as *mut u8, ww, wh, RECT { left: pad, top: pad, right: pad + bw, bottom: pad + bh }, dark);
+        if TEST_DUMP.swap(false, Ordering::Relaxed) {
+            // Over a mid grey, as a picture to look at.
+            let rgba: Vec<u8> = out
+                .chunks(4)
+                .flat_map(|p| {
+                    let a = p[3] as u32;
+                    let over = |c: u8| (c as u32 + 128 * (255 - a) / 255).min(255) as u8;
+                    [over(p[2]), over(p[1]), over(p[0]), 255]
+                })
+                .collect();
+            if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &rgba) {
+                let _ = std::fs::write(TEST_OUT, png);
+            }
+        }
         let size = SIZE { cx: ww, cy: wh };
         let src = POINT::default();
         let pos = POINT { x: wr.left, y: wr.top };

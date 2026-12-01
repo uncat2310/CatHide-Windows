@@ -132,7 +132,8 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
     let mut soft = back.to_vec();
     blur(&mut soft, bw, bh, (3.0 * scale).round().max(1.0) as usize);
     let tint: [f32; 3] = if dark { [30.0, 30.0, 32.0] } else { [250.0, 250.0, 252.0] };
-    let amount = if dark { 0.55 } else { 0.5 };
+    // Light glass stays light over a dark screen (as the app's, which frosts for legibility).
+    let amount = if dark { 0.55 } else { 0.72 };
     let bevel = (14.0 * scale).min(radius.max(1.0));
     let refract = 20.0 * scale;
     let (lx, ly) = (-0.5f32, -0.86f32);
