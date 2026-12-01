@@ -5,6 +5,7 @@ import type { View } from "../engine/types";
 import { outputSize } from "../lib/export";
 import type { ImageItem } from "../lib/images";
 import { css, FONT, type InPlace } from "../lib/inplace";
+import { codeOfTarget, TARGET_CHIPS, type TargetLang } from "../lib/translate";
 import { Glass } from "./Glass";
 
 /** 原位翻译 over the image: each translation where its paragraph was, following zoom and pan. */
@@ -54,7 +55,7 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
 }
 
 /** What 原位翻译 is doing, and what can be done with it. */
-export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () => void; onCompare: (on: boolean) => void; onClose: () => void }) {
+export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () => void; onCompare: (on: boolean) => void; onTarget: (t: TargetLang) => void; onClose: () => void }) {
   const { state } = p;
   const total = state.blocks.length;
   const done = state.translated.filter(Boolean).length;
@@ -80,8 +81,20 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
       </header>
       {(state.status === "reading" || state.status === "translating") && <div className="tp-busy" aria-busy="true" />}
       {state.status === "error" && <p className="tp-error">{state.message}</p>}
-      {state.status === "done" && (
+      {(state.status === "done" || state.status === "error") && (
         <footer>
+          <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
+            {TARGET_CHIPS.map((c) => {
+              const on = state.status === "done" && codeOfTarget(state.target) === c.id;
+              return (
+                <button key={c.id} role="radio" aria-checked={on} className={on ? "on" : ""} onClick={() => p.onTarget(c.id)} data-tip={`译成${c.label}文`}>
+                  {c.label}
+                </button>
+              );
+            })}
+          </span>
+          {state.status === "done" && (
+            <>
           <button
             className="btn small"
             onPointerDown={(e) => (e.currentTarget.setPointerCapture(e.pointerId), p.onCompare(true))}
@@ -100,6 +113,8 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
             <Copy size={13} strokeWidth={2} />
             复制译文
           </button>
+            </>
+          )}
         </footer>
       )}
     </Glass>

@@ -1,5 +1,6 @@
 import { Copy, Languages, Pin, PinOff, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { codeOfTarget, TARGET_CHIPS, type TargetLang } from "../lib/translate";
 
 /**
  * 划词翻译: the small window beside the mouse pointer. The selected text on top (editable: change it
@@ -30,14 +31,14 @@ export function Popup() {
   const pinnedRef = useRef(pinned);
   pinnedRef.current = pinned;
 
-  const translate = useCallback(async (text: string) => {
+  const translate = useCallback(async (text: string, target?: TargetLang) => {
     const t = text.trim();
     const mine = ++job.current;
     setCopied(false);
     if (!t) return setView({ kind: "error", message: "没有取到选中的文字。先选中文字再按快捷键；有的程序不让读取选中内容，可以复制后粘贴到上面。" });
     setView({ kind: "busy", text: "" });
     try {
-      const r = await invoke<Result>("translate_text", { text: t, job: mine });
+      const r = await invoke<Result>("translate_text", { text: t, job: mine, target: target ?? null });
       if (mine === job.current) setView({ kind: "done", result: r });
     } catch (e) {
       if (mine === job.current) setView({ kind: "error", message: String(e) });
@@ -130,12 +131,22 @@ export function Popup() {
       {view.kind === "busy" && !view.text && <div className="tp-busy" aria-busy="true" />}
       {shown && <p className="popup-text soft-scroll">{shown}</p>}
       {view.kind === "error" && <p className="popup-error">{view.message}</p>}
-      {view.kind === "done" && (
+      {(view.kind === "done" || view.kind === "error") && (
         <footer>
-          <button className="btn small primary" onClick={copy}>
+          <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
+            {TARGET_CHIPS.map((c) => {
+              const on = view.kind === "done" && codeOfTarget(view.result.target) === c.id;
+              return (
+                <button key={c.id} role="radio" aria-checked={on} className={on ? "on" : ""} onClick={() => void translate(original, c.id)}>
+                  {c.label}
+                </button>
+              );
+            })}
+          </span>
+          {view.kind === "done" && <button className="btn small primary" onClick={copy}>
             <Copy size={13} strokeWidth={2} />
             {copied ? "已复制" : "复制译文"}
-          </button>
+          </button>}
         </footer>
       )}
     </div>

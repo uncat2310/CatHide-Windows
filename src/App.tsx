@@ -34,7 +34,7 @@ import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
 import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
-import { translateOverlay, translatePixels } from "./lib/translate";
+import { translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
 import { fitAll, setLive, translatedText, type Block, type InPlace } from "./lib/inplace";
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
@@ -675,7 +675,7 @@ export default function App() {
       return rest;
     });
   }, []);
-  const translateInPlace = useCallback(async () => {
+  const translateInPlace = useCallback(async (target?: TargetLang) => {
     const c = compositor.current;
     if (!item?.tex || !c) return;
     const id = item.id;
@@ -696,7 +696,7 @@ export default function App() {
     try {
       const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
       const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
-      const r = await translateOverlay(new Uint8Array(data.data.buffer), canvas.width, canvas.height, job);
+      const r = await translateOverlay(new Uint8Array(data.data.buffer), canvas.width, canvas.height, job, target);
       put((v) => ({ status: "done", blocks: r.blocks, translated: r.translated, fits: fitAll(r.blocks, r.translated, v, outW), target: r.target, provider: r.provider }));
     } catch (err) {
       put((v) => ({ ...v, status: "error", message: err instanceof Error ? err.message : String(err) }));
@@ -708,7 +708,7 @@ export default function App() {
   const toggleInPlace = useCallback(() => {
     if (!item) return;
     if (inPlace[item.id]) closeInPlace(item.id);
-    else void translateInPlace();
+    else void translateInPlace(undefined);
   }, [item, inPlace, closeInPlace, translateInPlace]);
   // Another image or page: the panel was about the previous one.
   useEffect(() => closeTranslate(), [item?.id, closeTranslate]);
@@ -1376,6 +1376,7 @@ export default function App() {
                   })
                 }
                 onCompare={setComparing}
+                onTarget={(t) => void translateInPlace(t)}
                 onClose={() => closeInPlace(item.id)}
               />
             )}

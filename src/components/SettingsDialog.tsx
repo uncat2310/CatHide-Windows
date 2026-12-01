@@ -5,7 +5,6 @@ import { actionTitle, comboFromEvent, EDITABLE, formatCombo, type Action, type S
 import { useAppPrefs } from "../lib/appPrefs";
 import { TranslateSettings } from "./TranslateSettings";
 import { Help } from "./Help";
-import { OcrLanguages } from "./OcrLanguages";
 import { SnipKey } from "./SnipKey";
 import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { useSnipHotkey } from "../lib/snipHotkey";
@@ -142,8 +141,8 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             <div className="switch-row stacked">
               <label className="switch-line">
                 <span>
-                  在任务栏右下角显示图标
-                  <Help>关掉窗口后猫猫藏藏留在这里，几乎不占内存，右键图标可以截图或退出。隐藏图标后它仍在后台，快捷键照常可用；再次打开猫猫藏藏就能回到窗口。</Help>
+                  在系统托盘显示图标
+                  <Help>系统托盘就是任务栏右下角、时钟旁边那排小图标。关掉窗口后猫猫藏藏留在这里，几乎不占内存，右键图标可以截图或退出。隐藏图标后它仍在后台，快捷键照常可用；再次打开猫猫藏藏就能回到窗口。</Help>
                 </span>
                 <input type="checkbox" role="switch" checked={prefs.tray} onChange={(e) => prefs.set("tray", e.target.checked)} />
               </label>
@@ -221,9 +220,9 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             <div className="switch-row stacked">
               <label className="switch-line">
                 <span>
-                  增强识别（手写、日文更准）
+                  增强识别（手写、日文、韩文更准）
                   <Help>
-                    用 PaddleOCR 模型在本机识别，手写字、日文和难认的文字更准，图片不会上传。首次开启需下载约 {formatMB(enhanced.size)} 组件，每张图多花 2 秒左右。
+                    用 PaddleOCR 模型在本机识别，手写字、日文、韩文和难认的文字都更准，图片不会上传。首次开启下载约 {formatMB(enhanced.size)} 组件，每张图多花 2 秒左右。
                   </Help>
                 </span>
                 <input
@@ -244,28 +243,14 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               )}
               {enhanced.installed && !enhanced.progress && (
                 <div className="addon">
-                  <small>组件已安装（{formatMB(enhanced.size + (enhanced.korean ? enhanced.koreanSize : 0))}）</small>
+                  <small>组件已安装（{formatMB(enhanced.size)}）</small>
                   <button className="btn small" onClick={enhanced.remove}>
                     删除组件
                   </button>
                 </div>
               )}
-              {enhanced.installed && !enhanced.progress && (
-                <div className="addon">
-                  <small>
-                    韩文识别模型{enhanced.korean ? "已安装" : `（${formatMB(enhanced.koreanSize)}）`}
-                    <Help>PaddleOCR 的韩文模型，比 Windows 自带的韩文识别准得多，同样在本机运行。主模型没把握的行会再用它读一遍。</Help>
-                  </small>
-                  {!enhanced.korean && (
-                    <button className="btn small" onClick={enhanced.installKorean}>
-                      下载
-                    </button>
-                  )}
-                </div>
-              )}
               {enhanced.message && <small className="warn">{enhanced.message}</small>}
             </div>
-            <OcrLanguages />
           </section>
         )}
 

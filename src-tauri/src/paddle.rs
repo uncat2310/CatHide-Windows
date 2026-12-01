@@ -29,8 +29,8 @@ pub const ADDON: [(&str, &str, u64, &str); 3] = [
         ADDON_REC_SHA,
     ),
 ];
-/// Optional: PaddleOCR's Korean recognizer (PP-OCRv5 mobile, RapidOCR's ONNX export), for rows
-/// the main model can't read. Same release, downloaded only when the user asks for it.
+/// PaddleOCR's Korean recognizer (PP-OCRv5 mobile, RapidOCR's ONNX export), for rows the main
+/// model can't read. Part of the add-on; not required, so an older install keeps working.
 pub const KOREAN: (&str, &str, u64, &str) = (
     "ko.onnx",
     "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/korean_PP-OCRv5_rec_mobile.onnx",
@@ -56,24 +56,21 @@ pub fn installed(dir: &Path) -> bool {
 }
 
 pub fn total_size() -> u64 {
-    ADDON.iter().map(|a| a.2).sum()
+    ADDON.iter().map(|a| a.2).sum::<u64>() + KOREAN.2
 }
 
 /// Download the add-on into `dir`, checking every file's size and SHA-256 before it is used.
 /// `progress(done, total)` is called as bytes arrive.
 pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
-    download(dir, &ADDON, progress)
+    download(dir, &[ADDON[0], ADDON[1], ADDON[2], KOREAN], progress)
 }
 
-/// Download the Korean recognizer (the add-on itself must be there already).
-pub fn install_korean(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
-    if !installed(dir) {
-        return Err("请先打开「增强识别」".into());
+/// Adds the Korean recognizer to an add-on installed before it was part of it (quietly, at
+/// start); used from the next reading on.
+pub fn complete(dir: &Path) {
+    if installed(dir) && !korean_installed(dir) && download(dir, &[KOREAN], |_, _| {}).is_ok() {
+        unload();
     }
-    download(dir, &[KOREAN], progress)?;
-    // Loaded with the rest next time.
-    unload();
-    Ok(())
 }
 
 fn download(dir: &Path, files: &[(&str, &str, u64, &str)], progress: impl Fn(u64, u64)) -> Result<(), String> {
@@ -269,7 +266,7 @@ pub fn recognize_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: 
     Ok(out.into_iter().flatten().filter(|(_, score)| *score >= TEXT_SCORE).map(|(l, _)| l).collect())
 }
 
-/// Whether the Korean recognizer is loaded and used.
+/// Whether the Korean recognizer is there to be used.
 pub fn reads_korean(dir: &Path) -> bool {
     korean_installed(dir)
 }
