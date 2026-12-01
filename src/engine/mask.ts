@@ -113,8 +113,9 @@ void main(){
   o = vec4(clamp(0.5 - d, 0.0, 1.0));
 }`;
 
-/** Long side of the on-screen working copy (the Mac app previews at 2048). */
-const WORK_MAX = 2560;
+/** Pixels of the on-screen working copy: about 4096 × 4096, so a high-DPI screen shows a
+ * screenshot at its own resolution (a 2560 px long side looked soft at 200 % scaling). */
+const WORK_PIXELS = 16_000_000;
 /** Pixels of the working copy for a long screenshot (sharp enough to read at full width). */
 const LONG_WORK_PIXELS = 32_000_000;
 
@@ -176,7 +177,8 @@ export class MaskCompositor {
     // A long screenshot gets a pixel budget instead of a long side: 2560 px down a 20 000 px page
     // would leave it unreadable on screen.
     const long = Math.max(texW, texH) > 2.5 * Math.min(texW, texH);
-    const s = long ? Math.min(1, Math.sqrt(LONG_WORK_PIXELS / Math.max(1, texW * texH))) : Math.min(1, WORK_MAX / Math.max(texW, texH));
+    const budget = long ? LONG_WORK_PIXELS : WORK_PIXELS;
+    const s = Math.min(1, Math.sqrt(budget / Math.max(1, texW * texH)));
     this.w = Math.max(1, Math.round(texW * s));
     this.h = Math.max(1, Math.round(texH * s));
     // Only the committed result stays allocated; the working buffers come and go (memory).

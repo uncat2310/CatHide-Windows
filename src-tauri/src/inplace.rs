@@ -171,9 +171,33 @@ fn right_of(blocks: &[Block], i: usize, width: f32) -> f32 {
 }
 
 pub fn fit_all(blocks: &[Block], translated: &[Option<String>], width: f32, measure: &dyn Fn(&str, f32) -> f32) -> Vec<Option<Fit>> {
-    blocks
+    let fits: Vec<Option<Fit>> = blocks
         .iter()
         .enumerate()
         .map(|(i, b)| translated.get(i).cloned().flatten().map(|t| fit_block(b, &t, right_of(blocks, i, width), measure)))
+        .collect();
+    // Text that was the same size in the picture is the same size translated.
+    let sizes: Vec<Option<f32>> = fits.iter().map(|f| f.as_ref().map(|f| f.size)).collect();
+    fits.into_iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut f = f?;
+            let h = blocks[i].row_h;
+            // No larger than the median of its group (a long sentence squeezed small doesn't drag
+            // the others down).
+            let mut group: Vec<f32> = sizes
+                .iter()
+                .enumerate()
+                .filter_map(|(j, s)| s.filter(|_| (blocks[j].row_h - h).abs() <= 0.12 * blocks[j].row_h.max(h)))
+                .collect();
+            group.sort_by(f32::total_cmp);
+            let cap = f.size.min(group.get(group.len().saturating_sub(1) / 2).copied().unwrap_or(f.size));
+            if cap < f.size - 0.25 {
+                f.size = cap;
+                f.line_h = cap * LINE;
+                f.top = (f.h - f.lines.len() as f32 * f.line_h) / 2.0;
+            }
+            Some(f)
+        })
         .collect()
 }

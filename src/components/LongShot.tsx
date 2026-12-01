@@ -79,7 +79,7 @@ export function LongShot() {
   useLayoutEffect(() => {
     const s = scroller.current;
     if (!s || !size) return;
-    const fit = () => setWidth(Math.min(size.w, Math.max(200, s.clientWidth - 56)));
+    const fit = () => setWidth(Math.min(size.w, Math.max(200, s.clientWidth - 32)));
     fit();
     const ro = new ResizeObserver(fit);
     ro.observe(s);

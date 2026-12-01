@@ -42,7 +42,7 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
             left: f.x * z + Math.max(2, b.rowH * 0.3) * z,
             top: (f.y + f.top) * z,
             color: css(b.fg),
-            font: `${f.size * z}px/${f.lineH * z}px ${FONT}`,
+            font: `${f.size * z}px/${f.lineH * z}px ${state.font ?? FONT}`,
           }}
         >
           {f.lines.map((l, k) => (

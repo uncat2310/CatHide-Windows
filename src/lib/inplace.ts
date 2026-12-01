@@ -40,9 +40,23 @@ export interface InPlace {
   fits: (Fit | null)[];
   target?: string;
   provider?: string;
+  /** The typeface the translations are laid out and drawn in. */
+  font?: string;
 }
 
-export const FONT = `"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Yu Gothic UI", "Malgun Gothic", sans-serif`;
+export const FONT = `"Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif`;
+
+/** One typeface per translation, for the language it is in (a Chinese line mixing Segoe for its
+ * Latin and YaHei for its characters looked uneven). Takes "简体中文" / "英语"… or "zh" / "en"…. */
+export function fontFor(target?: string) {
+  if (target === "英语" || target === "en") return `"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif`;
+  if (target === "日语" || target === "ja") return `"Yu Gothic UI", "Meiryo UI", "Segoe UI", sans-serif`;
+  if (target === "韩语" || target === "ko") return `"Malgun Gothic", "Segoe UI", sans-serif`;
+  return FONT;
+}
+
+/** The typeface being measured with (set by fitAll). */
+let measuring = FONT;
 
 let measure: OffscreenCanvasRenderingContext2D | null = null;
 const ctx = () => (measure ??= new OffscreenCanvas(1, 1).getContext("2d")!);
@@ -101,7 +115,7 @@ export function fitBlock(b: Block, text: string, right = Infinity): Fit {
   let size = max;
   let lines: string[] = [];
   for (;;) {
-    c.font = `${size}px ${FONT}`;
+    c.font = `${size}px ${measuring}`;
     lines = wrap(c, text, b.w, false);
     if (lines.length * size * LINE <= box.h + 0.5 && widest(lines) <= b.w + 0.5) break;
     if (size <= min) {
@@ -117,10 +131,10 @@ export function fitBlock(b: Block, text: string, right = Infinity): Fit {
       } else if (b.rows === 1) {
         // One line, as large as fits the room to the right.
         size = Math.max(min, Math.min(max, b.rowH * 0.7));
-        c.font = `${size}px ${FONT}`;
+        c.font = `${size}px ${measuring}`;
         const need = c.measureText(text).width;
         if (need > room) size = Math.max(6, (size * room) / need);
-        c.font = `${size}px ${FONT}`;
+        c.font = `${size}px ${measuring}`;
         lines = [text];
         box.w = Math.max(box.w, Math.min(room, c.measureText(text).width) + 2 * padX);
       } else {
@@ -143,7 +157,7 @@ export function fitBlock(b: Block, text: string, right = Infinity): Fit {
  * and 1.7 times its height; null when even that doesn't fit. */
 function twoLines(c: OffscreenCanvasRenderingContext2D, b: Block, text: string) {
   for (let size = b.rowH * 0.62; size >= Math.max(7, b.rowH * 0.42); size *= 0.95) {
-    c.font = `${size}px ${FONT}`;
+    c.font = `${size}px ${measuring}`;
     const lines = wrap(c, text, b.w, false);
     const wide = Math.max(...lines.map((l) => c.measureText(l).width));
     if (lines.length <= 2 && wide <= b.w + 0.5 && lines.length * size * LINE <= b.h * 1.7) return { size, lines };
@@ -164,13 +178,35 @@ function rightOf(blocks: Block[], i: number, width: number) {
   return right;
 }
 
-/** Fits for the translations, reusing the earlier fit of a translation that hasn't changed. */
-export function fitAll(blocks: Block[], translated: (string | null)[], before?: InPlace, width = Infinity): (Fit | null)[] {
-  return blocks.map((b, i) => {
+/** Fits for the translations, reusing the earlier fit of a translation that hasn't changed; then
+ * text that was the same size in the picture is the same size translated (the smallest of them). */
+export function fitAll(blocks: Block[], translated: (string | null)[], before?: InPlace, width = Infinity, font = FONT): (Fit | null)[] {
+  measuring = font;
+  const fits = blocks.map((b, i) => {
     const t = translated[i];
     if (!t) return null;
-    if (before && before.translated[i] === t && before.blocks === blocks && before.fits[i]) return before.fits[i];
+    if (before && before.translated[i] === t && before.blocks === blocks && before.fits[i] && before.font === font) return before.fits[i];
     return fitBlock(b, t, rightOf(blocks, i, width));
+  });
+  return evenSizes(blocks, fits);
+}
+
+/** One size for text that looked alike: among blocks whose rows are within 12 % in height, none
+ * is larger than their median size (only ever smaller, so everything still fits; one long
+ * sentence squeezed small doesn't drag the rest down with it). */
+function evenSizes(blocks: Block[], fits: (Fit | null)[]): (Fit | null)[] {
+  return fits.map((f, i) => {
+    if (!f) return f;
+    const h = blocks[i].rowH;
+    const group: number[] = [];
+    fits.forEach((o, j) => {
+      if (o && Math.abs(blocks[j].rowH - h) <= 0.12 * Math.max(h, blocks[j].rowH)) group.push(o.size);
+    });
+    group.sort((a, b) => a - b);
+    const cap = Math.min(f.size, group[Math.floor((group.length - 1) / 2)] ?? f.size);
+    if (cap >= f.size - 0.25) return f;
+    const lineH = cap * LINE;
+    return { ...f, size: cap, lineH, top: (f.h - f.lines.length * lineH) / 2 };
   });
 }
 
@@ -222,7 +258,7 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
   g.textBaseline = "middle";
   for (const { f, b } of items) {
     g.fillStyle = rgb(b.fg);
-    g.font = `${f.size}px ${FONT}`;
+    g.font = `${f.size}px ${v.font ?? FONT}`;
     const pad = Math.max(2, b.rowH * 0.3);
     f.lines.forEach((line, k) => g.fillText(line, f.x + pad, f.y + f.top + (k + 0.5) * f.lineH));
   }
