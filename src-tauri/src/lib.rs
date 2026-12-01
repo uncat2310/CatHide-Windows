@@ -947,22 +947,115 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             let area = windows::Win32::Foundation::RECT { left: shot.origin.0, top: shot.origin.1, right: shot.origin.0 + shot.width as i32, bottom: shot.origin.1 + shot.height as i32 };
             drop(shot);
             let app = app.clone();
-            long::capture(area, move |rgba, w, h| {
-                // On the clipboard, and into the main window to look over, crop or mask.
-                let _ = clipboard_image(w, h, &rgba);
-                let Ok(png) = encode_png(w, h, &rgba) else { return };
-                *CAPTURE_MARKS.lock().unwrap() = "[]".into();
-                *CAPTURE.lock().unwrap() = Some(png);
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.emit("capture-ready", ());
-                }
-                open_main(&app);
-            });
+            // The result opens in a window of its own to trim, then copy, save or 精修.
+            long::capture(area, move |rgba, w, h| show_long(&app, rgba, w, h));
         }
     }
     if app.get_webview_window("main").is_none() {
         trim_memory_soon();
     }
+}
+
+/// Extra windows must start WebView2 with the main window's browser arguments: a second set of
+/// arguments in the same process fails (0x8007139F).
+fn browser_args(app: &AppHandle) -> Option<String> {
+    app.config().app.windows.iter().find(|w| w.label == "main").and_then(|w| w.additional_browser_args.clone())
+}
+
+/// The last 长截图 (RGBA, width, height), for its window.
+static LONG: std::sync::Mutex<Option<(Vec<u8>, u32, u32)>> = std::sync::Mutex::new(None);
+
+/// Opens (or refreshes) the 长截图 window with a new result.
+#[cfg(windows)]
+fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
+    *LONG.lock().unwrap() = Some((rgba, w, h));
+    if let Some(win) = app.get_webview_window("long") {
+        let _ = win.emit_to("long", "long-ready", ());
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    let mut builder = tauri::WebviewWindowBuilder::new(app, "long", tauri::WebviewUrl::App("index.html".into()));
+    if let Some(args) = browser_args(app) {
+        builder = builder.additional_browser_args(&args);
+    }
+    let built = builder
+        .title("长截图")
+        .inner_size(640.0, 820.0)
+        .min_inner_size(420.0, 360.0)
+        .center()
+        .focused(true)
+        .build();
+    match built {
+        Ok(win) => {
+            let _ = win.set_focus();
+        }
+        Err(_) => {}
+    }
+}
+
+/// Test instances only (started with CATHIDE_TEST_NO_KEY): opens the 长截图 window with a
+/// picture from the page, without scrolling anything on the screen.
+#[tauri::command]
+fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
+        return Err("只在测试时可用".into());
+    }
+    let dim = |name: &str| -> Result<u32, String> { request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}")) };
+    let (w, h) = (dim("x-width")?, dim("x-height")?);
+    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
+    #[cfg(windows)]
+    {
+        let (app, rgba) = (app.clone(), rgba.clone());
+        std::thread::spawn(move || show_long(&app, rgba, w, h));
+    }
+    #[cfg(not(windows))]
+    let _ = (app, rgba, w, h);
+    Ok(())
+}
+
+/// The 长截图 as PNG, for its window to show.
+#[tauri::command]
+fn long_image() -> Result<Response, String> {
+    let guard = LONG.lock().unwrap();
+    let (rgba, w, h) = guard.as_ref().ok_or("没有长截图")?;
+    Ok(Response::new(encode_png(*w, *h, rgba)?))
+}
+
+/// 复制 / 保存 / 精修 the 长截图 trimmed to rows `top`..`bottom`.
+#[tauri::command]
+async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: String, top: u32, bottom: u32) -> Result<(), String> {
+    let (rgba, w, h) = {
+        let guard = LONG.lock().unwrap();
+        let (rgba, w, h) = guard.as_ref().ok_or("没有长截图")?;
+        let (t, b) = (top.min(*h - 1), bottom.clamp(top + 1, *h));
+        (rgba[(t * w * 4) as usize..(b * w * 4) as usize].to_vec(), *w, b - t)
+    };
+    #[cfg(windows)]
+    match action.as_str() {
+        "copy" => {
+            clipboard_image(w, h, &rgba)?;
+            let _ = window.close();
+        }
+        "save" => {
+            let app2 = app.clone();
+            std::thread::spawn(move || save_shot(&app2, &rgba, w, h));
+        }
+        _ => {
+            let png = encode_png(w, h, &rgba)?;
+            *CAPTURE_MARKS.lock().unwrap() = "[]".into();
+            *CAPTURE.lock().unwrap() = Some(png);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.emit("capture-ready", ());
+            }
+            open_main(&app);
+            let _ = window.close();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, window, action, rgba, w, h);
+    Ok(())
 }
 
 /// 保存 (and the pin's 另存为): a PNG where the user picks, starting in the folder used last.
@@ -1425,7 +1518,11 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
     let w = match app.get_webview_window("popup") {
         Some(w) => w,
         None => {
-            let built = tauri::WebviewWindowBuilder::new(app, "popup", tauri::WebviewUrl::App("index.html".into()))
+            let mut builder = tauri::WebviewWindowBuilder::new(app, "popup", tauri::WebviewUrl::App("index.html".into()));
+            if let Some(args) = browser_args(app) {
+                builder = builder.additional_browser_args(&args);
+            }
+            let built = builder
                 .title("划词翻译")
                 .inner_size(400.0, 220.0)
                 .decorations(false)
@@ -1629,7 +1726,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
