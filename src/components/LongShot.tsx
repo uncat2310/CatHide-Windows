@@ -308,7 +308,7 @@ function useLiquid(bevel: number, strength: number) {
 }
 
 function LiquidBar({ children }: { children: React.ReactNode }) {
-  const { ref, svg, filter } = useLiquid(24, 34);
+  const { ref, svg, filter } = useLiquid(26, 42);
   return (
     <>
       {svg}
@@ -320,7 +320,7 @@ function LiquidBar({ children }: { children: React.ReactNode }) {
 }
 
 function LiquidButton({ children, onClick, tip }: { children: React.ReactNode; onClick: () => void; tip: string }) {
-  const { ref, svg, filter } = useLiquid(10, 16);
+  const { ref, svg, filter } = useLiquid(11, 20);
   return (
     <>
       {svg}
