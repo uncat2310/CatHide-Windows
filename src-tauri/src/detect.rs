@@ -65,6 +65,12 @@ pub fn detect(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path:
 /// main reader got wrong there.
 #[cfg(windows)]
 pub fn read_text(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path::Path>) -> String {
+    crate::translate::text_of(&read_lines(bgra, width, height, enhanced))
+}
+
+/// The lines of text in the picture, roughly in reading order (see `read_text`).
+#[cfg(windows)]
+pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path::Path>) -> Vec<Line> {
     // PaddleOCR's detection may split one row into overlapping pieces: find the rows, then read
     // each row again whole, so words and the spaces between them come out right.
     let read_by_paddle = enhanced
@@ -104,7 +110,7 @@ pub fn read_text(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::pa
         let (ra, rb) = (line_rect(a), line_rect(b));
         if (ra.y - rb.y).abs() < 0.5 * ra.h.min(rb.h) { ra.x.total_cmp(&rb.x) } else { ra.y.total_cmp(&rb.y) }
     });
-    crate::translate::text_of(&lines)
+    lines
 }
 
 #[cfg(windows)]
@@ -217,7 +223,7 @@ fn clamp(r: Rect, width: u32, height: u32) -> Rect {
 }
 
 #[cfg(windows)]
-mod ocr {
+pub(crate) mod ocr {
     use super::{Line, Rect, Word};
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -246,6 +252,56 @@ mod ocr {
     }
 
     /// With the OCR language pack for `lang` ("ja", "ko"…), if Windows has one installed.
+    /// The languages Windows OCR can read on this computer ("zh-Hans-CN", "ko-KR"…).
+    pub fn languages() -> Vec<String> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() else { return Vec::new() };
+        (0..langs.Size().unwrap_or(0)).filter_map(|i| langs.GetAt(i).ok()).filter_map(|l| l.LanguageTag().ok().map(|t| t.to_string())).collect()
+    }
+
+    /// Adds Windows' own OCR pack for `lang` ("ko" or "ja"), a few MB from Windows Update. That
+    /// takes administrator rights, so Windows asks the user first (UAC); returns once it is done.
+    pub fn install_language(lang: &str) -> Result<(), String> {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+        let tag = match lang {
+            "ko" => "ko-KR",
+            "ja" => "ja-JP",
+            _ => return Err("不支持这种语言".into()),
+        };
+        let args = HSTRING::from(format!("-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Add-WindowsCapability -Online -Name 'Language.OCR~~~{tag}~0.0.1.0' | Out-Null\""));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: w!("powershell.exe"),
+            lpParameters: windows::core::PCWSTR(args.as_ptr()),
+            nShow: 0,
+            ..Default::default()
+        };
+        if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+            return Err(if e.code() == ERROR_CANCELLED.to_hresult() { "已取消".into() } else { format!("没能启动安装：{e}") });
+        }
+        if info.hProcess.is_invalid() {
+            return Err("没能启动安装".into());
+        }
+        let mut code = 1u32;
+        unsafe {
+            if WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0 {
+                let _ = GetExitCodeProcess(info.hProcess, &mut code);
+            }
+            let _ = CloseHandle(info.hProcess);
+        }
+        if code != 0 {
+            return Err("安装没有完成（需要能连上 Windows 更新）".into());
+        }
+        Ok(())
+    }
+
     pub fn recognize_in(lang: &str, bgra: &[u8], width: u32, height: u32) -> Option<Vec<Line>> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);

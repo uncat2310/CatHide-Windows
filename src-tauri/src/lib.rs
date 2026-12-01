@@ -713,6 +713,74 @@ async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> 
     Err("这个平台暂不支持翻译".into())
 }
 
+/// 原位翻译 for the main window: each paragraph of the picture with where it is, its translation
+/// and the colours to paint it in (see `translate::colours_of`). Paragraphs arrive as they are
+/// translated ("translate-overlay-partial", a list matching the paragraphs, null for not yet).
+#[tauri::command]
+async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -> Result<serde_json::Value, String> {
+    let dim = |name: &str| -> Result<u32, String> {
+        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
+    };
+    let (w, h) = (dim("x-width")?, dim("x-height")?);
+    // Echoed in the events, so the page can tell this job's from an earlier one still running.
+    let job = dim("x-job").unwrap_or(0);
+    let InvokeBody::Raw(rgba) = request.body() else {
+        return Err("图片数据格式不对".into());
+    };
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片尺寸和数据不符".into());
+    }
+    #[cfg(windows)]
+    {
+        let rgba = rgba.clone();
+        on_own_thread(move || {
+            let mut bgra = rgba.clone();
+            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            let lines = detect::read_lines(&bgra, w, h, translate::addon().as_deref());
+            drop(bgra);
+            let paras = translate::paragraphs_of(&lines);
+            if paras.is_empty() {
+                return Err("图里没有识别到文字".to_string());
+            }
+            let texts: Vec<String> = paras.iter().map(|p| p.text.clone()).collect();
+            let blocks: Vec<serde_json::Value> = paras
+                .iter()
+                .map(|p| {
+                    let (bg, fg, busy) = translate::colours_of(&rgba, w, h, &p.rect, p.row_h);
+                    serde_json::json!({ "x": p.rect.x, "y": p.rect.y, "w": p.rect.w, "h": p.rect.h, "rows": p.rows, "rowH": p.row_h, "text": p.text, "bg": bg, "fg": fg, "busy": busy })
+                })
+                .collect();
+            let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
+            let (done, target, provider) = translate::translate_paragraphs(&texts, &|so_far| drop(window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far }))))?;
+            Ok(serde_json::json!({ "blocks": blocks, "translated": done, "target": target, "provider": provider }))
+        })
+        .await
+    }
+    #[cfg(not(windows))]
+    Err("这个平台暂不支持翻译".into())
+}
+
+/// Languages Windows' own text recognition can read here (for 设置 → 识别更多语言).
+#[tauri::command]
+fn ocr_languages() -> Vec<String> {
+    #[cfg(windows)]
+    return detect::ocr::languages();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// Installs Windows' OCR pack for Korean or Japanese (Windows asks for administrator rights).
+#[tauri::command]
+async fn install_ocr_language(lang: String) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    return on_own_thread(move || detect::ocr::install_language(&lang).map(|_| detect::ocr::languages())).await;
+    #[cfg(not(windows))]
+    {
+        let _ = lang;
+        Err("这个平台暂不支持".into())
+    }
+}
+
 /// Opens the release page (or another page of this repository) in the browser.
 #[tauri::command]
 fn open_release_page(url: String) -> Result<(), String> {
@@ -1236,7 +1304,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, ocr_languages, install_ocr_language])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

@@ -34,7 +34,9 @@ import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
 import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
-import { translatePixels } from "./lib/translate";
+import { translateOverlay, translatePixels } from "./lib/translate";
+import { fitAll, setLive, translatedText, type Block, type InPlace } from "./lib/inplace";
+import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
 import { canDetect, findSensitive, suggestionStroke } from "./lib/sensitive";
@@ -643,7 +645,7 @@ export default function App() {
         if (job === translateJob.current) setTranslateView((v) => (v && v.kind !== "done" && v.kind !== "error" ? { kind: "partial", original: e.payload.original, text: e.payload.text } : v));
       });
       try {
-        const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture });
+        const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
         const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
         const result = await translatePixels(new Uint8Array(data.data.buffer), canvas.width, canvas.height, ocr);
         if (job === translateJob.current) setTranslateView({ kind: "done", result, ocr });
@@ -660,6 +662,54 @@ export default function App() {
     (ocr: boolean) => (translateView && !!translateView.ocr === ocr ? closeTranslate() : void translateImage(ocr)),
     [translateView, translateImage, closeTranslate],
   );
+
+  // 原位翻译 (翻译 in the main window): each paragraph's translation painted over it, per image,
+  // kept until closed and included in what is exported or copied.
+  const [inPlace, setInPlace] = useState<Record<string, InPlace>>({});
+  useEffect(() => setLive(inPlace), [inPlace]);
+  const inPlaceJob = useRef(0);
+  const closeInPlace = useCallback((id: string) => {
+    inPlaceJob.current++;
+    setInPlace((all) => {
+      const { [id]: _gone, ...rest } = all;
+      return rest;
+    });
+  }, []);
+  const translateInPlace = useCallback(async () => {
+    const c = compositor.current;
+    if (!item?.tex || !c) return;
+    const id = item.id;
+    const job = ++inPlaceJob.current;
+    closeTranslate();
+    const [outW] = outputSize(item);
+    const put = (f: (v: InPlace) => InPlace) => job === inPlaceJob.current && setInPlace((all) => (all[id] ? { ...all, [id]: f(all[id]) } : all));
+    setInPlace((all) => ({ ...all, [id]: { status: "reading", blocks: [], translated: [], fits: [] } }));
+    const { listen } = await import("@tauri-apps/api/event");
+    const off = await listen<{ job: number; blocks?: Block[]; translated: (string | null)[] }>("translate-overlay-partial", (e) => {
+      if (e.payload.job !== job) return;
+      put((v) => {
+        const blocks = e.payload.blocks ?? v.blocks;
+        const translated = e.payload.translated;
+        return { ...v, status: "translating", blocks, translated, fits: fitAll(blocks, translated, v, outW) };
+      });
+    });
+    try {
+      const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
+      const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+      const r = await translateOverlay(new Uint8Array(data.data.buffer), canvas.width, canvas.height, job);
+      put((v) => ({ status: "done", blocks: r.blocks, translated: r.translated, fits: fitAll(r.blocks, r.translated, v, outW), target: r.target, provider: r.provider }));
+    } catch (err) {
+      put((v) => ({ ...v, status: "error", message: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      off();
+    }
+  }, [item, closeTranslate]);
+  const itemInPlace = item ? inPlace[item.id] : undefined;
+  const toggleInPlace = useCallback(() => {
+    if (!item) return;
+    if (inPlace[item.id]) closeInPlace(item.id);
+    else void translateInPlace();
+  }, [item, inPlace, closeInPlace, translateInPlace]);
   // Another image or page: the panel was about the previous one.
   useEffect(() => closeTranslate(), [item?.id, closeTranslate]);
   const copyTranslation = useCallback(
@@ -1031,6 +1081,11 @@ export default function App() {
         closeTranslate();
         return;
       }
+      if (itemInPlace && item && e.key === "Escape") {
+        e.preventDefault();
+        closeInPlace(item.id);
+        return;
+      }
       if (item?.doc && (e.key === "PageDown" || e.key === "PageUp") && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         goToPage(curIndex - entry!.start + (e.key === "PageDown" ? 1 : -1));
@@ -1049,7 +1104,7 @@ export default function App() {
           toolRectangle: () => setTool("rectangle"),
           toolEraser: () => setTool("eraser"),
           autoDetect: () => void autoDetect(),
-          ...(inTauri && { ocrText: () => togglePanel(true), translate: () => togglePanel(false) }),
+          ...(inTauri && { ocrText: () => togglePanel(true), translate: toggleInPlace }),
           exportCurrent: () => void exportCurrent(),
           undo,
           redo,
@@ -1077,7 +1132,7 @@ export default function App() {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
     };
-  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, settingsOpen, welcomeOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? {
@@ -1127,8 +1182,8 @@ export default function App() {
               onDetect={suggest ? cancelSuggest : () => void autoDetect()}
               onOcr={inTauri ? () => togglePanel(true) : undefined}
               ocrActive={!!translateView?.ocr}
-              onTranslate={inTauri ? () => togglePanel(false) : undefined}
-              translateActive={!!translateView && !translateView.ocr}
+              onTranslate={inTauri ? toggleInPlace : undefined}
+              translateActive={!!itemInPlace || (!!translateView && !translateView.ocr)}
               onCompare={setComparing}
               onTheme={(t) => {
                 setTheme(t);
@@ -1157,6 +1212,8 @@ export default function App() {
               onCommit={commitStrokes}
               compositorRef={compositor}
             />
+
+            {itemInPlace && item && !comparing && !cropping && <TranslationLayer state={itemInPlace} item={item} />}
 
             {suggest && item && (
               <SuggestionLayer
@@ -1303,6 +1360,25 @@ export default function App() {
               />
             )}
             {hasImage && translateView && !cropping && <TranslatePanel view={translateView} onCopy={copyTranslation} onClose={closeTranslate} />}
+            {hasImage && item && itemInPlace && !translateView && !cropping && (
+              <InPlaceBar
+                state={itemInPlace}
+                onCopy={() => copyTranslation(translatedText(itemInPlace))}
+                onList={() =>
+                  setTranslateView({
+                    kind: "done",
+                    result: {
+                      original: itemInPlace.blocks.map((b) => b.text).join("\n"),
+                      text: translatedText(itemInPlace),
+                      target: itemInPlace.target ?? "",
+                      provider: itemInPlace.provider ?? "",
+                    },
+                  })
+                }
+                onCompare={setComparing}
+                onClose={() => closeInPlace(item.id)}
+              />
+            )}
             {welcomeOpen && !settingsOpen && <WelcomeDialog plain={!hasImage} onClose={() => setWelcomeOpen(false)} />}
             {settingsOpen && <SettingsDialog
                 shortcuts={shortcuts}

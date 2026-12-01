@@ -3,6 +3,7 @@ import type { MaskCompositor } from "../engine/mask";
 import { rotatedSize } from "./crop";
 import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
+import { bakeInPlace } from "./inplace";
 
 /** Pixel size of an export: the texture after rotation and crop. */
 export function outputSize(item: ImageItem): [number, number] {
@@ -73,7 +74,8 @@ export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex
 }
 
 /** The masked image at full size, rotated and cropped, on a canvas (`white`: no transparency). */
-export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false): OffscreenCanvas {
+/** `inPlace`: with the 原位翻译 translations shown on it (not when reading the text to translate). */
+export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false, inPlace = true): OffscreenCanvas {
   const w = item.texWidth;
   const h = item.texHeight;
   const px = c.renderFull(item, item.strokes);
@@ -97,6 +99,7 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
   g.rotate((item.rotation * Math.PI) / 2);
   const [ox, oy] = ([[0, 0], [0, -h], [-w, -h], [-w, 0]] as const)[item.rotation];
   g.drawImage(full, ox, oy);
+  if (inPlace) bakeInPlace(out, item.id);
   return out;
 }
 

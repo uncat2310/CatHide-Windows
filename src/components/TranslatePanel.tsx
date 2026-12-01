@@ -44,7 +44,7 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
       </header>
       {(view.kind === "busy" || view.kind === "partial") && <div className="tp-busy" aria-busy="true" />}
       {view.kind === "partial" && (
-        <div className="tp-scroll">
+        <div className="tp-scroll soft-scroll">
           <p className="tp-original">{view.original}</p>
           <hr />
           <p className="tp-text">{view.text}</p>
@@ -53,7 +53,7 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
       {view.kind === "error" && <p className="tp-error">{view.message}</p>}
       {view.kind === "done" && (
         <>
-          <div className="tp-scroll">
+          <div className="tp-scroll soft-scroll">
             {!view.ocr && (
               <>
                 <p className="tp-original">{view.result.original}</p>
