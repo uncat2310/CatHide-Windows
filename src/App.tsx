@@ -811,6 +811,22 @@ export default function App() {
     [stripExif],
   );
 
+  /** 贴到屏幕: the picture as it will be exported, pinned on top of everything. */
+  const pinCurrent = useCallback(async () => {
+    const c = compositor.current;
+    if (!item || !c) return;
+    try {
+      await withTex(item, async (q) => {
+        const canvas = renderOutput(c, q);
+        const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("pin_image", new Uint8Array(data.data.buffer), { headers: { "x-width": String(canvas.width), "x-height": String(canvas.height) } });
+      });
+    } catch (err) {
+      say(`贴图失败：${String(err)}`);
+    }
+  }, [item, say, withTex]);
+
   const copyResult = useCallback(async () => {
     const c = compositor.current;
     if (!item || !c) return;
@@ -1171,6 +1187,7 @@ export default function App() {
               onOpen={openImages}
               onExport={(batch) => void (batch ? exportBatch() : exportCurrent())}
               onCompress={() => item && setCompressOpen(true)}
+              onPin={inTauri ? () => void pinCurrent() : undefined}
               isPdf={!!item?.doc}
               batchCount={entries.filter((e) => images.slice(e.start, e.end).some(hasEdits)).length}
               onUndo={undo}

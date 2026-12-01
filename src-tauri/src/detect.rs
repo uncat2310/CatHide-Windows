@@ -11,7 +11,7 @@ pub struct Rect {
     pub h: f32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Word {
     pub text: String,
     pub rect: Rect,
@@ -21,7 +21,7 @@ pub struct Word {
     pub space_before: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Line {
     pub words: Vec<Word>,
 }
@@ -78,8 +78,11 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
             // Rows from where text was detected (not from what was read: a row the main model
             // can't read at all still gets read by the Korean model), each read whole.
             let found = crate::paddle::detect_rects(dir, bgra, width, height).ok()?;
-            let boxes: Vec<Line> = found.into_iter().map(|rect| Line { words: vec![Word { text: "·".into(), rect, space_before: None }] }).collect();
-            let rows = crate::translate::row_rects(&boxes);
+            // Vertical text (tall boxes) is read column by column; the rest row by row.
+            let (tall, flat): (Vec<Rect>, Vec<Rect>) = found.into_iter().partition(|r| r.h >= 1.5 * r.w);
+            let boxes: Vec<Line> = flat.into_iter().map(|rect| Line { words: vec![Word { text: "·".into(), rect, space_before: None }] }).collect();
+            let mut rows = crate::translate::row_rects(&boxes);
+            rows.extend(tall);
             let again = crate::paddle::recognize_rects(dir, bgra, width, height, &rows).ok();
             again.filter(|l| !l.is_empty()).or_else(|| crate::paddle::recognize(dir, bgra, width, height).ok())
         })
@@ -152,6 +155,15 @@ fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
             out.push(Code { kind: "qr", rect: clamp(rect, width, height) });
         }
     }
+    out
+}
+
+/// What the QR codes / barcodes in the picture say (for 识别文字: a link to open).
+pub fn code_texts(bgra: &[u8], width: u32, height: u32) -> Vec<String> {
+    let luma: Vec<u8> = bgra.as_chunks::<4>().0.iter().map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8).collect();
+    let Ok(found) = rxing::helpers::detect_multiple_in_luma(luma, width, height) else { return Vec::new() };
+    let mut out: Vec<String> = found.iter().map(|r| r.getText().trim().to_string()).filter(|t| !t.is_empty()).collect();
+    out.dedup();
     out
 }
 

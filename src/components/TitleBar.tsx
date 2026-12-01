@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, TextSelect, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, TextSelect, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -35,6 +35,8 @@ interface Props {
   onExport: (batch: boolean) => void;
   /** 智能压缩 of the current image. */
   onCompress: () => void;
+  /** 贴到屏幕 (Windows): the current picture pinned on top of everything. */
+  onPin?: () => void;
   /** The current item is a PDF page (导出 writes the whole PDF). */
   isPdf: boolean;
   /** Files with edits, for 批量导出. */
@@ -224,6 +226,15 @@ function ExportButton(p: Props) {
                 <small>自动选格式和质量，复制或保存更小的图</small>
               </span>
             </button>
+            {p.onPin && (
+              <button role="menuitem" onClick={pick(p.onPin)}>
+                <Pin size={16} strokeWidth={1.9} />
+                <span className="mi">
+                  <b>贴到屏幕</b>
+                  <small>钉在最上层对照着看；拖动、滚轮缩放，双击关闭</small>
+                </span>
+              </button>
+            )}
           </div>
         </Menu>
       )}
