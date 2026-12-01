@@ -318,6 +318,8 @@ export default function App() {
     const root = document.documentElement;
     if (theme === "system") root.removeAttribute("data-theme");
     else root.setAttribute("data-theme", theme);
+    // The screenshot toolbar and other native windows follow it too.
+    if (inTauri) void import("@tauri-apps/api/core").then(({ invoke }) => invoke("set_ui_theme", { theme }).catch(() => undefined));
     // Acrylic follows the window theme, so keep the window on the app's own light/dark choice.
     if (translucentWindow) void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme === "system" ? null : theme));
     try {

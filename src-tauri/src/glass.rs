@@ -1,0 +1,218 @@
+//! Liquid glass for the native windows (the screenshot toolbar, the long-capture bar), the same
+//! recipe as the app's own bars (shaders.ts FS_GLASS): what is behind, lightly blurred and a little
+//! more saturated, bent inward along the rounded rim; a tint for the theme; a hairline of light
+//! toward the top-left. Computed on the CPU for a panel's few hundred thousand pixels.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// 0 = follow Windows, 1 = light, 2 = dark (the app's own setting, sent from the page).
+static THEME: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_theme(theme: &str) {
+    THEME.store(
+        match theme {
+            "light" => 1,
+            "dark" => 2,
+            _ => 0,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Dark glass (light icons) or light glass (dark icons), as the app.
+pub fn dark() -> bool {
+    match THEME.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => !system_light(),
+    }
+}
+
+fn system_light() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v: u32 = 1;
+    let mut size = 4u32;
+    let ok = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut size))
+    };
+    ok.is_err() || v != 0
+}
+
+/// Box blur (three passes ≈ Gaussian) of a BGRA buffer, in place.
+fn blur(px: &mut [u8], w: usize, h: usize, r: usize) {
+    if r == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; px.len()];
+    for _ in 0..3 {
+        // Horizontal into tmp, vertical back.
+        for y in 0..h {
+            let row = y * w * 4;
+            let mut sum = [0u32; 3];
+            for k in 0..=r.min(w - 1) {
+                for c in 0..3 {
+                    sum[c] += px[row + k * 4 + c] as u32;
+                }
+            }
+            let mut n = (r.min(w - 1) + 1) as u32;
+            for x in 0..w {
+                for c in 0..3 {
+                    tmp[row + x * 4 + c] = (sum[c] / n) as u8;
+                }
+                let add = x + r + 1;
+                if add < w {
+                    for c in 0..3 {
+                        sum[c] += px[row + add * 4 + c] as u32;
+                    }
+                    n += 1;
+                }
+                if x >= r {
+                    let drop = x - r;
+                    for c in 0..3 {
+                        sum[c] -= px[row + drop * 4 + c] as u32;
+                    }
+                    n -= 1;
+                }
+            }
+        }
+        for x in 0..w {
+            let mut sum = [0u32; 3];
+            for k in 0..=r.min(h - 1) {
+                for c in 0..3 {
+                    sum[c] += tmp[(k * w + x) * 4 + c] as u32;
+                }
+            }
+            let mut n = (r.min(h - 1) + 1) as u32;
+            for y in 0..h {
+                for c in 0..3 {
+                    px[(y * w + x) * 4 + c] = (sum[c] / n) as u8;
+                }
+                let add = y + r + 1;
+                if add < h {
+                    for c in 0..3 {
+                        sum[c] += tmp[(add * w + x) * 4 + c] as u32;
+                    }
+                    n += 1;
+                }
+                if y >= r {
+                    let drop = y - r;
+                    for c in 0..3 {
+                        sum[c] -= tmp[(drop * w + x) * 4 + c] as u32;
+                    }
+                    n -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Signed distance to a rounded rectangle (negative inside) and its outward normal.
+fn sd(px: f32, py: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32) {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (qx, qy) = ((px - cx).abs() - (cx - r), (py - cy).abs() - (cy - r));
+    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+    let outside = (ox * ox + oy * oy).sqrt();
+    let d = outside + qx.max(qy).min(0.0) - r;
+    // Normal: toward the nearest edge.
+    let (mut nx, mut ny) = if outside > 0.0 { (ox / outside, oy / outside) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
+    if px < cx {
+        nx = -nx;
+    }
+    if py < cy {
+        ny = -ny;
+    }
+    (d, nx, ny)
+}
+
+/// A glass panel `w`×`h` (rounded `radius`) made from `back`: the BGRA pixels of a bigger area
+/// (`bw`×`bh`) in which the panel's top-left sits at (`ox`, `oy`). Returns premultiplied BGRA with
+/// the panel's coverage in alpha (0 outside the rounded corners). `scale`: the screen's DPI scale.
+pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool) -> Vec<u8> {
+    let mut soft = back.to_vec();
+    blur(&mut soft, bw, bh, (3.0 * scale).round().max(1.0) as usize);
+    let tint: [f32; 3] = if dark { [30.0, 30.0, 32.0] } else { [250.0, 250.0, 252.0] };
+    let amount = if dark { 0.55 } else { 0.5 };
+    let bevel = (14.0 * scale).min(radius.max(1.0));
+    let refract = 20.0 * scale;
+    let (lx, ly) = (-0.5f32, -0.86f32);
+    let mut out = vec![0u8; w * h * 4];
+    let sample = |x: f32, y: f32| -> [f32; 3] {
+        let xi = (x.round() as isize).clamp(0, bw as isize - 1) as usize;
+        let yi = (y.round() as isize).clamp(0, bh as isize - 1) as usize;
+        let i = (yi * bw + xi) * 4;
+        [soft[i] as f32, soft[i + 1] as f32, soft[i + 2] as f32]
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (d, nx, ny) = sd(px, py, w as f32, h as f32, radius);
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            // Bent inward near the rim, as a thick curved edge does.
+            let t = (-d / bevel).clamp(0.0, 1.0);
+            let prof = (1.0 - t) * (1.0 - t);
+            let (sx, sy) = (ox as f32 + px - nx * prof * refract, oy as f32 + py - ny * prof * refract);
+            let mut c = sample(sx, sy);
+            // A little more colour, then the tint.
+            let l = 0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2];
+            for k in 0..3 {
+                c[k] = (l + (c[k] - l) * 1.4).clamp(0.0, 255.0);
+                c[k] = c[k] * (1.0 - amount) + tint[k] * amount;
+            }
+            // Light: a soft glow along the bend, a hairline rim strongest toward the top-left.
+            let ln = nx * lx + ny * ly;
+            let glow = prof.powi(2) * if dark { 18.0 } else { 26.0 };
+            let rim = (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.06 + 0.55 * ln.max(0.0).powi(2) + 0.15 * (-ln).max(0.0).powi(3)) * if dark { 150.0 } else { 230.0 };
+            for k in 0..3 {
+                c[k] = (c[k] + glow + rim).min(255.0);
+            }
+            let o = (y * w + x) * 4;
+            out[o] = (c[0] * cover) as u8;
+            out[o + 1] = (c[1] * cover) as u8;
+            out[o + 2] = (c[2] * cover) as u8;
+            out[o + 3] = (255.0 * cover) as u8;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    /// Renders a toolbar-sized panel over a busy background, light and dark, to look at.
+    #[test]
+    fn looks() {
+        let (bw, bh) = (900usize, 220usize);
+        let mut back = vec![0u8; bw * bh * 4];
+        for y in 0..bh {
+            for x in 0..bw {
+                let i = (y * bw + x) * 4;
+                // Stripes of colour and dark "text" bars.
+                let text = (y / 14) % 3 == 1 && (x / 9) % 7 != 0;
+                let (r, g, b) = if text { (30, 30, 34) } else { ((x * 255 / bw) as u8, 200, (255 - y * 255 / bh) as u8) };
+                back[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        for dark in [false, true] {
+            let (w, h) = (700usize, 76usize);
+            let (ox, oy) = (100usize, 72usize);
+            let g = super::panel(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark);
+            let mut out = back.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * 4;
+                    let a = g[s + 3] as u32;
+                    let d = ((y + oy) * bw + x + ox) * 4;
+                    for c in 0..3 {
+                        out[d + c] = (g[s + c] as u32 + out[d + c] as u32 * (255 - a) / 255) as u8;
+                    }
+                }
+            }
+            let rgba: Vec<u8> = out.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let png = crate::encode_png(bw as u32, bh as u32, &rgba).unwrap();
+            std::fs::write(format!("E:/Projects/CatHide-Windows/.tools/shots/r2/glass-native-{}.png", if dark { "dark" } else { "light" }), png).unwrap();
+        }
+    }
+}

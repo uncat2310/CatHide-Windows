@@ -476,24 +476,6 @@ impl Gfx {
         }
     }
 
-    /// Glass over its blurred backdrop: a dark tint (light icons stay legible), a hairline rim,
-    /// and light along the top edge, as the app's own bars.
-    unsafe fn glass_face(&self, r: RECT, radius: f32, tint: u32, scale: f32) {
-        self.round_rect(r, radius, tint, Some((0x30FFFFFF, 1.0)));
-        let (l, t, rr) = (r.left as f32 + radius * 0.8, r.top as f32 + 1.0 * scale.max(1.0), r.right as f32 - radius * 0.8);
-        if rr > l {
-            self.lines(&[P { x: l, y: t }, P { x: rr, y: t }], 0x55FFFFFF, 1.0);
-        }
-    }
-}
-
-/// The blurred screen inside a rounded rectangle: what a glass panel shows through.
-unsafe fn glass_under(dc: HDC, blur: &Surface, r: RECT, radius: i32) {
-    let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
-    SelectClipRgn(dc, Some(rgn));
-    let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(blur.dc), r.left, r.top, SRCCOPY);
-    SelectClipRgn(dc, None);
-    let _ = DeleteObject(rgn.into());
 }
 
 /// A rounded rectangle as a new GDI+ path (the caller deletes it).
@@ -905,6 +887,10 @@ struct Overlay {
     inplace_face: &'static str,
     /// Holding \ shows the original under the translations.
     comparing: bool,
+    /// Dark glass with light icons, or light glass with dark ones (the app's theme).
+    dark: bool,
+    /// Glass panels made already (by their rectangle): the frozen screen behind them never changes.
+    glass_cache: Vec<(RECT, Vec<u8>)>,
     /// The language picked on the status (None: Chinese, the default), and its buttons there.
     inplace_target: Option<&'static str>,
     inplace_chips: Vec<(RECT, &'static str)>,
@@ -1033,6 +1019,8 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             inplace_job: 0,
             inplace_face: "Microsoft YaHei UI",
             comparing: false,
+            dark: crate::glass::dark(),
+            glass_cache: Vec::new(),
             inplace_target: None,
             inplace_chips: Vec::new(),
             hover,
@@ -1353,7 +1341,9 @@ impl Overlay {
             return;
         }
         let (button, pad, gap, sep) = (self.px(30.0), self.px(5.0), self.px(2.0), self.px(11.0));
-        let width: i32 = SLOTS.iter().map(|s| if s.is_some() { button + gap } else { sep }).sum::<i32>() - gap + pad * 2;
+        // A capsule: a little more room at its round ends.
+        let end = self.px(6.0);
+        let width: i32 = SLOTS.iter().map(|s| if s.is_some() { button + gap } else { sep }).sum::<i32>() - gap + pad * 2 + end * 2;
         let height = button + pad * 2;
         let screen = self.monitor_of(POINT { x: (sel.left + sel.right) / 2, y: (sel.top + sel.bottom) / 2 });
         let mut x = sel.right - width;
@@ -1367,7 +1357,7 @@ impl Overlay {
         }
         x = x.clamp(screen.left + self.px(4.0), (screen.right - width - self.px(4.0)).max(screen.left));
         self.toolbar_rect = Some(RECT { left: x, top: y, right: x + width, bottom: y + height });
-        let mut cx = x + pad;
+        let mut cx = x + pad + end;
         for (i, slot) in SLOTS.iter().enumerate() {
             let bw = if slot.is_some() { button } else { sep };
             self.toolbar.push((RECT { left: cx, top: y + pad, right: cx + bw, bottom: y + pad + button }, slot.map(|s| s.0), i));
@@ -1441,19 +1431,18 @@ impl Overlay {
         // Glass panels (the size label, the toolbar, its tooltip): their shadow, then the blurred
         // screen behind them; their tint and rim come below.
         let sc = self.scale;
-        let panels: Vec<(RECT, f32)> = label_rect.map(|r| (r, 6.0 * sc)).into_iter().chain(self.toolbar_rect.map(|r| (r, 12.0 * sc))).chain(tip.map(|t| (t.1, 8.0 * sc))).collect();
+        // Capsules, as the app's bars.
+        let capsule = |r: RECT| (r, (r.bottom - r.top) as f32 / 2.0);
+        let panels: Vec<(RECT, f32)> = label_rect.map(capsule).into_iter().chain(self.toolbar_rect.map(capsule)).chain(tip.map(|t| capsule(t.1))).collect();
         if !panels.is_empty() {
-            self.ensure_blur();
             {
                 let g = Gfx::new(dc);
                 for (r, rad) in &panels {
                     g.glass_shadow(*r, *rad, sc);
                 }
             }
-            if let Some(blur) = self.blur.as_ref() {
-                for (r, rad) in &panels {
-                    glass_under(dc, blur, *r, *rad as i32);
-                }
+            for (r, rad) in &panels {
+                self.liquid(*r, *rad);
             }
         }
 
@@ -1487,16 +1476,13 @@ impl Overlay {
                     }
                 }
             }
-            if let Some(lr) = label_rect {
-                g.glass_face(lr, 6.0 * sc, 0x9E141416, sc);
-            }
-            if let Some(bar) = self.toolbar_rect {
-                g.glass_face(bar, 12.0 * sc, 0x9E141416, sc);
+            if self.toolbar_rect.is_some() {
+
                 for (r, item, i) in &self.toolbar {
                     match item {
                         None => {
                             let x = (r.left + r.right) as f32 / 2.0;
-                            g.lines(&[P { x, y: r.top as f32 + 8.0 * self.scale }, P { x, y: r.bottom as f32 - 8.0 * self.scale }], 0x29FFFFFF, 1.0);
+                            g.lines(&[P { x, y: r.top as f32 + 8.0 * self.scale }, P { x, y: r.bottom as f32 - 8.0 * self.scale }], if self.dark { 0x29FFFFFF } else { 0x26000000 }, 1.0);
                         }
                         Some(item) => {
                             let selected = matches!(item, Item::Tool(t) if Some(*t) == self.tool);
@@ -1505,24 +1491,22 @@ impl Overlay {
                             if selected {
                                 g.round_rect(inset, 7.0 * self.scale, ACCENT, None);
                             } else if !disabled && self.pressed == Some(*i) {
-                                g.round_rect(inset, 7.0 * self.scale, 0x3DFFFFFF, None);
+                                g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x3DFFFFFF } else { 0x26000000 }, None);
                             } else if !disabled && self.hovered == Some(*i) {
-                                g.round_rect(inset, 7.0 * self.scale, 0x21FFFFFF, None);
+                                g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x21FFFFFF } else { 0x14000000 }, None);
                             }
                         }
                     }
                 }
             }
-            if let Some((_, tr)) = tip {
-                g.glass_face(tr, 8.0 * sc, 0xB8141416, sc);
-            }
+
         }
 
         // Text and icons (GDI, after GDI+ is done with the DC).
         SetBkMode(dc, TRANSPARENT);
         if let (Some(text), Some(mut lr)) = (label, label_rect) {
             let old = SelectObject(dc, self.font.into());
-            SetTextColor(dc, rgb(255, 255, 255));
+            SetTextColor(dc, if self.dark { rgb(255, 255, 255) } else { rgb(28, 28, 30) });
             DrawTextW(dc, &mut wide(&text), &mut lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, old);
         }
@@ -1531,16 +1515,19 @@ impl Overlay {
             for (r, item, i) in self.toolbar.clone() {
                 let (Some(item), Some(slot)) = (item, SLOTS[i]) else { continue };
                 let selected = matches!(item, Item::Tool(t) if Some(t) == self.tool);
+                let d = self.dark;
                 let color = if item == Item::Undo && !self.can_undo() {
-                    rgb(98, 98, 98)
+                    if d { rgb(98, 98, 98) } else { rgb(170, 170, 174) }
                 } else if selected {
                     rgb(255, 255, 255)
                 } else if item == Item::Copy {
-                    rgb(69, 214, 120)
+                    if d { rgb(69, 214, 120) } else { rgb(22, 150, 72) }
                 } else if item == Item::Tool(Tool::Pen) {
-                    rgb(255, 108, 100)
-                } else {
+                    if d { rgb(255, 108, 100) } else { rgb(222, 60, 52) }
+                } else if d {
                     rgb(232, 232, 232)
+                } else {
+                    rgb(36, 36, 40)
                 };
                 SetTextColor(dc, color);
                 let mut rc = r;
@@ -1550,7 +1537,7 @@ impl Overlay {
         }
         if let Some((text, mut tr)) = tip {
             let old = SelectObject(dc, self.font.into());
-            SetTextColor(dc, rgb(240, 240, 240));
+            SetTextColor(dc, if self.dark { rgb(240, 240, 240) } else { rgb(28, 28, 30) });
             DrawTextW(dc, &mut wide(text), &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, old);
         }
@@ -1732,6 +1719,61 @@ impl Overlay {
         }
     }
 
+    /// Liquid glass at `r` on the back buffer, made from the frozen screen behind it.
+    unsafe fn liquid(&mut self, r: RECT, radius: f32) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w < 4 || h < 4 {
+            return;
+        }
+        let glass = match self.glass_cache.iter().find(|(c, _)| *c == r) {
+            Some((_, g)) => g.clone(),
+            None => {
+                // The screen around the panel (room for the blur and the bending rim).
+                let m = (30.0 * self.scale) as i32;
+                let (x0, y0) = ((r.left - m).max(0), (r.top - m).max(0));
+                let (x1, y1) = ((r.right + m).min(self.w), (r.bottom + m).min(self.h));
+                let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+                let src = self.src.pixels();
+                let mut back = Vec::with_capacity(bw * bh * 4);
+                for y in y0..y1 {
+                    let i = ((y * self.w + x0) * 4) as usize;
+                    back.extend_from_slice(&src[i..i + bw * 4]);
+                }
+                let g = crate::glass::panel(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark);
+                if self.glass_cache.len() > 24 {
+                    self.glass_cache.clear();
+                }
+                self.glass_cache.push((r, g.clone()));
+                g
+            }
+        };
+        // Premultiplied "over" onto the back buffer.
+        let _ = GdiFlush();
+        let (bw, bh) = (self.w, self.h);
+        let dst = self.back.pixels_mut();
+        for y in 0..h {
+            let dy = r.top + y;
+            if dy < 0 || dy >= bh {
+                continue;
+            }
+            for x in 0..w {
+                let dx = r.left + x;
+                if dx < 0 || dx >= bw {
+                    continue;
+                }
+                let s = ((y * w + x) * 4) as usize;
+                let a = glass[s + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let d = ((dy * bw + dx) * 4) as usize;
+                for c in 0..3 {
+                    dst[d + c] = (glass[s + c] as u32 + dst[d + c] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
     /// The 原位翻译 status beside the selection's top-right corner; once done, buttons to translate
     /// into another language (中 英 日 韩).
     unsafe fn paint_inplace_status(&mut self, dc: HDC) {
@@ -1779,15 +1821,14 @@ impl Overlay {
         }
         {
             let g = Gfx::new(dc);
-            g.glass_shadow(r, 9.0 * self.scale, self.scale);
+            g.glass_shadow(r, (r.bottom - r.top) as f32 / 2.0, self.scale);
         }
-        self.ensure_blur();
-        if let Some(blur) = self.blur.as_ref() {
-            glass_under(dc, blur, r, (9.0 * self.scale) as i32);
-        }
+        self.liquid(r, (r.bottom - r.top) as f32 / 2.0);
         {
             let g = Gfx::new(dc);
-            g.glass_face(r, 9.0 * self.scale, if failed { 0xC8B3261E } else { 0x9E141416 }, self.scale);
+            if failed {
+                g.round_rect(r, (r.bottom - r.top) as f32 / 2.0, 0xC8B3261E, None);
+            }
             for (cr, code) in &self.inplace_chips {
                 let on = *code == current;
                 let hover = contains(cr, self.mouse);
@@ -1798,7 +1839,7 @@ impl Overlay {
         }
         SetBkMode(dc, TRANSPARENT);
         let old = SelectObject(dc, self.font.into());
-        SetTextColor(dc, rgb(255, 255, 255));
+        SetTextColor(dc, if self.dark || failed { rgb(255, 255, 255) } else { rgb(28, 28, 30) });
         DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         for ((cr, _), (_, label)) in self.inplace_chips.clone().iter().zip(CHIPS) {
             let mut rc = *cr;
