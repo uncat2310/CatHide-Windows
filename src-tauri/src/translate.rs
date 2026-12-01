@@ -217,6 +217,21 @@ pub fn row_rects(lines: &[crate::detect::Line]) -> Vec<crate::detect::Rect> {
 /// - rows that wrap one paragraph (the row nearly full, no full stop at its end, the next row
 ///   right below) are joined back into it, so a translation keeps whole sentences.
 pub fn text_of(lines: &[crate::detect::Line]) -> String {
+    paragraphs_of(lines).into_iter().map(|p| p.text).collect::<Vec<_>>().join("\n")
+}
+
+/// One paragraph of a picture: where it is (the rows' union) and its text, rows joined.
+#[derive(Clone)]
+pub struct Paragraph {
+    pub rect: crate::detect::Rect,
+    pub text: String,
+    /// How many rows it was printed on, and their height (for sizing the translation).
+    pub rows: usize,
+    pub row_h: f32,
+}
+
+/// The paragraphs of `text_of`, in reading order, with where each one is.
+pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
     use crate::detect::{Rect, Word};
     let mut rows = rows_of(lines);
 
@@ -276,28 +291,32 @@ pub fn text_of(lines: &[crate::detect::Line]) -> String {
     columns.sort_by(|a, b| texts[a[0]].0.y.total_cmp(&texts[b[0]].0.y));
 
     // 4. Paragraphs within a column: a wrapped row continues on the next.
-    let mut out = String::new();
+    let mut out: Vec<Paragraph> = Vec::new();
     for column in &columns {
         let widest = column.iter().map(|&i| texts[i].0.w).fold(0.0f32, f32::max);
         for (k, &i) in column.iter().enumerate() {
             let (r, t) = &texts[i];
-            if k > 0 {
+            let wraps = k > 0 && {
                 let (p, pt) = &texts[column[k - 1]];
                 let ends = pt.trim_end().chars().last().is_some_and(|c| ".!?。！？:：;；…".contains(c));
                 let gap = r.y - (p.y + p.h);
-                let wraps = p.w >= 0.72 * widest && !ends && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h;
-                if wraps {
-                    let latin = pt.chars().last().is_some_and(|a| !is_cjk(a)) && t.chars().next().is_some_and(|b| !is_cjk(b));
+                p.w >= 0.72 * widest && !ends && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h
+            };
+            match out.last_mut() {
+                Some(para) if wraps => {
+                    let latin = para.text.chars().last().is_some_and(|a| !is_cjk(a)) && t.chars().next().is_some_and(|b| !is_cjk(b));
                     if latin {
-                        out.push(' ');
+                        para.text.push(' ');
                     }
-                } else {
-                    out.push('\n');
+                    para.text.push_str(t);
+                    let o = para.rect;
+                    let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
+                    para.rect = Rect { x: x0, y: y0, w: (o.x + o.w).max(r.x + r.w) - x0, h: (o.y + o.h).max(r.y + r.h) - y0 };
+                    para.row_h = (para.row_h * para.rows as f32 + r.h) / (para.rows + 1) as f32;
+                    para.rows += 1;
                 }
-            } else if !out.is_empty() {
-                out.push('\n');
+                _ => out.push(Paragraph { rect: *r, text: t.clone(), rows: 1, row_h: r.h }),
             }
-            out.push_str(t);
         }
     }
     out
@@ -311,12 +330,113 @@ pub fn translate(text: &str) -> Result<Translated, String> {
 /// Like `translate`, calling `partial` with the translation so far as it streams in, so the panel
 /// can show the first sentence long before a large model has finished.
 pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Translated, String> {
+    let cfg = config();
+    let target = target_for(text.trim(), &cfg.target);
+    run(text, target, false, partial)
+}
+
+/// A page's paragraphs translated in place: one request, each paragraph numbered "[n]", the
+/// numbers read back out of the answer. Paragraphs already in the target language stay `None`;
+/// any the answer lost are asked for again one by one. `partial` gets those done so far.
+pub fn translate_paragraphs(texts: &[String], partial: &dyn Fn(&[Option<String>])) -> Result<(Vec<Option<String>>, &'static str, String), String> {
+    let cfg = config();
+    // Only paragraphs not already in the chosen language (and with letters to translate: times
+    // and numbers stay). A page all in that language goes into English (or, from English, Chinese).
+    let todo_for = |target: &str| -> Vec<usize> {
+        (0..texts.len())
+            .filter(|&i| {
+                let t = texts[i].trim();
+                t.chars().filter(|c| c.is_alphabetic()).count() >= 2 && source_of(t) != target
+            })
+            .collect()
+    };
+    let mut chosen: &'static str = match cfg.target.as_str() {
+        "en" => "en",
+        "ja" => "ja",
+        "ko" => "ko",
+        _ => "zh",
+    };
+    let mut todo = todo_for(chosen);
+    if todo.is_empty() {
+        chosen = if chosen == "en" { "zh" } else { "en" };
+        todo = todo_for(chosen);
+    }
+    let mut out: Vec<Option<String>> = vec![None; texts.len()];
+    if todo.is_empty() {
+        return Err("图里没有需要翻译的文字".into());
+    }
+    let numbered: String = todo.iter().enumerate().map(|(k, &i)| format!("[{}] {}", k + 1, texts[i].trim())).collect::<Vec<_>>().join("\n");
+    let fill = |answer: &str, out: &mut Vec<Option<String>>| {
+        for (n, t) in parse_numbered(answer) {
+            if let Some(&i) = n.checked_sub(1).and_then(|k| todo.get(k)) {
+                out[i] = Some(t);
+            }
+        }
+    };
+    let r = run(&numbered, chosen, true, &|so_far| {
+        let mut now = vec![None; texts.len()];
+        fill(so_far, &mut now);
+        partial(&now);
+    })?;
+    fill(&r.text, &mut out);
+    let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
+    // One answer for everything (the model dropped the numbers) only fits a single paragraph.
+    if todo.len() == 1 && missing.len() == 1 {
+        out[todo[0]] = Some(strip_number(&r.text));
+    } else {
+        for i in missing.into_iter().take(16) {
+            if let Ok(t) = run(&texts[i], chosen, false, &|_| {}) {
+                out[i] = Some(t.text);
+            }
+        }
+    }
+    Ok((out, r.target, r.provider))
+}
+
+fn strip_number(t: &str) -> String {
+    parse_numbered(t).into_iter().map(|(_, t)| t).next().unwrap_or_else(|| t.trim().to_string())
+}
+
+/// "[1] …\n[2] …" back into (1, "…"), (2, "…"); lines without a number continue the one before.
+/// Also takes 【1】 and full-width brackets, which models sometimes write instead.
+fn parse_numbered(answer: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for line in answer.lines() {
+        let l = line.trim();
+        let open = ["[", "【", "［"].iter().find(|o| l.starts_with(**o));
+        let numbered = open.and_then(|o| {
+            let rest = &l[o.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || c.is_whitespace()).collect();
+            let n: usize = digits.trim().parse().ok()?;
+            let after = &rest[digits.len()..];
+            let close = ["]", "】", "］"].iter().find(|c| after.starts_with(**c))?;
+            Some((n, after[close.len()..].trim().to_string()))
+        });
+        match numbered {
+            Some((n, t)) => out.push((n, t)),
+            None if !l.is_empty() => {
+                if let Some(last) = out.last_mut() {
+                    if !last.1.is_empty() {
+                        last.1.push(' ');
+                    }
+                    last.1.push_str(l);
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// One request to the configured service: `text` into `target` ("zh", "en", "ja", "ko");
+/// `numbered`: text is "[n] …" paragraphs whose numbers the answer must keep.
+fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Result<Translated, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("没有识别到文字".into());
     }
     let cfg = config();
-    let target = language_name(target_for(text, &cfg.target));
+    let target = language_name(target);
     let custom = cfg.provider == "custom";
     let (url, model, provider) = if custom {
         if cfg.model.trim().is_empty() {
@@ -331,7 +451,11 @@ pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Transla
             "model": model,
             "stream": true,
             "messages": [
-                { "role": "system", "content": format!("你是专业翻译。把用户发来的文本翻译成{target}，保留原有换行，只输出译文，不要解释，不要加引号。") },
+                { "role": "system", "content": if numbered {
+                    format!("你是专业翻译。用户发来的每一行是一段文本，以 [编号] 开头。把每段翻译成{target}，每段输出一行，行首保留同样的 [编号]，不要合并或拆分段落，只输出译文，不要解释。")
+                } else {
+                    format!("你是专业翻译。把用户发来的文本翻译成{target}，保留原有换行，只输出译文，不要解释，不要加引号。")
+                } },
                 { "role": "user", "content": text },
             ],
         })
@@ -340,10 +464,14 @@ pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Transla
         serde_json::json!({
             "model": model,
             "temperature": 0,
-            "max_tokens": 2048,
+            "max_tokens": if numbered { 4096 } else { 2048 },
             "stream": true,
             "enable_thinking": false,
-            "messages": [{ "role": "user", "content": format!("请将以下文本翻译为{target}，直接输出翻译结果，不要进行任何解释。\n\n{text}") }],
+            "messages": [{ "role": "user", "content": if numbered {
+                format!("请将以下文本逐行翻译为{target}，每行开头的 [编号] 原样保留，行数不变，直接输出翻译结果，不要进行任何解释。\n\n{text}")
+            } else {
+                format!("请将以下文本翻译为{target}，直接输出翻译结果，不要进行任何解释。\n\n{text}")
+            } }],
         })
     };
     let thinking = custom.then(|| thinking_fields(&url, cfg.thinking)).filter(|f| f.as_object().is_some_and(|o| !o.is_empty()));
@@ -351,7 +479,7 @@ pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Transla
         body["temperature"] = 0.into();
     }
     let key = if custom { load_key().filter(|k| !k.is_empty()) } else { None };
-    let timeout = if custom && cfg.thinking { Duration::from_secs(120) } else { TIMEOUT };
+    let timeout = if custom && cfg.thinking { Duration::from_secs(120) } else if numbered { Duration::from_secs(90) } else { TIMEOUT };
     let mut with = body.clone();
     if let Some(f) = &thinking {
         for (k, v) in f.as_object().unwrap() {
@@ -588,4 +716,58 @@ pub fn save_key(key: &str) -> Result<(), String> {
         blob.iter_mut().for_each(|b| *b = 0);
         r
     }
+}
+
+/// The colours around and inside a paragraph of an RGBA picture, for painting its translation in
+/// place: `bg` is the usual colour just around it, `fg` the text's own, and `busy` says the
+/// background isn't one flat colour (a photo, a gradient), so the translation gets a frosted card.
+pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect, row_h: f32) -> ([u8; 3], [u8; 3], bool) {
+    let (w, h) = (width as i64, height as i64);
+    let px = |x: i64, y: i64| -> [u8; 3] {
+        let i = ((y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    };
+    let pad = (row_h * 0.3).clamp(2.0, 12.0);
+    let (x0, y0) = ((r.x - pad).floor() as i64, (r.y - pad).floor() as i64);
+    let (x1, y1) = ((r.x + r.w + pad).ceil() as i64, (r.y + r.h + pad).ceil() as i64);
+    // The ring just outside the paragraph.
+    let mut ring: Vec<[u8; 3]> = Vec::new();
+    let step = (((x1 - x0) + (y1 - y0)) / 400).max(1);
+    for x in (x0..=x1).step_by(step as usize) {
+        ring.push(px(x, y0));
+        ring.push(px(x, y1));
+    }
+    for y in (y0..=y1).step_by(step as usize) {
+        ring.push(px(x0, y));
+        ring.push(px(x1, y));
+    }
+    let median = |c: usize, v: &[[u8; 3]]| {
+        let mut ch: Vec<u8> = v.iter().map(|p| p[c]).collect();
+        ch.sort_unstable();
+        ch[ch.len() / 2]
+    };
+    let bg = [median(0, &ring), median(1, &ring), median(2, &ring)];
+    let dist = |p: &[u8; 3]| (0..3).map(|c| (p[c] as i32 - bg[c] as i32).abs()).max().unwrap_or(0);
+    let busy = ring.iter().filter(|p| dist(p) > 36).count() * 10 > ring.len() * 3;
+    // The text: the inside pixels furthest from the background.
+    let mut inside: Vec<(i32, [u8; 3])> = Vec::new();
+    let (ix0, iy0, ix1, iy1) = (r.x as i64, r.y as i64, (r.x + r.w) as i64, (r.y + r.h) as i64);
+    let step = (((ix1 - ix0) * (iy1 - iy0)) as f64 / 40_000.0).sqrt().ceil().max(1.0) as usize;
+    for y in (iy0..iy1.max(iy0 + 1)).step_by(step) {
+        for x in (ix0..ix1.max(ix0 + 1)).step_by(step) {
+            let p = px(x, y);
+            inside.push((dist(&p), p));
+        }
+    }
+    inside.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let top = &inside[..(inside.len() / 12).max(1).min(inside.len())];
+    let lum = |p: [u8; 3]| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+    let fg = if top.first().is_none_or(|t| t.0 < 60) {
+        if lum(bg) > 140.0 { [20, 20, 20] } else { [245, 245, 245] }
+    } else {
+        let n = top.len() as u32;
+        let avg = |c: usize| (top.iter().map(|t| t.1[c] as u32).sum::<u32>() / n) as u8;
+        [avg(0), avg(1), avg(2)]
+    };
+    (bg, fg, busy)
 }

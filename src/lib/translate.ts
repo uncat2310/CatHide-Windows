@@ -46,6 +46,14 @@ export function translatePixels(rgba: Uint8Array, width: number, height: number,
   return invoke<Translated>("translate_image", rgba, { headers: { "x-width": String(width), "x-height": String(height), "x-only-text": onlyText ? "1" : "0" } });
 }
 
+/** 原位翻译: the picture's paragraphs, where they are and their colours, and their translations
+ * (null: already in the target language). Partial results arrive as "translate-overlay-partial". */
+export function translateOverlay(rgba: Uint8Array, width: number, height: number, job: number) {
+  return invoke<{ blocks: import("./inplace").Block[]; translated: (string | null)[]; target: string; provider: string }>("translate_overlay", rgba, {
+    headers: { "x-width": String(width), "x-height": String(height), "x-job": String(job) },
+  });
+}
+
 /** The 翻译 service settings (Windows app). */
 export function useTranslateConfig() {
   const [cfg, setCfg] = useState<TranslateConfig | null>(null);
