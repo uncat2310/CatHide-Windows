@@ -1674,6 +1674,28 @@ fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     }
 }
 
+/// Test instances only (CATHIDE_TEST_NO_KEY): opens the screenshot overlay, which selects a
+/// rectangle by itself, saves its toolbar strip and closes; or shows the long-capture bar alone.
+#[tauri::command]
+fn native_glass_test(what: String) -> Result<(), String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
+        return Err("只在测试时可用".into());
+    }
+    #[cfg(windows)]
+    {
+        if what == "snip" {
+            snip::test_auto();
+            snip::trigger();
+        } else {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            long::test_bar(windows::Win32::Foundation::RECT { left: w / 4, top: h / 4, right: w * 3 / 4, bottom: h * 3 / 4 });
+        }
+    }
+    let _ = what;
+    Ok(())
+}
+
 /// The app's light / dark setting ("light", "dark" or "system"), for the native windows' glass.
 #[tauri::command]
 fn set_ui_theme(app: AppHandle, theme: String) {
@@ -1825,7 +1847,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
