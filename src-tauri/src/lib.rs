@@ -947,7 +947,10 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             let area = windows::Win32::Foundation::RECT { left: shot.origin.0, top: shot.origin.1, right: shot.origin.0 + shot.width as i32, bottom: shot.origin.1 + shot.height as i32 };
             drop(shot);
             let app = app.clone();
-            // The result opens in a window of its own to trim, then copy, save or 精修.
+            // The result opens in a window of its own to trim, then copy, save or 精修; made now,
+            // hidden, so it is ready when the scrolling ends.
+            let early = app.clone();
+            std::thread::spawn(move || drop(long_window(&early)));
             long::capture(area, move |rgba, w, h| show_long(&app, rgba, w, h));
         }
     }
@@ -962,27 +965,30 @@ fn browser_args(app: &AppHandle) -> Option<String> {
     app.config().app.windows.iter().find(|w| w.label == "main").and_then(|w| w.additional_browser_args.clone())
 }
 
-/// The last 长截图 (RGBA, width, height, and that as PNG, encoded once for the window and 精修).
-static LONG: std::sync::Mutex<Option<(Vec<u8>, u32, u32, Vec<u8>)>> = std::sync::Mutex::new(None);
+/// The last 长截图: RGBA, width, height, a quick preview PNG for its window (at most 1600 px
+/// wide), and the full-size PNG once it is ready (encoded in the background, for 精修).
+struct LongShot {
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    preview: Vec<u8>,
+    full: Option<Vec<u8>>,
+}
 
-/// Opens (or refreshes) the 长截图 window with a new result.
+static LONG: std::sync::Mutex<Option<LongShot>> = std::sync::Mutex::new(None);
+
+/// The 长截图 window: made (hidden) while the page is still scrolling, so it shows at once.
 #[cfg(windows)]
-fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
-    let png = encode_png(w, h, &rgba).unwrap_or_default();
-    *LONG.lock().unwrap() = Some((rgba, w, h, png));
+fn long_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(win) = app.get_webview_window("long") {
-        let _ = win.emit_to("long", "long-ready", ());
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        return;
+        return Some(win);
     }
     let mut builder = tauri::WebviewWindowBuilder::new(app, "long", tauri::WebviewUrl::App("index.html".into()));
     if let Some(args) = browser_args(app) {
         builder = builder.additional_browser_args(&args);
     }
     // Frosted like the main window: Acrylic behind a see-through page, its own title bar.
-    let built = builder
+    builder
         .title("长截图")
         .inner_size(680.0, 860.0)
         .min_inner_size(460.0, 380.0)
@@ -991,14 +997,76 @@ fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
         .transparent(true)
         .shadow(true)
         .effects(tauri::utils::config::WindowEffectsConfig { effects: vec![tauri::window::Effect::Acrylic], ..Default::default() })
-        .focused(true)
-        .build();
-    match built {
-        Ok(win) => {
-            let _ = win.set_focus();
-        }
-        Err(_) => {}
+        .visible(false)
+        .build()
+        .ok()
+}
+
+/// Averages `k`×`k` blocks: a smaller copy for the preview.
+fn shrink(rgba: &[u8], w: u32, h: u32, k: u32) -> (Vec<u8>, u32, u32) {
+    if k <= 1 {
+        return (rgba.to_vec(), w, h);
     }
+    let (ow, oh) = (w / k, h / k);
+    let mut out = vec![0u8; (ow * oh * 4) as usize];
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let mut sum = [0u32; 4];
+            for y in oy * k..oy * k + k {
+                let row = (y * w * 4) as usize;
+                for x in ox * k..ox * k + k {
+                    let i = row + (x * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += rgba[i + c] as u32;
+                    }
+                }
+            }
+            let o = ((oy * ow + ox) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (sum[c] / (k * k)) as u8;
+            }
+        }
+    }
+    (out, ow, oh)
+}
+
+/// Shows a new 长截图: a quick preview right away; the full-size PNG follows in the background.
+#[cfg(windows)]
+fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
+    let k = w.div_ceil(1600).max(1);
+    let (small, sw, sh) = shrink(&rgba, w, h, k);
+    let preview = encode_png(sw, sh, &small).unwrap_or_default();
+    drop(small);
+    *LONG.lock().unwrap() = Some(LongShot { rgba, w, h, preview, full: None });
+    if let Some(win) = long_window(app) {
+        let _ = win.emit_to("long", "long-ready", ());
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    std::thread::spawn(|| {
+        let (rgba, w, h) = {
+            let guard = LONG.lock().unwrap();
+            let Some(l) = guard.as_ref() else { return };
+            (l.rgba.clone(), l.w, l.h)
+        };
+        let full = encode_png(w, h, &rgba).ok();
+        if let Some(l) = LONG.lock().unwrap().as_mut().filter(|l| l.w == w && l.h == h) {
+            l.full = full;
+        }
+    });
+}
+
+/// The 长截图's size and its preview PNG (x-width / x-height: the full size).
+#[tauri::command]
+fn long_image() -> Result<Response, String> {
+    let guard = LONG.lock().unwrap();
+    let l = guard.as_ref().ok_or("没有长截图")?;
+    let mut body = Vec::with_capacity(8 + l.preview.len());
+    body.extend_from_slice(&l.w.to_le_bytes());
+    body.extend_from_slice(&l.h.to_le_bytes());
+    body.extend_from_slice(&l.preview);
+    Ok(Response::new(body))
 }
 
 /// Test instances only (started with CATHIDE_TEST_NO_KEY): opens the 长截图 window with a
@@ -1021,27 +1089,19 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The 长截图 as PNG, for its window to show.
-#[tauri::command]
-fn long_image() -> Result<Response, String> {
-    let guard = LONG.lock().unwrap();
-    let (_, _, _, png) = guard.as_ref().ok_or("没有长截图")?;
-    Ok(Response::new(png.clone()))
-}
-
-/// 复制 / 保存 / 精修 the 长截图 trimmed to rows `top`..`bottom`.
 #[tauri::command]
 async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: String, ranges: Vec<(u32, u32)>) -> Result<(), String> {
     // The rows kept (trimmed at the ends, stretches cut out of the middle), joined in order.
     let (rgba, w, h, whole) = {
         let guard = LONG.lock().unwrap();
-        let (rgba, w, h, png) = guard.as_ref().ok_or("没有长截图")?;
+        let l = guard.as_ref().ok_or("没有长截图")?;
+        let (rgba, w, h) = (&l.rgba, &l.w, &l.h);
         let ranges: Vec<(u32, u32)> = ranges.into_iter().map(|(a, b)| (a.min(*h), b.min(*h))).filter(|(a, b)| b > a).collect();
         if ranges.is_empty() {
             return Err("什么都没留下".into());
         }
-        // Nothing changed: the PNG made already does for 精修.
-        let whole = (ranges.len() == 1 && ranges[0] == (0, *h)).then(|| png.clone());
+        // Nothing changed: the full PNG, if it is ready, does for 精修.
+        let whole = (ranges.len() == 1 && ranges[0] == (0, *h)).then(|| l.full.clone()).flatten();
         let row = (*w * 4) as usize;
         let mut out = Vec::with_capacity(ranges.iter().map(|(a, b)| (b - a) as usize * row).sum());
         for (a, b) in &ranges {
@@ -1062,8 +1122,8 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: Strin
         }
         _ => {
             let png = match whole {
-                Some(png) if !png.is_empty() => png,
-                _ => encode_png(w, h, &rgba)?,
+                Some(png) => png,
+                None => encode_png(w, h, &rgba)?,
             };
             *CAPTURE_MARKS.lock().unwrap() = "[]".into();
             *CAPTURE.lock().unwrap() = Some(png);

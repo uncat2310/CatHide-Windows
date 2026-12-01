@@ -1,9 +1,11 @@
-import { Copy, Download, Minus, Pencil, RotateCcw, Scissors, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Copy, Download, Minus, Pencil, Scissors, Undo2, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
- * 长截图's own window: the picture fills it; drag its top or bottom edge to trim, and ✂ cuts a
- * stretch out of the middle (the rest is joined). 精修 / 保存 / 复制 float at the bottom.
+ * 长截图's own window, edited like a video: drag the picture's top or bottom edge to trim; with
+ * ✂ on, drag across a stretch and it is cut out at once, the parts above and below joined. A seam
+ * can be undone (恢复) and so can each step (撤销). 精修 / 保存 / 复制 float at the bottom on a
+ * liquid-glass bar.
  */
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
@@ -11,56 +13,59 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
   return invoke<T>(cmd, args);
 }
 
-interface Cut {
-  id: number;
-  a: number;
-  b: number;
+type Range = [number, number];
+interface Edit {
+  top: number;
+  bottom: number;
+  cuts: Range[];
 }
 
-type Drag = { kind: "top" | "bottom" } | { kind: "cutA" | "cutB" | "cutMove"; id: number; offset: number };
-
-/** What is kept: [top, bottom] without the cuts, as row ranges in order. */
-function kept(top: number, bottom: number, cuts: Cut[]): [number, number][] {
-  const out: [number, number][] = [];
-  let at = top;
-  for (const c of [...cuts].sort((x, y) => x.a - y.a)) {
-    const a = Math.max(c.a, top), b = Math.min(c.b, bottom);
+/** What is kept: [top, bottom] without the cuts, as whole-row ranges in order. */
+function kept({ top, bottom, cuts }: Edit): Range[] {
+  const out: Range[] = [];
+  let at = Math.round(top);
+  const end = Math.round(bottom);
+  for (const [ca, cb] of [...cuts].sort((x, y) => x[0] - y[0])) {
+    const a = Math.max(Math.round(ca), at), b = Math.min(Math.round(cb), end);
     if (b <= at) continue;
     if (a > at) out.push([at, a]);
     at = Math.max(at, b);
   }
-  if (bottom > at) out.push([at, bottom]);
+  if (end > at) out.push([at, end]);
   return out;
 }
+
+type Drag = { kind: "top" | "bottom"; startY: number; start: number } | { kind: "cut"; from: number; to: number };
 
 export function LongShot() {
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
-  const [top, setTop] = useState(0);
-  const [bottom, setBottom] = useState(0);
-  const [cuts, setCuts] = useState<Cut[]>([]);
+  const [edit, setEdit] = useState<Edit>({ top: 0, bottom: 0, cuts: [] });
+  const [history, setHistory] = useState<Edit[]>([]);
+  const [cutting, setCutting] = useState(false);
+  const [band, setBand] = useState<Range | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const img = useRef<HTMLImageElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [width, setWidth] = useState(600);
+  const stage = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag | null>(null);
-  const nextId = useRef(1);
 
   const load = useCallback(async () => {
     try {
+      // The full size first (positions are in its pixels), then a quick preview to show.
       const bytes = await invoke<ArrayBuffer>("long_image");
-      const blob = new Blob([bytes], { type: "image/png" });
-      const bmp = await createImageBitmap(blob);
-      const { width, height } = bmp;
-      bmp.close();
-      setSize({ w: width, h: height });
-      setTop(0);
-      setBottom(height);
-      setCuts([]);
+      const head = new DataView(bytes, 0, 8);
+      const w = head.getUint32(0, true), h = head.getUint32(4, true);
+      const blob = new Blob([bytes.slice(8)], { type: "image/png" });
+      setSize({ w, h });
+      setEdit({ top: 0, bottom: h, cuts: [] });
+      setHistory([]);
       setUrl((old) => (old && URL.revokeObjectURL(old), URL.createObjectURL(blob)));
       setNote(null);
     } catch (e) {
-      setNote(String(e));
+      // Made ahead while the page still scrolls: nothing to show yet.
+      if (!String(e).includes("没有长截图")) setNote(String(e));
     }
   }, []);
   useEffect(() => {
@@ -70,42 +75,77 @@ export function LongShot() {
     return () => off?.();
   }, [load]);
 
-  /** Picture pixel under a screen y. */
-  const toImage = (clientY: number) => {
-    const r = img.current?.getBoundingClientRect();
-    if (!r || !size) return 0;
-    return ((clientY - r.top) / r.height) * size.h;
+  // Shown as wide as the window allows (never wider than the picture).
+  useLayoutEffect(() => {
+    const s = scroller.current;
+    if (!s || !size) return;
+    const fit = () => setWidth(Math.min(size.w, Math.max(200, s.clientWidth - 56)));
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(s);
+    return () => ro.disconnect();
+  }, [size]);
+
+  const k = size ? width / size.w : 1;
+  const segs = size ? kept(edit) : [];
+  const total = segs.reduce((n, [a, b]) => n + b - a, 0);
+
+  /** Picture row under a point of the stage (y from its top, as shown). */
+  const toImage = (y: number) => {
+    let at = 0;
+    for (const [a, b] of segs) {
+      const h = (b - a) * k;
+      if (y <= at + h) return a + Math.max(0, y - at) / k;
+      at += h;
+    }
+    return segs.length ? segs[segs.length - 1][1] : 0;
+  };
+  const stageY = (clientY: number) => clientY - (stage.current?.getBoundingClientRect().top ?? 0);
+
+  const commit = (next: Edit) => {
+    setHistory((h) => [...h.slice(-49), edit]);
+    setEdit(next);
+  };
+  const undo = () => {
+    setHistory((h) => {
+      if (!h.length) return h;
+      setEdit(h[h.length - 1]);
+      return h.slice(0, -1);
+    });
   };
 
   useEffect(() => {
     const move = (e: PointerEvent) => {
       const d = drag.current;
       if (!d || !size) return;
-      const y = Math.round(toImage(e.clientY));
-      const min = 24;
-      if (d.kind === "top") setTop(Math.max(0, Math.min(y, bottom - min)));
-      else if (d.kind === "bottom") setBottom(Math.min(size.h, Math.max(y, top + min)));
-      else {
-        const cd = d as Extract<Drag, { id: number }>;
-        setCuts((cs) =>
-          cs.map((c) => {
-            if (c.id !== cd.id) return c;
-            if (cd.kind === "cutA") return { ...c, a: Math.max(top, Math.min(y, c.b - 8)) };
-            if (cd.kind === "cutB") return { ...c, b: Math.min(bottom, Math.max(y, c.a + 8)) };
-            const h = c.b - c.a;
-            const a = Math.max(top, Math.min(y - cd.offset, bottom - h));
-            return { ...c, a, b: a + h };
-          }),
-        );
+      if (d.kind === "cut") {
+        d.to = stageY(e.clientY);
+        setBand([Math.min(d.from, d.to), Math.max(d.from, d.to)]);
+      } else {
+        const v = d.start + (e.clientY - d.startY) / k;
+        const min = 24;
+        if (d.kind === "top") setEdit((x) => ({ ...x, top: Math.round(Math.max(0, Math.min(v, (segs[0]?.[1] ?? x.bottom) - min))) }));
+        else setEdit((x) => ({ ...x, bottom: Math.round(Math.min(size.h, Math.max(v, (segs[segs.length - 1]?.[0] ?? x.top) + min))) }));
       }
       // Near the window's edge: keep scrolling.
       const s = scroller.current;
       if (s) {
-        if (e.clientY < 60) s.scrollTop -= 18;
-        else if (e.clientY > window.innerHeight - 60) s.scrollTop += 18;
+        if (e.clientY < 70) s.scrollTop -= 20;
+        else if (e.clientY > window.innerHeight - 110) s.scrollTop += 20;
       }
     };
-    const up = () => (drag.current = null);
+    const up = () => {
+      const d = drag.current;
+      drag.current = null;
+      if (d?.kind === "cut") {
+        setBand(null);
+        const [y0, y1] = [Math.min(d.from, d.to), Math.max(d.from, d.to)];
+        if (y1 - y0 >= 4) {
+          const a = Math.round(toImage(y0)), b = Math.round(toImage(y1));
+          if (b > a) commit({ ...edit, cuts: [...edit.cuts, [a, b]] });
+        }
+      }
+    };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     return () => {
@@ -114,56 +154,42 @@ export function LongShot() {
     };
   });
 
-  /** ✂: a stretch in the middle of what is on screen now, to drag into place. */
-  const addCut = () => {
-    if (!size) return;
-    const mid = toImage(window.innerHeight / 2);
-    const r = img.current!.getBoundingClientRect();
-    const perScreen = (window.innerHeight / r.height) * size.h;
-    const h = Math.max(40, Math.round(perScreen * 0.18));
-    const a = Math.round(Math.max(top, Math.min(mid - h / 2, bottom - h)));
-    setCuts((cs) => [...cs, { id: nextId.current++, a, b: a + h }]);
-  };
-
-  const ranges = size ? kept(top, bottom, cuts) : [];
-  const total = ranges.reduce((n, [a, b]) => n + b - a, 0);
-  const changed = !!size && (top > 0 || bottom < size.h || cuts.length > 0);
-
   const act = async (action: "copy" | "save" | "edit") => {
-    setBusy(action === "edit" ? "正在打开…" : null);
+    if (action === "edit") setBusy(true);
     try {
-      await invoke("long_action", { action, ranges });
-      if (action === "save") setBusy(null);
+      await invoke("long_action", { action, ranges: segs });
     } catch (e) {
       setNote(String(e));
-      setBusy(null);
+    } finally {
+      setBusy(false);
     }
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") void act("copy");
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") (e.preventDefault(), void act("save"));
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && e.key.toLowerCase() === "z") (e.preventDefault(), undo());
+      else if (ctrl && e.key.toLowerCase() === "c") void act("copy");
+      else if (ctrl && e.key.toLowerCase() === "s") (e.preventDefault(), void act("save"));
+      else if (e.key === "Escape" && cutting) setCutting(false);
+      else if (!ctrl && e.key.toLowerCase() === "x") setCutting((c) => !c);
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   });
 
-  const pct = (y: number) => `${(y / (size?.h || 1)) * 100}%`;
-  const edge = (kind: "top" | "bottom", y: number) => (
-    <div
-      className={`long-edge ${kind}`}
-      style={{ top: `calc(${pct(y)} - 10px)` }}
-      onPointerDown={(e) => (e.preventDefault(), (drag.current = { kind }))}
-      role="slider"
-      aria-label={kind === "top" ? "顶部边缘：向下拖可以裁掉" : "底部边缘：向上拖可以裁掉"}
-      aria-valuenow={y}
-    >
-      <span />
-    </div>
-  );
+  // Where the seams are (as shown), and which cuts each one stands for.
+  const seams: { y: number; gap: Range }[] = [];
+  {
+    let at = 0;
+    segs.forEach(([a, b], i) => {
+      at += (b - a) * k;
+      if (i < segs.length - 1) seams.push({ y: at, gap: [b, segs[i + 1][0]] });
+    });
+  }
+  const restore = (gap: Range) => commit({ ...edit, cuts: edit.cuts.filter(([a, b]) => b <= gap[0] || a >= gap[1]) });
 
   return (
-    <div className="long">
+    <div className={cutting ? "long cutting" : "long"}>
       <div className="long-drag" data-tauri-drag-region />
       <span className="long-win">
         <button aria-label="最小化" onClick={() => void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().minimize())}>
@@ -175,50 +201,64 @@ export function LongShot() {
       </span>
       <div className="long-scroll soft-scroll" ref={scroller}>
         {url && size && (
-          <div className="long-stage">
-            <img ref={img} src={url} alt="长截图" draggable={false} />
-            <div className="long-shade" style={{ top: 0, height: pct(top) }} />
-            <div className="long-shade" style={{ top: pct(bottom), bottom: 0 }} />
-            {cuts.map((c) => (
-              <div key={c.id} className="long-cut" style={{ top: pct(c.a), height: `calc(${pct(c.b)} - ${pct(c.a)})` }}>
-                <div className="long-cut-body" onPointerDown={(e) => (e.preventDefault(), (drag.current = { kind: "cutMove", id: c.id, offset: toImage(e.clientY) - c.a }))}>
-                  <span>
-                    <Scissors size={13} strokeWidth={2} />
-                    这段会剪掉，上下接起来
-                  </span>
-                  <button aria-label="不剪这段" onPointerDown={(e) => e.stopPropagation()} onClick={() => setCuts((cs) => cs.filter((x) => x.id !== c.id))}>
-                    <X size={13} strokeWidth={2} />
-                  </button>
-                </div>
-                <div className="long-cut-edge a" onPointerDown={(e) => (e.preventDefault(), (drag.current = { kind: "cutA", id: c.id, offset: 0 }))} />
-                <div className="long-cut-edge b" onPointerDown={(e) => (e.preventDefault(), (drag.current = { kind: "cutB", id: c.id, offset: 0 }))} />
+          <div
+            className="long-stage"
+            ref={stage}
+            style={{ width }}
+            onPointerDown={(e) => {
+              if (!cutting || (e.target as HTMLElement).closest(".long-edge, .long-seam button")) return;
+              e.preventDefault();
+              const y = stageY(e.clientY);
+              drag.current = { kind: "cut", from: y, to: y };
+              setBand([y, y]);
+            }}
+          >
+            {segs.map(([a, b]) => (
+              <div
+                key={`${a}-${b}`}
+                className="long-seg"
+                style={{ height: (b - a) * k, backgroundImage: `url(${url})`, backgroundSize: `${width}px auto`, backgroundPosition: `0 ${-a * k}px` }}
+              />
+            ))}
+            {seams.map((s) => (
+              <div key={`${s.gap[0]}-${s.gap[1]}`} className="long-seam" style={{ top: s.y }}>
+                <button onClick={() => restore(s.gap)} data-tip="恢复剪掉的这一段">
+                  恢复
+                </button>
               </div>
             ))}
-            {edge("top", top)}
-            {edge("bottom", bottom)}
+            {band && <div className="long-band" style={{ top: band[0], height: band[1] - band[0] }} />}
+            <div className="long-edge top" onPointerDown={(e) => (e.preventDefault(), e.stopPropagation(), (drag.current = { kind: "top", startY: e.clientY, start: edit.top }), setHistory((h) => [...h.slice(-49), edit]))}>
+              <i />
+            </div>
+            <div className="long-edge bottom" onPointerDown={(e) => (e.preventDefault(), e.stopPropagation(), (drag.current = { kind: "bottom", startY: e.clientY, start: edit.bottom }), setHistory((h) => [...h.slice(-49), edit]))}>
+              <i />
+            </div>
           </div>
         )}
       </div>
-      {note && <p className="long-note">{note}</p>}
-      <div className="long-pill" role="toolbar" aria-label="长截图">
+      {note && (
+        <p className="long-note" onClick={() => setNote(null)}>
+          {note}
+        </p>
+      )}
+      <LiquidBar>
         {size && (
           <small>
             {size.w} × {total}
           </small>
         )}
-        <button className="lp" onClick={addCut} data-tip="剪掉中间一段，上下接起来">
+        <button className={cutting ? "lp on" : "lp"} onClick={() => setCutting(!cutting)} aria-pressed={cutting} data-tip="在图上拖选一段，松手就剪掉，上下自动接起来 (X)">
           <Scissors size={15} strokeWidth={1.9} />
-          剪掉一段
+          {cutting ? "拖选要剪掉的部分" : "剪掉一段"}
         </button>
-        {changed && (
-          <button className="lp" onClick={() => size && (setTop(0), setBottom(size.h), setCuts([]))} data-tip="还原">
-            <RotateCcw size={15} strokeWidth={1.9} />
-          </button>
-        )}
+        <button className="lp" onClick={undo} disabled={!history.length} aria-label="撤销" data-tip="撤销 (Ctrl+Z)">
+          <Undo2 size={15} strokeWidth={1.9} />
+        </button>
         <span className="lp-sep" />
         <button className="lp" onClick={() => void act("edit")} data-tip="送进猫猫藏藏继续打码、标注">
           <Pencil size={15} strokeWidth={1.9} />
-          {busy ?? "精修"}
+          {busy ? "正在打开…" : "精修"}
         </button>
         <button className="lp" onClick={() => void act("save")}>
           <Download size={15} strokeWidth={1.9} />
@@ -228,7 +268,83 @@ export function LongShot() {
           <Copy size={15} strokeWidth={1.9} />
           复制
         </button>
-      </div>
+      </LiquidBar>
     </div>
   );
+}
+
+/**
+ * Liquid glass, as on Apple's platforms: what is behind bends near the rounded edge (an SVG
+ * displacement map made for the bar's size), is blurred and brightened, with a light rim.
+ */
+function LiquidBar({ children }: { children: React.ReactNode }) {
+  const bar = useRef<HTMLDivElement>(null);
+  const [map, setMap] = useState<{ url: string; w: number; h: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = bar.current;
+    if (!el) return;
+    const make = () => {
+      const w = Math.ceil(el.offsetWidth), h = Math.ceil(el.offsetHeight);
+      if (!w || !h) return;
+      setMap((m) => (m && m.w === w && m.h === h ? m : { url: displacementMap(w, h, h / 2), w, h }));
+    };
+    make();
+    const ro = new ResizeObserver(make);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return (
+    <>
+      {map && (
+        <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden>
+          <filter id="liquid-glass" x="0" y="0" width={map.w} height={map.h} filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+            <feImage href={map.url} x="0" y="0" width={map.w} height={map.h} result="map" preserveAspectRatio="none" />
+            <feGaussianBlur in="SourceGraphic" stdDeviation="2.2" result="soft" />
+            <feDisplacementMap in="soft" in2="map" scale="26" xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+        </svg>
+      )}
+      <div className="long-pill liquid" ref={bar} role="toolbar" aria-label="长截图">
+        {children}
+      </div>
+    </>
+  );
+}
+
+/** R/G = how far to look sideways / up-down (128 = straight through): strongest at the rim,
+ * pointing inward, as a curved glass edge bends light. */
+function displacementMap(w: number, h: number, r: number) {
+  const c = new OffscreenCanvas(w, h);
+  const g = c.getContext("2d")!;
+  const img = g.createImageData(w, h);
+  const bevel = Math.min(r, 22);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      // Nearest point on the rounded rectangle's inner "spine", and the distance to the edge.
+      const cx = Math.min(Math.max(x + 0.5, r), w - r), cy = Math.min(Math.max(y + 0.5, r), h - r);
+      let dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+      const d = Math.hypot(dx, dy);
+      const toEdge = r - d;
+      let s = 0;
+      if (toEdge < bevel && d > 0) {
+        const t = 1 - Math.max(0, toEdge) / bevel;
+        s = t * t;
+        dx /= d;
+        dy /= d;
+      } else {
+        dx = dy = 0;
+      }
+      const i = (y * w + x) * 4;
+      img.data[i] = 128 - dx * s * 127;
+      img.data[i + 1] = 128 - dy * s * 127;
+      img.data[i + 2] = 128;
+      img.data[i + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const tmp = document.createElement("canvas");
+  tmp.width = w;
+  tmp.height = h;
+  tmp.getContext("2d")!.drawImage(c, 0, 0);
+  return tmp.toDataURL();
 }

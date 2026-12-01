@@ -853,50 +853,65 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: var(-
 .translate-panel footer { gap: 6px; align-items: center; }
 
 /* 长截图 window: frosted (Acrylic behind a see-through page); the picture fills it, the tools
-   float at the bottom. */
+   float at the bottom on liquid glass. */
 html.long-page, html.long-page body { background: transparent; }
 html.long-page #root { height: 100%; }
-.long { position: relative; height: 100%; color: var(--fg); font-size: 13px; background: color-mix(in srgb, var(--surface) 45%, transparent); }
+.long { position: relative; height: 100%; color: var(--fg); font-size: 13px; background: color-mix(in srgb, var(--surface) 40%, transparent); }
 .long-drag { position: absolute; left: 0; right: 100px; top: 0; height: 34px; z-index: 3; }
 .long-win { position: absolute; top: 0; right: 0; z-index: 4; display: flex; height: 34px; }
 .long-win button { width: 46px; height: 100%; border: 0; background: transparent; color: var(--fg-78); display: grid; place-items: center; cursor: default; }
 .long-win button:hover { background: var(--fg-08); }
 .long-win button.close:hover { background: #c42b1c; color: #fff; }
-.long-note { position: absolute; left: 50%; bottom: 74px; transform: translateX(-50%); margin: 0; padding: 6px 12px; border-radius: 8px; background: var(--danger); color: #fff; font-size: 12px; z-index: 4; }
-.long-scroll { position: absolute; inset: 0; overflow-y: auto; padding: 38px 28px 92px; }
-.long-stage { position: relative; margin: 0 auto; max-width: 100%; width: fit-content; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3), 0 0 0 1px var(--fg-08); }
-.long-stage img { display: block; max-width: 100%; height: auto; user-select: none; }
-.long-shade { position: absolute; left: 0; right: 0; background: rgba(0, 0, 0, 0.6); pointer-events: none; }
-/* The picture's top and bottom edges: grab and drag to trim. */
-.long-edge { position: absolute; left: -10px; right: -10px; height: 20px; cursor: ns-resize; touch-action: none; display: flex; align-items: center; z-index: 2; }
-.long-edge span { flex: 1; height: 2px; background: var(--accent); opacity: 0.85; position: relative; }
-.long-edge span::before, .long-edge span::after { content: ""; position: absolute; top: -4px; width: 22px; height: 10px; border-radius: 5px; background: var(--accent); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }
-.long-edge span::before { left: 0; }
-.long-edge span::after { right: 0; }
-.long-edge:hover span { opacity: 1; height: 3px; }
-/* A stretch to cut out of the middle. */
-.long-cut { position: absolute; left: 0; right: 0; z-index: 1; }
-.long-cut-body {
-  position: absolute; inset: 0; display: grid; place-items: center; cursor: grab; touch-action: none;
-  background: repeating-linear-gradient(135deg, rgba(196, 43, 28, 0.34) 0 10px, rgba(196, 43, 28, 0.2) 10px 20px);
-  border-top: 2px dashed #e5484d; border-bottom: 2px dashed #e5484d;
+.long-note { position: absolute; left: 50%; bottom: 84px; transform: translateX(-50%); margin: 0; padding: 7px 14px; border-radius: 10px; background: var(--danger); color: #fff; font-size: 12px; z-index: 5; max-width: 80%; }
+.long-scroll { position: absolute; inset: 0; overflow-y: auto; padding: 40px 28px 110px; }
+.long-stage { position: relative; margin: 0 auto; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--fg-08); user-select: none; }
+.long.cutting .long-stage { cursor: row-resize; }
+.long-seg { background-repeat: no-repeat; }
+/* Where two parts were joined: a thin seam; 恢复 brings the cut back. */
+.long-seam { position: absolute; left: 0; right: 0; height: 18px; margin-top: -9px; z-index: 2; }
+.long-seam::before { content: ""; position: absolute; left: 0; right: 0; top: 8px; height: 2px; background: repeating-linear-gradient(90deg, #ff5a52 0 8px, transparent 8px 14px); }
+.long-seam button {
+  position: absolute; right: 10px; top: -3px; height: 24px; padding: 0 10px; border-radius: 12px; border: 0; font: inherit; font-size: 12px; cursor: default;
+  background: rgba(20, 20, 22, 0.62); color: #fff; opacity: 0.75; transition: opacity 0.15s, background 0.15s;
 }
-.long-cut-body span { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; background: rgba(20, 20, 22, 0.72); color: #fff; font-size: 12px; pointer-events: none; }
-.long-cut-body button { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; border-radius: 12px; border: 0; background: rgba(20, 20, 22, 0.72); color: #fff; display: grid; place-items: center; cursor: default; }
-.long-cut-edge { position: absolute; left: 0; right: 0; height: 14px; cursor: ns-resize; touch-action: none; }
-.long-cut-edge.a { top: -7px; }
-.long-cut-edge.b { bottom: -7px; }
-/* The floating tools. */
+.long-seam:hover button, .long-seam button:focus-visible { opacity: 1; background: rgba(20, 20, 22, 0.85); }
+.long-band { position: absolute; left: 0; right: 0; background: rgba(255, 70, 60, 0.3); border-top: 2px solid #ff5a52; border-bottom: 2px solid #ff5a52; pointer-events: none; z-index: 2; }
+/* The picture's top and bottom edges: a grip in the middle, grab and drag to trim. */
+.long-edge { position: absolute; left: 0; right: 0; height: 22px; cursor: ns-resize; touch-action: none; z-index: 3; display: grid; place-items: center; }
+.long-edge.top { top: -11px; }
+.long-edge.bottom { bottom: -11px; }
+.long-edge::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 2px; margin-top: -1px; background: var(--accent); opacity: 0; transition: opacity 0.15s; }
+.long-edge:hover::before { opacity: 0.8; }
+.long-edge i { width: 44px; height: 6px; border-radius: 3px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.35); transition: width 0.15s; }
+.long-edge:hover i { width: 60px; }
+/* Liquid glass: the backdrop bends at the rim (SVG displacement), blurred and brightened. */
 .long-pill {
-  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 4;
-  display: flex; align-items: center; gap: 2px; padding: 5px; border-radius: 16px; white-space: nowrap;
-  background: color-mix(in srgb, var(--surface) 62%, transparent); border: 1px solid var(--fg-08);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, calc(0.4 - var(--dark) * 0.32)) inset, 0 10px 30px rgba(0, 0, 0, 0.22);
-  backdrop-filter: blur(22px) saturate(1.5);
+  position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 4;
+  display: flex; align-items: center; gap: 2px; padding: 6px; border-radius: 999px; white-space: nowrap; isolation: isolate;
 }
-.long-pill small { padding: 0 10px 0 8px; color: var(--fg-65); font-variant-numeric: tabular-nums; }
-.long-pill .lp { height: 34px; padding: 0 12px; border: 0; border-radius: 11px; background: transparent; color: var(--fg); display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 13px; cursor: default; }
-.long-pill .lp:hover { background: var(--fg-08); }
-.long-pill .lp.primary { background: var(--accent); color: #fff; }
+.long-pill.liquid {
+  backdrop-filter: url(#liquid-glass) blur(6px) saturate(1.8) brightness(calc(1.08 - var(--dark) * 0.18));
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, calc(0.26 - var(--dark) * 0.18)), rgba(255, 255, 255, calc(0.08 - var(--dark) * 0.05)));
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.75),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.22),
+    inset 1px 0 1px rgba(255, 255, 255, 0.28),
+    inset -1px 0 1px rgba(255, 255, 255, 0.28),
+    0 0 0 0.5px rgba(0, 0, 0, 0.22),
+    0 12px 32px rgba(0, 0, 0, 0.28);
+}
+.long-pill.liquid::before {
+  /* the specular sweep across the top */
+  content: ""; position: absolute; inset: 1px 18px auto 18px; height: 45%; border-radius: 999px; pointer-events: none; z-index: -1;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.32), rgba(255, 255, 255, 0));
+  opacity: calc(1 - var(--dark) * 0.55);
+}
+.long-pill small { padding: 0 10px 0 12px; color: var(--fg-78); font-variant-numeric: tabular-nums; text-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--dark) * 0.4)); }
+.long-pill .lp { height: 36px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; color: var(--fg); display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 13px; cursor: default; }
+.long-pill .lp:hover:not(:disabled) { background: rgba(255, 255, 255, calc(0.28 - var(--dark) * 0.18)); }
+.long-pill .lp:disabled { opacity: 0.4; }
+.long-pill .lp.on { background: rgba(255, 90, 82, 0.9); color: #fff; }
+.long-pill .lp.primary { background: var(--accent); color: #fff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35); }
 .long-pill .lp.primary:hover { filter: brightness(1.08); }
 .lp-sep { width: 1px; height: 20px; margin: 0 4px; background: var(--fg-16); }
