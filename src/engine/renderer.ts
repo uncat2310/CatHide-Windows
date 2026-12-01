@@ -32,7 +32,8 @@ export class GlassRenderer {
     const gl = canvas.getContext("webgl2", { antialias: false, alpha: true, premultipliedAlpha: false, depth: false, stencil: false });
     if (!gl) throw new Error("WebGL2 is not available");
     this.gl = gl;
-    this.maxTextureSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), 8192);
+    // Long screenshots need a long side; the pixel budget (fitScale) keeps memory as before.
+    this.maxTextureSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), 16384);
     const vs = compileShader(gl, gl.VERTEX_SHADER, VS);
     this.progs = {
       scene: linkProgram(gl, vs, FS_SCENE),

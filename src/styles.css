@@ -852,20 +852,51 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: var(-
 .translate-panel .tp-edit:focus { border-color: var(--accent); }
 .translate-panel footer { gap: 6px; align-items: center; }
 
-/* 长截图 window */
-html.long-page, html.long-page body { background: var(--surface); }
+/* 长截图 window: frosted (Acrylic behind a see-through page); the picture fills it, the tools
+   float at the bottom. */
+html.long-page, html.long-page body { background: transparent; }
 html.long-page #root { height: 100%; }
-.long { display: flex; flex-direction: column; height: 100%; color: var(--fg); font-size: 13px; }
-.long header { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--fg-08); flex-wrap: wrap; }
-.long header b { font-size: 14px; }
-.long header small { color: var(--fg-65); font-variant-numeric: tabular-nums; }
-.long header .btn { display: inline-flex; align-items: center; gap: 5px; }
-.long-hint { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--fg-65); font-size: 12px; margin-right: 4px; }
-.long-note { margin: 6px 12px 0; color: var(--danger); font-size: 12px; }
-.long-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 28px; }
-.long-stage { position: relative; margin: 0 auto; max-width: 100%; width: fit-content; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18); }
+.long { position: relative; height: 100%; color: var(--fg); font-size: 13px; background: color-mix(in srgb, var(--surface) 45%, transparent); }
+.long-drag { position: absolute; left: 0; right: 100px; top: 0; height: 34px; z-index: 3; }
+.long-win { position: absolute; top: 0; right: 0; z-index: 4; display: flex; height: 34px; }
+.long-win button { width: 46px; height: 100%; border: 0; background: transparent; color: var(--fg-78); display: grid; place-items: center; cursor: default; }
+.long-win button:hover { background: var(--fg-08); }
+.long-win button.close:hover { background: #c42b1c; color: #fff; }
+.long-note { position: absolute; left: 50%; bottom: 74px; transform: translateX(-50%); margin: 0; padding: 6px 12px; border-radius: 8px; background: var(--danger); color: #fff; font-size: 12px; z-index: 4; }
+.long-scroll { position: absolute; inset: 0; overflow-y: auto; padding: 38px 28px 92px; }
+.long-stage { position: relative; margin: 0 auto; max-width: 100%; width: fit-content; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3), 0 0 0 1px var(--fg-08); }
 .long-stage img { display: block; max-width: 100%; height: auto; user-select: none; }
-.long-shade { position: absolute; left: 0; right: 0; background: rgba(0, 0, 0, 0.55); pointer-events: none; }
-.long-trim { position: absolute; left: -12px; right: -12px; height: 18px; cursor: ns-resize; display: flex; align-items: center; touch-action: none; }
-.long-trim span { flex: 1; height: 3px; border-radius: 2px; background: var(--accent); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7); position: relative; }
-.long-trim span::after { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 10px; margin: -5px 0 0 -22px; border-radius: 5px; background: var(--accent); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }
+.long-shade { position: absolute; left: 0; right: 0; background: rgba(0, 0, 0, 0.6); pointer-events: none; }
+/* The picture's top and bottom edges: grab and drag to trim. */
+.long-edge { position: absolute; left: -10px; right: -10px; height: 20px; cursor: ns-resize; touch-action: none; display: flex; align-items: center; z-index: 2; }
+.long-edge span { flex: 1; height: 2px; background: var(--accent); opacity: 0.85; position: relative; }
+.long-edge span::before, .long-edge span::after { content: ""; position: absolute; top: -4px; width: 22px; height: 10px; border-radius: 5px; background: var(--accent); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }
+.long-edge span::before { left: 0; }
+.long-edge span::after { right: 0; }
+.long-edge:hover span { opacity: 1; height: 3px; }
+/* A stretch to cut out of the middle. */
+.long-cut { position: absolute; left: 0; right: 0; z-index: 1; }
+.long-cut-body {
+  position: absolute; inset: 0; display: grid; place-items: center; cursor: grab; touch-action: none;
+  background: repeating-linear-gradient(135deg, rgba(196, 43, 28, 0.34) 0 10px, rgba(196, 43, 28, 0.2) 10px 20px);
+  border-top: 2px dashed #e5484d; border-bottom: 2px dashed #e5484d;
+}
+.long-cut-body span { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; background: rgba(20, 20, 22, 0.72); color: #fff; font-size: 12px; pointer-events: none; }
+.long-cut-body button { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; border-radius: 12px; border: 0; background: rgba(20, 20, 22, 0.72); color: #fff; display: grid; place-items: center; cursor: default; }
+.long-cut-edge { position: absolute; left: 0; right: 0; height: 14px; cursor: ns-resize; touch-action: none; }
+.long-cut-edge.a { top: -7px; }
+.long-cut-edge.b { bottom: -7px; }
+/* The floating tools. */
+.long-pill {
+  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 4;
+  display: flex; align-items: center; gap: 2px; padding: 5px; border-radius: 16px; white-space: nowrap;
+  background: color-mix(in srgb, var(--surface) 62%, transparent); border: 1px solid var(--fg-08);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, calc(0.4 - var(--dark) * 0.32)) inset, 0 10px 30px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(22px) saturate(1.5);
+}
+.long-pill small { padding: 0 10px 0 8px; color: var(--fg-65); font-variant-numeric: tabular-nums; }
+.long-pill .lp { height: 34px; padding: 0 12px; border: 0; border-radius: 11px; background: transparent; color: var(--fg); display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 13px; cursor: default; }
+.long-pill .lp:hover { background: var(--fg-08); }
+.long-pill .lp.primary { background: var(--accent); color: #fff; }
+.long-pill .lp.primary:hover { filter: brightness(1.08); }
+.lp-sep { width: 1px; height: 20px; margin: 0 4px; background: var(--fg-16); }
