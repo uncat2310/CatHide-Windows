@@ -180,6 +180,65 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
     out
 }
 
+/// A clear magnifying lens `w`×`h` (rounded `radius`) over `back` (`bw`×`bh`, the lens's top-left
+/// at `ox`, `oy`): what is under it enlarged `zoom` times about its centre and bent inward at the
+/// rim, barely tinted, with the same light at the edge as `panel` — the segmented control's lens
+/// while it is pressed or dragged. Premultiplied BGRA with the lens's coverage in alpha.
+#[allow(clippy::too_many_arguments)]
+pub fn lens(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, zoom: f32) -> Vec<u8> {
+    let bevel = (0.45 * radius).max(1.0);
+    let refract = 5.0 * scale;
+    let (lx, ly) = (-0.5f32, -0.86f32);
+    let (cx, cy) = (ox as f32 + w as f32 / 2.0, oy as f32 + h as f32 / 2.0);
+    // Bilinear, so the enlarged labels stay smooth.
+    let sample = |x: f32, y: f32| -> [f32; 3] {
+        let x = x.clamp(0.0, bw as f32 - 1.001);
+        let y = y.clamp(0.0, bh as f32 - 1.001);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |xx: usize, yy: usize, c: usize| back[(yy * bw + xx) * 4 + c] as f32;
+        let mut out = [0f32; 3];
+        for (c, o) in out.iter_mut().enumerate() {
+            let top = at(x0, y0, c) * (1.0 - fx) + at(x0 + 1, y0, c) * fx;
+            let bottom = at(x0, y0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, c) * fx;
+            *o = top * (1.0 - fy) + bottom * fy;
+        }
+        out
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (d, nx, ny) = sd(px, py, w as f32, h as f32, radius);
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let t = (-d / bevel).clamp(0.0, 1.0);
+            let prof = (1.0 - t) * (1.0 - t);
+            let sx = cx + (px - w as f32 / 2.0) / zoom - nx * prof * refract;
+            let sy = cy + (py - h as f32 / 2.0) / zoom - ny * prof * refract;
+            let mut c = sample(sx, sy);
+            let tint = if dark { 0.08 } else { 0.12 };
+            for v in &mut c {
+                *v = *v * (1.0 - tint) + 255.0 * tint;
+            }
+            let ln = nx * lx + ny * ly;
+            let glow = prof.powi(2) * if dark { 26.0 } else { 34.0 };
+            let rim = (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.1 + 0.6 * ln.max(0.0).powi(2) + 0.25 * (-ln).max(0.0).powi(3)) * if dark { 170.0 } else { 220.0 };
+            for v in &mut c {
+                *v = (*v + glow + rim).min(255.0);
+            }
+            let o = (y * w + x) * 4;
+            out[o] = (c[0] * cover) as u8;
+            out[o + 1] = (c[1] * cover) as u8;
+            out[o + 2] = (c[2] * cover) as u8;
+            out[o + 3] = (255.0 * cover) as u8;
+        }
+    }
+    out
+}
+
 /// A soft drop shadow's alpha at (x, y) around a rounded rectangle of `w`×`h`.
 pub fn shadow_alpha(x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) -> u32 {
     let (cx, cy) = (w / 2.0, h / 2.0);

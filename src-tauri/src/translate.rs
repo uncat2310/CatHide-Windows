@@ -392,14 +392,25 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
     let mut out: Vec<Paragraph> = Vec::new();
     for column in &columns {
         let widest = column.iter().map(|&i| texts[i].0.w).fold(0.0f32, f32::max);
+        let right = column.iter().map(|&i| texts[i].0.x + texts[i].0.w).fold(f32::MIN, f32::max);
         for (k, &i) in column.iter().enumerate() {
             let (r, t) = &texts[i];
             let wraps = k > 0 && {
                 let (p, pt) = &texts[column[k - 1]];
                 let ends = pt.trim_end().chars().last().is_some_and(|c| ".!?。！？:：;；…".contains(c));
                 let gap = r.y - (p.y + p.h);
+                // A line broken on purpose (a list, a sidebar, a form): the next row's first word
+                // would still have fitted on this one, or a short row is followed by one that
+                // starts like a new item (a capital, a number). Those rows keep their own places.
+                let first = first_word_width(t, r.w);
+                let room = right - (p.x + p.w);
+                let fits = first + 0.35 * r.h < room;
+                let lead = t.trim_start().chars().next();
+                // An icon read as a symbol (□ ☆ ▶) or a bullet (• ·) starts an item too.
+                let marker = lead.is_some_and(|c| !c.is_alphanumeric() && !is_cjk(c) && !"\"'“‘(（[【「『-–—…".contains(c));
+                let item = marker || (pt.trim().chars().count() <= 24 && lead.is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
                 // …and in the same language: a Japanese line over a Korean one are two paragraphs.
-                p.w >= 0.72 * widest && !ends && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h && source_of(pt) == source_of(t)
+                p.w >= 0.72 * widest && !ends && !fits && !item && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h && source_of(pt) == source_of(t)
             };
             match out.last_mut() {
                 Some(para) if wraps => {
@@ -420,6 +431,18 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
         }
     }
     out
+}
+
+/// About how wide the first word of a row is (its share of the row's characters): one character
+/// for Chinese / Japanese, up to the first space otherwise.
+fn first_word_width(text: &str, row_w: f32) -> f32 {
+    let t = text.trim();
+    let n = t.chars().count().max(1) as f32;
+    let first = match t.chars().next() {
+        Some(c) if is_cjk(c) && !matches!(c as u32, 0xAC00..=0xD7AF) => 1,
+        _ => t.split_whitespace().next().map_or(1, |w| w.chars().count()),
+    } as f32;
+    row_w * first / n
 }
 
 /// The text of a picture for 识别文字 / 翻译, and who read it: the vision model when AI 识别 is on,

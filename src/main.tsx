@@ -45,14 +45,14 @@ const popup = location.hash === "#popup" || label === "popup";
 const long = location.hash === "#long" || label === "long";
 if (popup) document.documentElement.classList.add("popup-page");
 if (long) document.documentElement.classList.add("long-page");
-// The small windows follow the app's own light / dark choice, as the main window does (the long
-// window's Acrylic too).
+// The small windows follow the app's own light / dark choice, as the main window does (their
+// Acrylic too).
 if (popup || long) {
   try {
     const theme = localStorage.getItem("catHide.appearance");
     if (theme === "light" || theme === "dark") {
       document.documentElement.setAttribute("data-theme", theme);
-      if (long) void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme)).catch(() => undefined);
+      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme)).catch(() => undefined);
     }
   } catch {
     /* follow the system */
