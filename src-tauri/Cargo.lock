@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "cathide"
-version = "2.11.10"
+version = "2.12.0"
 dependencies = [
  "exr",
  "image",
