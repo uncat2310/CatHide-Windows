@@ -1,8 +1,9 @@
 //! 截图翻译: text read by Windows' built-in OCR (on this computer) is sent to a translation service
 //! that speaks the OpenAI chat-completions API: bilibili's free Index-Translate by default (no
 //! key), or any compatible service the user sets up (DeepSeek, Qwen, OpenAI, a local Ollama…).
-//! Only the recognised text is sent, never the picture. The API key lives in Windows' Credential
-//! Manager, not in a file.
+//! Only the recognised text is sent; the picture itself only with AI 识别, which the user turns on.
+//! The API key lives in Windows' Credential Manager, not in a file, and only goes over https
+//! (plain http only to this computer or the local network).
 
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -118,10 +119,14 @@ pub fn endpoint(base: &str, path: &str) -> Result<String, String> {
         return Err("请先填好接口地址".into());
     }
     if !b.contains("://") {
-        let local = b.starts_with("localhost") || b.starts_with("127.") || b.starts_with("192.168.") || b.starts_with("10.");
-        b = format!("{}{b}", if local { "http://" } else { "https://" });
+        b = format!("{}{b}", if local_host(&b) { "http://" } else { "https://" });
     }
-    if !(b.starts_with("https://") || b.starts_with("http://")) {
+    if let Some(rest) = b.strip_prefix("http://") {
+        // The key would cross the internet in the clear.
+        if !local_host(rest) {
+            return Err("接口地址要用 https://（只有本机或局域网里的服务可以用 http://）".into());
+        }
+    } else if !b.starts_with("https://") {
         return Err("接口地址要以 https:// 或 http:// 开头".into());
     }
     for tail in ["/chat/completions", "/completions", "/models"] {
@@ -130,6 +135,22 @@ pub fn endpoint(base: &str, path: &str) -> Result<String, String> {
         }
     }
     Ok(format!("{}/{path}", b.trim_end_matches('/')))
+}
+
+/// This computer or the local network (where a plain-http service such as Ollama is fine):
+/// localhost, 127.x, 10.x, 172.16–31.x, 192.168.x, *.local, [::1]. `addr` starts with the host.
+fn local_host(addr: &str) -> bool {
+    let host = addr.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |h| h.1);
+    if host.starts_with("[::1]") {
+        return true;
+    }
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let ip: Vec<u8> = host.split('.').filter_map(|p| p.parse().ok()).collect();
+    if ip.len() == 4 && host.split('.').count() == 4 {
+        return matches!(ip[..], [127, ..] | [10, ..] | [192, 168, ..]) || (ip[0] == 172 && (16..32).contains(&ip[1]));
+    }
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
 }
 
 /// Fields that switch a reasoning model's thinking on or off, in the dialect of the service.
@@ -479,14 +500,7 @@ fn read_by_ai(bgra: &[u8], width: u32, height: u32, base_url: &str, model: &str)
         Failure::Status(400, _) => format!("{}（这个模型可能不支持看图，请换一个视觉模型）", f.message(timeout).replacen("翻译服务", "AI 识别服务", 1)),
         f => f.message(timeout).replacen("翻译服务", "AI 识别服务", 1),
     })?;
-    let mut out = match &json["choices"][0]["message"]["content"] {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
-        _ => String::new(),
-    };
-    if let Some(end) = out.find("</think>") {
-        out = out[end + "</think>".len()..].to_string();
-    }
+    let out = answer_of(&json);
     // Some models wrap it in a code block anyway.
     let t = out.trim();
     let t = t.strip_prefix("```").map(|r| r.split_once('\n').map(|x| x.1).unwrap_or("")).unwrap_or(t);
@@ -696,21 +710,25 @@ fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Resu
         r => r,
     }
     .map_err(|f| f.message(timeout))?;
-    let mut out = match &json["choices"][0]["message"]["content"] {
-        serde_json::Value::String(s) => s.clone(),
-        // Some services send content as a list of parts.
-        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
-        _ => String::new(),
-    };
-    // Reasoning models may wrap their thinking in <think> (DeepSeek-R1 through Ollama, Qwen3…).
-    if let Some(end) = out.find("</think>") {
-        out = out[end + "</think>".len()..].to_string();
-    }
-    let out = out.trim().to_string();
+    let out = answer_of(&json).trim().to_string();
     if out.is_empty() {
         return Err("翻译服务没有返回译文（可能是模型只输出了思考过程，可以关掉思考模式再试）".into());
     }
     Ok(Translated { original: text.to_string(), text: out, target, provider })
+}
+
+/// The answer of a chat completion: its content (a string, or a list of parts on some services),
+/// minus the <think>…</think> of a reasoning model (DeepSeek-R1 through Ollama, Qwen3…).
+fn answer_of(json: &serde_json::Value) -> String {
+    let out: String = match &json["choices"][0]["message"]["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    };
+    match out.find("</think>") {
+        Some(end) => out[end + "</think>".len()..].to_string(),
+        None => out,
+    }
 }
 
 /// The models a custom service offers (GET /models), for the settings' picker.
@@ -812,7 +830,7 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
     let status = resp.StatusCode().map_err(net)?.0 as u16;
     let input = wait(&resp.Content().map_err(net)?.ReadAsInputStreamAsync().map_err(net)?, timeout)?;
     let mut bytes = Vec::new();
-    let mut pending = String::new(); // a stream's unfinished line
+    let mut pending: Vec<u8> = Vec::new(); // a stream's unfinished line (bytes: a chunk may end mid-character)
     let mut content = String::new();
     let mut streamed = false;
     let mut last_partial = Instant::now();
@@ -829,9 +847,9 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
         // Server-sent events: "data: {json}" lines, then "data: [DONE]".
         if (200..300).contains(&status) && (streamed || bytes.starts_with(b"data:") || bytes.starts_with(b": ") || bytes.starts_with(b"event:")) {
             streamed = true;
-            pending.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(end) = pending.find('\n') {
-                let line = pending[..end].trim().to_string();
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&pending[..end]).trim().to_string();
                 pending.drain(..=end);
                 let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
                 if data == "[DONE]" {
@@ -974,4 +992,23 @@ pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect,
         [avg(0), avg(1), avg(2)]
     };
     (bg, fg, busy)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::endpoint;
+
+    #[test]
+    fn http_only_nearby() {
+        assert_eq!(endpoint("api.deepseek.com", "chat/completions").unwrap(), "https://api.deepseek.com/chat/completions");
+        assert_eq!(endpoint("localhost:11434/v1", "models").unwrap(), "http://localhost:11434/v1/models");
+        assert!(endpoint("http://192.168.1.5:8000/v1/", "models").is_ok());
+        assert!(endpoint("http://172.20.0.2/v1", "models").is_ok());
+        assert!(endpoint("http://[::1]:8080", "models").is_ok());
+        assert!(endpoint("http://api.example.com/v1", "models").is_err());
+        assert!(endpoint("http://172.32.0.1/v1", "models").is_err());
+        assert!(endpoint("http://10.example.com", "models").is_err());
+        assert!(endpoint("http://user@evil.com", "models").is_err());
+        assert!(endpoint("ftp://x", "models").is_err());
+    }
 }

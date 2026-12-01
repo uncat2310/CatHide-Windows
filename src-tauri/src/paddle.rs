@@ -120,6 +120,9 @@ fn download(dir: &Path, files: &[(&str, &str, u64, &str)], progress: impl Fn(u64
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             hash.update(&bytes);
             got_bytes += n as u64;
+            if got_bytes > size {
+                break; // more than the file should be: fails the check below
+            }
             report(done + got_bytes.min(size));
         }
         drop(file);
@@ -183,7 +186,14 @@ fn load(dir: &Path) -> Result<Engine, String> {
         }
         rt.clone().unwrap()
     };
-    let session = |path: PathBuf| ort::session::Session::builder(&env).and_then(|mut b| b.commit_from_file(path));
+    // No memory arena and no memory pattern: what a reading needs is handed back when it is done,
+    // instead of the process keeping its peak (hundreds of MB after one large picture).
+    let session = |path: PathBuf| -> ort::Result<ort::session::Session> {
+        let b = ort::session::Session::builder(&env)?;
+        let b = b.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?;
+        let mut b = b.with_memory_pattern(false)?;
+        b.commit_from_file(path)
+    };
     let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
     let rec = session(dir.join("rec.onnx")).map_err(|e| format!("加载识别模型失败：{e}"))?;
     let classes = |rec: &ort::session::Session| -> Result<Vec<String>, String> {
@@ -199,9 +209,31 @@ fn load(dir: &Path) -> Result<Engine, String> {
     Ok(Engine { det, rec, chars, ko })
 }
 
-/// Drop the loaded models (before deleting the add-on).
+/// Drop the loaded models (before deleting the add-on, or when unused for a while).
 pub fn unload() {
     *ENGINE.lock().unwrap() = None;
+}
+
+/// When the models were last used: unused for two minutes, they are unloaded (loading them again
+/// takes well under a second), so an idle CatHide doesn't hold the recognizer's memory.
+static LAST_USE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn touch() {
+    *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let idle = LAST_USE.lock().unwrap().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(120));
+            if idle && ENGINE.lock().unwrap().is_some() {
+                unload();
+                *LAST_USE.lock().unwrap() = None;
+                unsafe {
+                    let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+                }
+            }
+        });
+    });
 }
 
 /// Text lines in a BGRA image (top row first), in image pixels.
@@ -210,6 +242,7 @@ pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec
     if guard.is_none() {
         *guard = Some(load(dir)?);
     }
+    touch();
     let engine = guard.as_mut().unwrap();
     let img = Image::from_bgra(bgra, width as usize, height as usize);
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
@@ -224,6 +257,7 @@ pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<
     if guard.is_none() {
         *guard = Some(load(dir)?);
     }
+    touch();
     let engine = guard.as_mut().unwrap();
     let img = Image::from_bgra(bgra, width as usize, height as usize);
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
@@ -278,6 +312,7 @@ fn read_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect], 
     if guard.is_none() {
         *guard = Some(load(dir)?);
     }
+    touch();
     let engine = guard.as_mut().unwrap();
     let img = Image::from_bgra(bgra, width as usize, height as usize);
     let (w, h) = (width as f32, height as f32);

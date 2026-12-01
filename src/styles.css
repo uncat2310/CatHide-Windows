@@ -237,8 +237,8 @@ button:disabled { cursor: default; }
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16); animation: tip-in 0.16s ease-out both;
 }
 .tooltip.above { transform: translate(-50%, -100%); animation-name: tip-in-up; }
-@keyframes tip-in { from { opacity: 0; margin-top: -4px; } }
-@keyframes tip-in-up { from { opacity: 0; margin-top: 4px; } }
+@keyframes tip-in { from { opacity: 0; translate: 0 -4px; } }
+@keyframes tip-in-up { from { opacity: 0; translate: 0 4px; } }
 
 /* Context menu: Windows 11 style, always on the top layer */
 .ctx-menu {
@@ -527,7 +527,7 @@ button:disabled { cursor: default; }
 .settings-sec { display: grid; gap: 8px; }
 .settings-sec h3 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--fg-65); }
 .sec-head { display: flex; align-items: center; justify-content: space-between; }
-.settings-sec .hint, .settings-sec .note { margin: 0; font-size: 12px; color: var(--fg-65); }
+.settings-sec .note { margin: 0; font-size: 12px; color: var(--fg-65); }
 .settings-sec .note { color: var(--accent); }
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 12px; border-radius: 10px; background: var(--fg-08); font-size: 13px; font-weight: 500; }
 .switch-row small { display: block; margin-top: 3px; font-size: 11.5px; font-weight: 400; color: var(--fg-65); line-height: 1.45; }
@@ -541,7 +541,6 @@ button:disabled { cursor: default; }
 .switch-row input[role="switch"]:checked { background: var(--accent); }
 .switch-row input[role="switch"]:checked::after { transform: translateX(16px); }
 .sc-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 22px; }
-.sc-group h4 { margin: 6px 0 4px; font-size: 11.5px; font-weight: 700; color: var(--fg-65); }
 .sc-row { display: flex; align-items: center; gap: 6px; min-height: 30px; font-size: 12.5px; }
 .sc-row > span { flex: 1; min-width: 0; }
 .kbd {
@@ -702,8 +701,10 @@ button:disabled { cursor: default; }
 .translate-panel footer { display: flex; justify-content: flex-end; }
 .translate-panel footer .btn { display: inline-flex; align-items: center; gap: 6px; }
 .translate-panel .tp-error { color: var(--danger); line-height: 1.5; }
-.translate-panel .tp-busy { height: 3px; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent) 0 0 / 50% 100% no-repeat; animation: tp-busy 1.1s linear infinite; }
-@keyframes tp-busy { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+/* Busy line: a glint sliding along (moved by the compositor, nothing repainted). */
+.tp-busy { position: relative; height: 3px; border-radius: 2px; overflow: hidden; }
+.tp-busy::after { content: ""; position: absolute; inset: 0; width: 50%; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: tp-busy 1.1s linear infinite; }
+@keyframes tp-busy { from { transform: translateX(-100%); } to { transform: translateX(200%); } }
 
 /* Settings → 翻译 */
 .tr-choice { display: grid; gap: 6px; }
@@ -836,7 +837,7 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: var(-
 .popup-error { margin: 0; color: var(--danger); line-height: 1.5; font-size: 12.5px; }
 .popup footer { display: flex; justify-content: flex-end; }
 .popup footer .btn { display: inline-flex; align-items: center; gap: 6px; }
-.popup .tp-busy { height: 3px; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent) 0 0 / 50% 100% no-repeat; animation: tp-busy 1.1s linear infinite; }
+
 
 /* 中 英 日 韩 on a result: a recessed glass track, the current one a raised glass pill. */
 .tr-seg.lang-chips {

@@ -167,8 +167,8 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
             let ln = nx * lx + ny * ly;
             let glow = prof.powi(2) * if dark { 18.0 } else { 26.0 };
             let rim = (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.06 + 0.55 * ln.max(0.0).powi(2) + 0.15 * (-ln).max(0.0).powi(3)) * if dark { 150.0 } else { 230.0 };
-            for k in 0..3 {
-                c[k] = (c[k] + glow + rim).min(255.0);
+            for v in &mut c {
+                *v = (*v + glow + rim).min(255.0);
             }
             let o = (y * w + x) * 4;
             out[o] = (c[0] * cover) as u8;
@@ -178,6 +178,52 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
         }
     }
     out
+}
+
+/// A soft drop shadow's alpha at (x, y) around a rounded rectangle of `w`×`h`.
+pub fn shadow_alpha(x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) -> u32 {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (qx, qy) = ((x - cx).abs() - (cx - r), (y - cy).abs() - (cy - r));
+    let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+    let t = (1.0 - d.max(0.0) / spread).clamp(0.0, 1.0);
+    (t * t * 70.0) as u32
+}
+
+/// A layered window's pixels: the `w`×`h` glass panel (from `panel`) with a soft shadow in a
+/// margin of `pad` around it. Premultiplied BGRA, (`w` + 2·`pad`) × (`h` + 2·`pad`).
+pub fn with_shadow(glass: &[u8], w: i32, h: i32, pad: i32, radius: f32, scale: f32) -> Vec<u8> {
+    let (ww, wh) = (w + pad * 2, h + pad * 2);
+    let mut out = vec![0u8; (ww * wh * 4) as usize];
+    for y in 0..wh {
+        for x in 0..ww {
+            let o = ((y * ww + x) * 4) as usize;
+            let (gx, gy) = (x - pad, y - pad);
+            let sh = shadow_alpha(gx as f32 + 0.5, gy as f32 + 0.5 - 2.0 * scale, w as f32, h as f32, radius, pad as f32);
+            if gx >= 0 && gy >= 0 && gx < w && gy < h {
+                let i = ((gy * w + gx) * 4) as usize;
+                let a = glass[i + 3] as u32;
+                if a > 0 {
+                    // Glass over its shadow.
+                    out[o..o + 3].copy_from_slice(&glass[i..i + 3]);
+                    out[o + 3] = (a + sh * (255 - a) / 255).min(255) as u8;
+                    continue;
+                }
+            }
+            out[o + 3] = sh as u8;
+        }
+    }
+    out
+}
+
+/// Premultiplied BGRA over a mid grey, as RGBA: a test picture of a layered window.
+pub fn over_grey(px: &[u8]) -> Vec<u8> {
+    px.chunks(4)
+        .flat_map(|p| {
+            let a = p[3] as u32;
+            let over = |c: u8| (c as u32 + 128 * (255 - a) / 255).min(255) as u8;
+            [over(p[2]), over(p[1]), over(p[0]), 255]
+        })
+        .collect()
 }
 
 #[cfg(test)]

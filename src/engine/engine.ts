@@ -59,9 +59,14 @@ export class GlassEngine {
   private viewListeners = new Set<ViewListener>();
   private theme: Theme;
   private lastKey = "";
-  private force = true;
+  private _force = true;
   private raf = 0;
   private last = performance.now();
+  /** Frames in a row in which nothing moved: after a second of that the loop stops asking for
+   * frames and only looks a few times a second (an idle window costs next to no CPU or GPU)
+   * until something happens. */
+  private quiet = 0;
+  private sleeping = 0;
   private bottomInset = 74;
   private glide: { from: View; p: number } | null = null;
   private cleanup: (() => void)[] = [];
@@ -85,13 +90,42 @@ export class GlassEngine {
 
     const loop = (now: number) => {
       this.frame(now);
+      if (this.quiet > QUIET && !this._force) this.sleeping = window.setTimeout(() => ((this.sleeping = 0), (this.raf = requestAnimationFrame(loop))), IDLE_POLL);
+      else this.raf = requestAnimationFrame(loop);
+    };
+    // Anything the user does, any animation or change to the page: back to every frame at once.
+    const wake = () => {
+      this.quiet = 0;
+      if (!this.sleeping) return;
+      clearTimeout(this.sleeping);
+      this.sleeping = 0;
+      this.last = performance.now();
       this.raf = requestAnimationFrame(loop);
     };
+    const events = ["pointerdown", "pointermove", "pointerup", "wheel", "keydown", "keyup", "transitionrun", "animationstart", "focusin", "dragover", "drop"];
+    for (const t of events) window.addEventListener(t, wake, { capture: true, passive: true });
+    const changes = new MutationObserver(wake);
+    changes.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+    this.cleanup.push(() => events.forEach((t) => window.removeEventListener(t, wake, { capture: true })), () => changes.disconnect());
+    this.wake = wake;
     this.raf = requestAnimationFrame(loop);
+  }
+
+  /** Back to drawing every frame (something is about to change). */
+  wake: () => void = () => {};
+
+  /** Draw on the next frame. */
+  private get force() {
+    return this._force;
+  }
+  private set force(v: boolean) {
+    this._force = v;
+    if (v) this.wake();
   }
 
   destroy() {
     cancelAnimationFrame(this.raf);
+    clearTimeout(this.sleeping);
     this.cleanup.forEach((f) => f());
   }
 
@@ -407,7 +441,7 @@ export class GlassEngine {
   private frame(now: number) {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
-    stepSprings(dt);
+    const moving = stepSprings(dt) || this.glide != null;
     if (this.glide) this.stepGlide(dt);
     for (const t of this.tickers) t(dt);
 
@@ -424,12 +458,20 @@ export class GlassEngine {
       "|" + `${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zoom.toFixed(4)}` +
       "|" + Object.values(this.params).join(",") +
       "|" + this.backdropAlpha;
-    if (!this.force && key === this.lastKey) return;
+    if (!this.force && key === this.lastKey) {
+      if (!moving) this.quiet++;
+      return;
+    }
+    this.quiet = 0;
     this.lastKey = key;
     this.force = false;
     this.renderer.render({ image: this.image, view: v, shapes, lenses, params: this.params, theme: this.theme, backdropAlpha: this.backdropAlpha });
   }
 }
+
+/** Frames without change (about a second) before the loop rests, and how often it looks then (ms). */
+const QUIET = 60;
+const IDLE_POLL = 200;
 
 function rgb(v: string, fallback: string): [number, number, number] {
   const hex = (v.trim() || fallback).replace("#", "");

@@ -13,6 +13,8 @@ mod inplace;
 #[cfg(windows)]
 mod long;
 #[cfg(windows)]
+mod menu;
+#[cfg(windows)]
 mod pin;
 #[cfg(windows)]
 mod selection;
@@ -84,7 +86,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -128,13 +130,29 @@ fn unique_path(dir: String, base: String, ext: String) -> String {
     candidate.to_string_lossy().into_owned()
 }
 
+/// A number sent in a request header (the size of the pixels in the body, a job id).
+fn header_u32(request: &Request<'_>, name: &str) -> Result<u32, String> {
+    request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
+}
+
+/// Writes one of the app's small settings files, only when its content changed (no needless
+/// disk writes at every start or screenshot).
+fn save_data(file: Option<PathBuf>, bytes: &[u8]) {
+    let Some(f) = file else { return };
+    if std::fs::read(&f).is_ok_and(|old| old == bytes) {
+        return;
+    }
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(f, bytes);
+}
+
 /// Text and QR codes / barcodes in an image, for "自动识别". The page sends the pixels as the raw
 /// body (RGBA, top row first) with `x-width` / `x-height` headers; nothing leaves this computer.
 #[tauri::command]
 async fn detect_image(app: AppHandle, request: Request<'_>) -> Result<detect::Detection, String> {
-    let dim = |name: &str| -> Result<u32, String> {
-        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
-    };
+    let dim = |name: &str| header_u32(&request, name);
     let (w, h) = (dim("x-width")?, dim("x-height")?);
     let InvokeBody::Raw(rgba) = request.body() else {
         return Err("图片数据格式不对".into());
@@ -181,12 +199,7 @@ async fn enhanced_ocr_install(app: AppHandle) -> Result<(), String> {
     {
         let dir = addon_dir(&app).ok_or("找不到应用数据文件夹")?;
         let _ = std::fs::remove_file(dir.join("remove-on-start"));
-        // A thread of its own: a pooled thread may already be a single-threaded COM apartment,
-        // where waiting on WinRT's HttpClient never completes.
-        let worker = std::thread::spawn(move || paddle::install(&dir, |done, total| drop(app.emit("enhanced-progress", [done, total]))));
-        tauri::async_runtime::spawn_blocking(move || worker.join().unwrap_or_else(|_| Err("下载线程意外退出".into())))
-            .await
-            .map_err(|e| e.to_string())?
+        on_own_thread(move || paddle::install(&dir, |done, total| drop(app.emit("enhanced-progress", [done, total])))).await
     }
     #[cfg(not(windows))]
     {
@@ -652,12 +665,7 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
         if let Some(key) = key {
             translate::save_key(key.trim())?;
         }
-        if let Some(f) = translate_file(&app) {
-            if let Some(d) = f.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(f, serde_json::to_vec(&c).unwrap_or_default());
-        }
+        save_data(translate_file(&app), &serde_json::to_vec(&c).unwrap_or_default());
         translate::set_config(c);
         Ok(translate_state())
     }
@@ -674,12 +682,7 @@ fn set_ai_ocr(app: AppHandle, on: bool, vision_model: String) -> Result<Translat
     #[cfg(windows)]
     {
         let c = translate::Config { ai_ocr: on, vision_model: vision_model.trim().into(), ..translate::config() };
-        if let Some(f) = translate_file(&app) {
-            if let Some(d) = f.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(f, serde_json::to_vec(&c).unwrap_or_default());
-        }
+        save_data(translate_file(&app), &serde_json::to_vec(&c).unwrap_or_default());
         translate::set_config(c);
         Ok(translate_state())
     }
@@ -717,9 +720,7 @@ async fn translate_test() -> Result<String, String> {
 #[tauri::command]
 async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> Result<serde_json::Value, String> {
     let only_text = request.headers().get("x-only-text").is_some_and(|v| v == "1");
-    let dim = |name: &str| -> Result<u32, String> {
-        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
-    };
+    let dim = |name: &str| header_u32(&request, name);
     let (w, h) = (dim("x-width")?, dim("x-height")?);
     let InvokeBody::Raw(rgba) = request.body() else {
         return Err("图片数据格式不对".into());
@@ -755,9 +756,7 @@ async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> 
 /// translated ("translate-overlay-partial", a list matching the paragraphs, null for not yet).
 #[tauri::command]
 async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -> Result<serde_json::Value, String> {
-    let dim = |name: &str| -> Result<u32, String> {
-        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
-    };
+    let dim = |name: &str| header_u32(&request, name);
     let (w, h) = (dim("x-width")?, dim("x-height")?);
     // Echoed in the events, so the page can tell this job's from an earlier one still running.
     let job = dim("x-job").unwrap_or(0);
@@ -798,8 +797,6 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
     #[cfg(not(windows))]
     Err("这个平台暂不支持翻译".into())
 }
-
-/// Languages Windows' own text recognition can read here (for 设置 → 识别更多语言).
 
 /// Opens the release page (or another page of this repository) in the browser.
 #[tauri::command]
@@ -990,7 +987,7 @@ fn long_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         builder = builder.additional_browser_args(&args);
     }
     // Frosted like the main window: Acrylic behind a see-through page, its own title bar.
-    builder
+    let win = builder
         .title("长截图")
         .inner_size(680.0, 860.0)
         .min_inner_size(460.0, 380.0)
@@ -1001,7 +998,15 @@ fn long_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         .effects(tauri::utils::config::WindowEffectsConfig { effects: vec![tauri::window::Effect::Acrylic], ..Default::default() })
         .visible(false)
         .build()
-        .ok()
+        .ok()?;
+    // Closed: the picture (often hundreds of MB) is not needed any more.
+    win.on_window_event(|e| {
+        if let tauri::WindowEvent::Destroyed = e {
+            *LONG.lock().unwrap() = None;
+            trim_memory_soon();
+        }
+    });
+    Some(win)
 }
 
 /// Averages `k`×`k` blocks: a smaller copy for the preview.
@@ -1078,9 +1083,12 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
         return Err("只在测试时可用".into());
     }
-    let dim = |name: &str| -> Result<u32, String> { request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}")) };
+    let dim = |name: &str| header_u32(&request, name);
     let (w, h) = (dim("x-width")?, dim("x-height")?);
     let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片尺寸和数据不符".into());
+    }
     #[cfg(windows)]
     {
         let (app, rgba) = (app.clone(), rgba.clone());
@@ -1151,11 +1159,8 @@ fn save_shot(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
         dialog = dialog.set_directory(dir);
     }
     if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
-        if let (Some(f), Some(dir)) = (shot_dir_file(app), path.parent()) {
-            if let Some(d) = f.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+        if let Some(dir) = path.parent() {
+            save_data(shot_dir_file(app), dir.to_string_lossy().as_bytes());
         }
         if let Ok(png) = encode_png(width, height, rgba) {
             let _ = std::fs::write(path, png);
@@ -1230,7 +1235,7 @@ fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     dib.extend([0u8; 24]);
     // Bottom-up rows, BGRA.
     for y in (0..h).rev() {
-        for px in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
+        for px in rgba[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0 {
             dib.extend([px[2], px[1], px[0], 255]);
         }
     }
@@ -1309,12 +1314,7 @@ impl Prefs {
     }
 
     fn save(&self, app: &AppHandle) {
-        if let Some(f) = Self::file(app) {
-            if let Some(d) = f.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(f, serde_json::to_vec(self).unwrap_or_default());
-        }
+        save_data(Self::file(app), &serde_json::to_vec(self).unwrap_or_default());
     }
 
     fn apply(&self, app: &AppHandle) {
@@ -1432,21 +1432,11 @@ impl Hotkey {
     }
 
     fn save_selection(&self, app: &AppHandle) {
-        if let Some(f) = Self::selection_file(app) {
-            if let Some(dir) = f.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(f, serde_json::to_vec(self).unwrap_or_default());
-        }
+        save_data(Self::selection_file(app), &serde_json::to_vec(self).unwrap_or_default());
     }
 
     fn save(&self, app: &AppHandle) {
-        if let Some(f) = Self::file(app) {
-            if let Some(dir) = f.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(f, serde_json::to_vec(self).unwrap_or_default());
-        }
+        save_data(Self::file(app), &serde_json::to_vec(self).unwrap_or_default());
     }
 }
 
@@ -1598,6 +1588,7 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
         let _ = GetCursorPos(&mut at);
     }
     *POPUP_TEXT.lock().unwrap() = Some(show.clone());
+    POPUP_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let w = match app.get_webview_window("popup") {
         Some(w) => w,
         None => {
@@ -1640,9 +1631,7 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
 /// the pointer, shrunk to fit the screen when it is larger.
 #[tauri::command]
 fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    let dim = |name: &str| -> Result<u32, String> {
-        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
-    };
+    let dim = |name: &str| header_u32(&request, name);
     let (w, h) = (dim("x-width")?, dim("x-height")?);
     let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
     if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
@@ -1686,6 +1675,8 @@ fn native_glass_test(what: String) -> Result<(), String> {
         if what == "snip" {
             snip::test_auto();
             snip::trigger();
+        } else if what == "menu" {
+            menu::test();
         } else {
             use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
             let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -1701,12 +1692,10 @@ fn native_glass_test(what: String) -> Result<(), String> {
 fn set_ui_theme(app: AppHandle, theme: String) {
     #[cfg(windows)]
     {
-        glass::set_theme(&theme);
-        // Remembered for starts in the tray, before any page has said.
-        if let Ok(dir) = app.path().app_local_data_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("theme.txt"), theme.as_bytes());
-        }
+        let theme = if theme == "light" || theme == "dark" { theme.as_str() } else { "system" };
+        glass::set_theme(theme);
+        // Remembered for starts in the tray, before any page has said (written only when it changes).
+        save_data(app.path().app_local_data_dir().ok().map(|d| d.join("theme.txt")), theme.as_bytes());
     }
     #[cfg(not(windows))]
     let _ = (app, theme);
@@ -1769,7 +1758,6 @@ fn popup_text() -> Option<PopupShow> {
 fn popup_resize(window: tauri::WebviewWindow, height: f64) {
     #[cfg(windows)]
     {
-        let scale = window.scale_factor().unwrap_or(1.0);
         let _ = window.set_size(tauri::LogicalSize::new(400.0, height.clamp(120.0, 560.0)));
         if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
             let (x, y) = place(pos.x + size.width as i32 / 5, pos.y, size.width as i32, size.height as i32);
@@ -1777,15 +1765,28 @@ fn popup_resize(window: tauri::WebviewWindow, height: f64) {
                 let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
             }
         }
-        let _ = scale;
     }
     #[cfg(not(windows))]
     let _ = (window, height);
 }
 
+/// Counts the popup's showings: a hide only frees it if it was not shown again meanwhile.
+static POPUP_SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[tauri::command]
 fn popup_hide(window: tauri::WebviewWindow) {
     let _ = window.hide();
+    // Kept a few minutes for the next selection (it opens at once), then closed: its WebView
+    // holds tens of MB that an idle tray app should give back.
+    let shown = POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(300));
+        if POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed) == shown && !window.is_visible().unwrap_or(true) {
+            let _ = window.destroy();
+            #[cfg(windows)]
+            trim_memory_soon();
+        }
+    });
 }
 
 /// Translates text typed or selected (划词翻译), streaming "translate-text-partial" {job, text}
