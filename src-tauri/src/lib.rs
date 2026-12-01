@@ -962,13 +962,14 @@ fn browser_args(app: &AppHandle) -> Option<String> {
     app.config().app.windows.iter().find(|w| w.label == "main").and_then(|w| w.additional_browser_args.clone())
 }
 
-/// The last 长截图 (RGBA, width, height), for its window.
-static LONG: std::sync::Mutex<Option<(Vec<u8>, u32, u32)>> = std::sync::Mutex::new(None);
+/// The last 长截图 (RGBA, width, height, and that as PNG, encoded once for the window and 精修).
+static LONG: std::sync::Mutex<Option<(Vec<u8>, u32, u32, Vec<u8>)>> = std::sync::Mutex::new(None);
 
 /// Opens (or refreshes) the 长截图 window with a new result.
 #[cfg(windows)]
 fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
-    *LONG.lock().unwrap() = Some((rgba, w, h));
+    let png = encode_png(w, h, &rgba).unwrap_or_default();
+    *LONG.lock().unwrap() = Some((rgba, w, h, png));
     if let Some(win) = app.get_webview_window("long") {
         let _ = win.emit_to("long", "long-ready", ());
         let _ = win.unminimize();
@@ -980,11 +981,16 @@ fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
     if let Some(args) = browser_args(app) {
         builder = builder.additional_browser_args(&args);
     }
+    // Frosted like the main window: Acrylic behind a see-through page, its own title bar.
     let built = builder
         .title("长截图")
-        .inner_size(640.0, 820.0)
-        .min_inner_size(420.0, 360.0)
+        .inner_size(680.0, 860.0)
+        .min_inner_size(460.0, 380.0)
         .center()
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .effects(tauri::utils::config::WindowEffectsConfig { effects: vec![tauri::window::Effect::Acrylic], ..Default::default() })
         .focused(true)
         .build();
     match built {
@@ -1019,18 +1025,30 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
 #[tauri::command]
 fn long_image() -> Result<Response, String> {
     let guard = LONG.lock().unwrap();
-    let (rgba, w, h) = guard.as_ref().ok_or("没有长截图")?;
-    Ok(Response::new(encode_png(*w, *h, rgba)?))
+    let (_, _, _, png) = guard.as_ref().ok_or("没有长截图")?;
+    Ok(Response::new(png.clone()))
 }
 
 /// 复制 / 保存 / 精修 the 长截图 trimmed to rows `top`..`bottom`.
 #[tauri::command]
-async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: String, top: u32, bottom: u32) -> Result<(), String> {
-    let (rgba, w, h) = {
+async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: String, ranges: Vec<(u32, u32)>) -> Result<(), String> {
+    // The rows kept (trimmed at the ends, stretches cut out of the middle), joined in order.
+    let (rgba, w, h, whole) = {
         let guard = LONG.lock().unwrap();
-        let (rgba, w, h) = guard.as_ref().ok_or("没有长截图")?;
-        let (t, b) = (top.min(*h - 1), bottom.clamp(top + 1, *h));
-        (rgba[(t * w * 4) as usize..(b * w * 4) as usize].to_vec(), *w, b - t)
+        let (rgba, w, h, png) = guard.as_ref().ok_or("没有长截图")?;
+        let ranges: Vec<(u32, u32)> = ranges.into_iter().map(|(a, b)| (a.min(*h), b.min(*h))).filter(|(a, b)| b > a).collect();
+        if ranges.is_empty() {
+            return Err("什么都没留下".into());
+        }
+        // Nothing changed: the PNG made already does for 精修.
+        let whole = (ranges.len() == 1 && ranges[0] == (0, *h)).then(|| png.clone());
+        let row = (*w * 4) as usize;
+        let mut out = Vec::with_capacity(ranges.iter().map(|(a, b)| (b - a) as usize * row).sum());
+        for (a, b) in &ranges {
+            out.extend_from_slice(&rgba[*a as usize * row..*b as usize * row]);
+        }
+        let rows = ranges.iter().map(|(a, b)| b - a).sum::<u32>();
+        (out, *w, rows, whole)
     };
     #[cfg(windows)]
     match action.as_str() {
@@ -1043,7 +1061,10 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: Strin
             std::thread::spawn(move || save_shot(&app2, &rgba, w, h));
         }
         _ => {
-            let png = encode_png(w, h, &rgba)?;
+            let png = match whole {
+                Some(png) if !png.is_empty() => png,
+                _ => encode_png(w, h, &rgba)?,
+            };
             *CAPTURE_MARKS.lock().unwrap() = "[]".into();
             *CAPTURE.lock().unwrap() = Some(png);
             if let Some(win) = app.get_webview_window("main") {
@@ -1054,7 +1075,7 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: Strin
         }
     }
     #[cfg(not(windows))]
-    let _ = (app, window, action, rgba, w, h);
+    let _ = (app, window, action, rgba, w, h, whole);
     Ok(())
 }
 

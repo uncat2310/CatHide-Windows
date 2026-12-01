@@ -199,7 +199,41 @@ export class GlassEngine {
     if (!this.image) return { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
     const [iw, ih] = visibleSize(this.image);
     const vh = this.viewportHeight();
+    // A long screenshot fills the width and starts at its top; the wheel scrolls down it.
+    if (this.isLong()) {
+      const z = this.longScale();
+      return { zoom: z, fit: z, mode: "fit", x: (this.canvas.clientWidth - iw * z) / 2, y: TOP_INSET + 14 };
+    }
     return { zoom: fit, fit, mode: "fit", x: (this.canvas.clientWidth - iw * fit) / 2, y: TOP_INSET + (vh - ih * fit) / 2 };
+  }
+
+  /** Fitting the width would make it more than about two screens tall. */
+  private isLong() {
+    if (!this.image) return false;
+    const [, ih] = visibleSize(this.image);
+    return ih * this.longScale() > this.viewportHeight() * 2;
+  }
+
+  private longScale() {
+    const [iw] = visibleSize(this.image!);
+    const availW = Math.max(80, Math.min(this.canvas.clientWidth - 48, 1100));
+    return Math.min(availW / Math.max(1, iw), MAX_FIT);
+  }
+
+  /** Scrolls a picture taller than the window (true when it did). */
+  private scrollBy(dy: number) {
+    if (!this.image) return false;
+    const [, ih] = visibleSize(this.image);
+    const v = this.view;
+    const vh = this.viewportHeight();
+    if (ih * v.zoom <= vh) return false;
+    this.glide = null;
+    const topY = TOP_INSET + 14;
+    const bottomY = TOP_INSET + vh - 14 - ih * v.zoom;
+    v.y = clamp(v.y - dy, bottomY, topY);
+    if (v.mode === "fit") v.mode = "custom";
+    this.emitView();
+    return true;
   }
 
   /** One frame of fitSmoothly: ease-out cubic over GLIDE_S, toward the fit for the current layout. */
@@ -309,6 +343,8 @@ export class GlassEngine {
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
       if (!this.image) return;
+      // A long screenshot: the wheel scrolls it (Ctrl+wheel still zooms).
+      if (!e.ctrlKey && this.isLong() && this.scrollBy(e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY)) return;
       // Pinch on a precision touchpad arrives as ctrl+wheel with small deltas.
       const k = e.ctrlKey ? 0.01 : 0.0015;
       this.zoomAt(this.view.zoom * Math.exp(-e.deltaY * k), e.clientX, e.clientY);

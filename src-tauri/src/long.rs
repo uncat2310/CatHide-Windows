@@ -147,7 +147,7 @@ unsafe fn settle(area: RECT) -> Vec<u32> {
     let start = Instant::now();
     let mut next = grab(area);
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(70));
         let again = grab(area);
         let settled = again == next;
         next = again;
@@ -170,10 +170,10 @@ unsafe fn scroll_and_stitch(area: RECT) -> (Vec<u8>, u32, u32) {
     // The pointer near the left edge: less of the page lights up under it than in the middle.
     let at = POINT { x: area.left + (w as i32 / 12).clamp(6, 60), y: (area.top + area.bottom) / 2 };
     // Let the screenshot overlay go away first.
-    std::thread::sleep(Duration::from_millis(300));
     let _ = SetCursorPos(at.x, at.y);
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(160));
     let mut prev = grab(area);
+    let first = prev.clone();
     if prev.len() != w * h {
         return (Vec::new(), 0, 0);
     }
@@ -229,14 +229,43 @@ unsafe fn scroll_and_stitch(area: RECT) -> (Vec<u8>, u32, u32) {
         prev = next;
         prev_rows = next_rows;
     }
-    let _ = prev;
     let _ = SetCursorPos(back.x, back.y);
+    // The page's scrollbar was in every screen: leave it out, as a phone does.
+    let keep = scrollbar_edge(&first, &prev, w, h);
     let rows = result.len() / w;
-    let mut rgba = Vec::with_capacity(result.len() * 4);
-    for p in result {
-        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+    let mut rgba = Vec::with_capacity(rows * keep * 4);
+    for row in result.chunks(w) {
+        for &p in &row[..keep] {
+            rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+        }
     }
-    (rgba, w as u32, rows as u32)
+    (rgba, keep as u32, rows as u32)
+}
+
+/// Where a scrollbar on the right starts (or `w`): a narrow strip of columns that are mostly one
+/// colour top to bottom (the track), in which something moved between the first and last screen
+/// (the thumb).
+fn scrollbar_edge(first: &[u32], last: &[u32], w: usize, h: usize) -> usize {
+    let widest = (w * 4 / 100).clamp(8, 48);
+    let track_like = |x: usize| {
+        let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for y in (0..h).step_by(2) {
+            *counts.entry(first[y * w + x] & 0x00FF_FFFF).or_default() += 1;
+        }
+        counts.values().max().copied().unwrap_or(0) * 100 >= (h / 2).max(1) * 55
+    };
+    let mut cut = w;
+    while cut > w - widest && track_like(cut - 1) {
+        cut -= 1;
+    }
+    if cut == w {
+        return w;
+    }
+    let moved = (cut..w).any(|x| {
+        let changed = (0..h).filter(|&y| first[y * w + x] & 0x00FF_FFFF != last[y * w + x] & 0x00FF_FFFF).count();
+        changed * 100 >= h * 3
+    });
+    if moved { cut } else { w }
 }
 
 // ---- the bar under the area ----
@@ -391,5 +420,24 @@ mod tests {
         let c = screen(&p, w, 2000, h, 0);
         assert!(!same(&rows_of(&a, w), &rows_of(&c, w), per_bin));
         assert_eq!(shift(&rows_of(&a, w), &rows_of(&c, w), per_bin, None), None);
+    }
+
+    #[test]
+    fn finds_the_scrollbar() {
+        let (w, h) = (300, 400);
+        let p = page(2000, w);
+        // A 10-pixel scrollbar: grey track, darker thumb that moves down.
+        let with_bar = |top: usize, thumb: usize| {
+            let mut s = screen(&p, w, top, h, 0);
+            for y in 0..h {
+                for x in w - 10..w {
+                    s[y * w + x] = if (thumb..thumb + 60).contains(&y) { 0x606060 } else { 0xEEEEEE };
+                }
+            }
+            s
+        };
+        assert_eq!(scrollbar_edge(&with_bar(0, 0), &with_bar(600, 200), w, h), w - 10);
+        // No scrollbar: nothing cut.
+        assert_eq!(scrollbar_edge(&screen(&p, w, 0, h, 0), &screen(&p, w, 600, h, 0), w, h), w);
     }
 }

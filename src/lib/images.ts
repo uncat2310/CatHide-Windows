@@ -123,7 +123,7 @@ function splitName(file: string) {
 async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, path?: string): Promise<ImageItem> {
   const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
   const { width, height } = bmp;
-  const s = Math.min(1, renderer.maxTextureSize / Math.max(width, height));
+  const s = fitScale(width, height, renderer.maxTextureSize);
   let thumb: string;
   try {
     thumb = await thumbnail(bmp);
@@ -235,8 +235,15 @@ export function stampedName(prefix: string) {
   return `${prefix} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.${p(d.getSeconds())}.png`;
 }
 
+/** At most 8192 × 8192 pixels on the GPU (as before), but a side may run to `max`: long
+ * screenshots stay sharp. */
+const MAX_PIXELS = 8192 * 8192;
+export function fitScale(width: number, height: number, max: number) {
+  return Math.min(1, max / Math.max(width, height), Math.sqrt(MAX_PIXELS / Math.max(1, width * height)));
+}
+
 function shrinkToFit(bmp: ImageBitmap, max: number): ImageBitmap | OffscreenCanvas {
-  const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const s = fitScale(bmp.width, bmp.height, max);
   if (s === 1) return bmp;
   const c = new OffscreenCanvas(Math.round(bmp.width * s), Math.round(bmp.height * s));
   c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
