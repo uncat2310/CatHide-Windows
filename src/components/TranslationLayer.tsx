@@ -5,7 +5,8 @@ import type { GlassShape, View } from "../engine/types";
 import { outputSize } from "../lib/export";
 import type { ImageItem } from "../lib/images";
 import { css, FONT, type InPlace } from "../lib/inplace";
-import { codeOfTarget, TARGET_CHIPS, type TargetLang } from "../lib/translate";
+import { codeOfTarget, type TargetLang } from "../lib/translate";
+import { LangPicker } from "./LangPicker";
 import { Glass } from "./Glass";
 
 /** 原位翻译 over the image: each translation where its paragraph was, following zoom and pan. */
@@ -114,18 +115,8 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
       </header>
       {(state.status === "reading" || state.status === "translating") && <div className="tp-busy" aria-busy="true" />}
       {state.status === "error" && <p className="tp-error">{state.message}</p>}
-      {(state.status === "done" || state.status === "error") && (
-        <footer>
-          <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
-            {TARGET_CHIPS.map((c) => {
-              const on = state.status === "done" && codeOfTarget(state.target) === c.id;
-              return (
-                <button key={c.id} role="radio" aria-checked={on} className={on ? "on" : ""} onClick={() => p.onTarget(c.id)} data-tip={`译成${c.label}文`}>
-                  {c.label}
-                </button>
-              );
-            })}
-          </span>
+      <footer>
+          <LangPicker value={codeOfTarget(state.lang)} onPick={p.onTarget} />
           {state.status === "done" && (
             <>
           <button
@@ -149,7 +140,6 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
             </>
           )}
         </footer>
-      )}
     </Glass>
   );
 }

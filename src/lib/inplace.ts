@@ -40,6 +40,8 @@ export interface InPlace {
   fits: (Fit | null)[];
   target?: string;
   provider?: string;
+  /** The language asked for ("zh", "en", "ja", "ko"): shown on the picker from the start. */
+  lang?: string;
   /** The typeface the translations are laid out and drawn in. */
   font?: string;
 }

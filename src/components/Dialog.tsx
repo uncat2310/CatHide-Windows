@@ -10,7 +10,7 @@ export function Dialog({ title, message, onCancel, children }: { title: string; 
   }, [onCancel]);
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <Glass className="dialog" radius={18} frost={0.4} role="alertdialog" aria-labelledby="dialog-title" aria-describedby="dialog-msg">
+      <Glass className="dialog" radius={18} frost={0.65} role="alertdialog" aria-labelledby="dialog-title" aria-describedby="dialog-msg">
         <h2 id="dialog-title">{title}</h2>
         <p id="dialog-msg">{message}</p>
         <div className="dialog-buttons">{children}</div>

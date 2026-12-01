@@ -1,6 +1,7 @@
 import { Copy, Languages, TextSelect, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { codeOfTarget, TARGET_CHIPS, type TargetLang } from "../lib/translate";
+import { codeOfTarget, type TargetLang } from "../lib/translate";
+import { LangPicker } from "./LangPicker";
 import type { Translated } from "../lib/translate";
 import { Glass } from "./Glass";
 
@@ -85,7 +86,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
 /** 识别文字's result: the text to correct by hand, then copy or translate (translation below). */
 function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) => void }) {
   const [value, setValue] = useState(text);
-  const [tr, setTr] = useState<{ busy: boolean; text: string; target?: string; error?: string } | null>(null);
+  const [tr, setTr] = useState<{ busy: boolean; text: string; target?: string; error?: string; lang: TargetLang } | null>(null);
   const job = useRef(1000);
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -98,12 +99,12 @@ function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) =
   }, []);
   const translate = async (target?: TargetLang) => {
     const mine = ++job.current;
-    setTr({ busy: true, text: "" });
+    setTr((t) => ({ busy: true, text: "", lang: target ?? t?.lang ?? "zh" }));
     try {
       const r = await invoke<{ text: string; target: string }>("translate_text", { text: value, job: mine, target: target ?? null });
-      if (mine === job.current) setTr({ busy: false, text: r.text, target: r.target });
+      if (mine === job.current) setTr({ busy: false, text: r.text, target: r.target, lang: codeOfTarget(r.target) });
     } catch (e) {
-      if (mine === job.current) setTr({ busy: false, text: "", error: String(e) });
+      if (mine === job.current) setTr((t) => ({ busy: false, text: "", error: String(e), lang: t?.lang ?? "zh" }));
     }
   };
   return (
@@ -113,17 +114,8 @@ function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) =
       {tr?.text && <p className="tp-text tp-scroll soft-scroll">{tr.text}</p>}
       {tr?.error && <p className="tp-error">{tr.error}</p>}
       <footer>
-        {tr && !tr.busy && (
-          <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
-            {TARGET_CHIPS.map((c) => {
-              const on = !!tr.target && codeOfTarget(tr.target) === c.id;
-              return (
-                <button key={c.id} role="radio" aria-checked={on} className={on ? "on" : ""} onClick={() => void translate(c.id)}>
-                  {c.label}
-                </button>
-              );
-            })}
-          </span>
+        {tr && (
+          <LangPicker value={tr.lang} onPick={(t) => void translate(t)} />
         )}
         <button className="btn small" disabled={!value.trim() || tr?.busy} onClick={() => void translate()}>
           <Languages size={13} strokeWidth={2} />

@@ -1,6 +1,7 @@
 import { Copy, Languages, Pin, PinOff, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { codeOfTarget, TARGET_CHIPS, type TargetLang } from "../lib/translate";
+import { codeOfTarget, type TargetLang } from "../lib/translate";
+import { LangPicker } from "./LangPicker";
 
 /**
  * 划词翻译: the small window beside the mouse pointer. The selected text on top (editable: change it
@@ -37,6 +38,8 @@ export function Popup() {
   const [view, setView] = useState<View>({ kind: "idle" });
   const [pinned, setPinned] = useState(false);
   const [copied, setCopied] = useState(false);
+  /** The language asked for last (shown on the picker while it translates, or if it failed). */
+  const [lang, setLang] = useState<TargetLang>("zh");
   /** 识别文字: reading, then the text to look over and edit; translating it switches to "translate". */
   const [ocr, setOcr] = useState<{ busy: boolean; provider: string; codes: string[] } | null>(null);
   const job = useRef(0);
@@ -48,11 +51,15 @@ export function Popup() {
     const t = text.trim();
     const mine = ++job.current;
     setCopied(false);
+    if (target) setLang(target);
     if (!t) return setView({ kind: "error", message: "没有取到选中的文字。先选中文字再按快捷键；有的程序不让读取选中内容，可以复制后粘贴到上面。" });
     setView({ kind: "busy", text: "" });
     try {
       const r = await invoke<Result>("translate_text", { text: t, job: mine, target: target ?? null });
-      if (mine === job.current) setView({ kind: "done", result: r });
+      if (mine === job.current) {
+        setView({ kind: "done", result: r });
+        setLang(codeOfTarget(r.target));
+      }
     } catch (e) {
       if (mine === job.current) setView({ kind: "error", message: String(e) });
     }
@@ -183,18 +190,9 @@ export function Popup() {
       )}
       {shown && <p className="popup-text soft-scroll">{shown}</p>}
       {view.kind === "error" && <p className="popup-error">{view.message}</p>}
-      {!ocr && (view.kind === "done" || view.kind === "error") && (
+      {!ocr && view.kind !== "idle" && (
         <footer>
-          <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
-            {TARGET_CHIPS.map((c) => {
-              const on = view.kind === "done" && codeOfTarget(view.result.target) === c.id;
-              return (
-                <button key={c.id} role="radio" aria-checked={on} className={on ? "on" : ""} onClick={() => void translate(original, c.id)}>
-                  {c.label}
-                </button>
-              );
-            })}
-          </span>
+          <LangPicker value={lang} onPick={(t) => void translate(original, t)} />
           {view.kind === "done" && <button className="btn small primary" onClick={copy}>
             <Copy size={13} strokeWidth={2} />
             {copied ? "已复制" : "复制译文"}

@@ -1,10 +1,18 @@
-import type { GlassEngine } from "../engine/engine";
+import type { LensProvider } from "../engine/engine";
 import { clamp, Spring } from "../engine/spring";
 import type { Lens } from "../engine/types";
 import { LensOverlay } from "./lensOverlay";
 import { listen } from "./listen";
 
 const PAD = 2;
+
+/** Where a control's lens is drawn: the main window's WebGL engine, or a LiquidHost. */
+export interface LensHost {
+  readonly overlay: HTMLElement;
+  addLens(p: LensProvider): () => void;
+  /** Draw again soon (the selection was changed from outside). */
+  wake(): void;
+}
 
 /**
  * Segmented control whose white thumb turns into a clear magnifying lens while pressed or
@@ -27,12 +35,15 @@ export class Segmented {
   private off: (() => void)[] = [];
   private n: number;
 
+  /** `live`: the selection follows the lens while dragging (else it changes on release, for
+   * choices that start work, such as the language to translate into). */
   constructor(
-    engine: GlassEngine,
+    private host: LensHost,
     private el: HTMLElement,
     labels: string[],
     private index: number,
     private onChange: (i: number) => void,
+    private live = true,
   ) {
     this.n = labels.length;
     el.classList.add("seg");
@@ -44,7 +55,7 @@ export class Segmented {
       "</div>";
     this.thumb = el.firstElementChild as HTMLDivElement;
     this.items = el.lastElementChild as HTMLDivElement;
-    this.lens = new LensOverlay(this.items, engine.overlay);
+    this.lens = new LensOverlay(this.items, host.overlay);
 
     const on = <K extends keyof HTMLElementEventMap>(t: K, f: (e: HTMLElementEventMap[K]) => void) => this.off.push(listen(el, t, f));
     on("pointerdown", (e) => this.down(e));
@@ -52,17 +63,21 @@ export class Segmented {
     on("pointerup", (e) => this.up(e));
     on("pointercancel", (e) => this.up(e));
     on("keydown", (e) => {
+      this.el.classList.remove("by-pointer");
       if (e.key === "ArrowRight" || e.key === "ArrowDown") this.select(this.index + 1, true);
       else if (e.key === "ArrowLeft" || e.key === "ArrowUp") this.select(this.index - 1, true);
       else return;
       e.preventDefault();
     });
-    this.off.push(engine.addLens(this));
+    this.off.push(host.addLens(this));
   }
 
   /** Set selection from outside (e.g. keyboard shortcut) without firing onChange. */
   setIndex(i: number) {
-    this.index = clamp(i, 0, this.n - 1);
+    i = clamp(i, 0, this.n - 1);
+    if (i === this.index) return;
+    this.index = i;
+    this.host.wake();
   }
 
   destroy() {
@@ -87,6 +102,8 @@ export class Segmented {
   private down(e: PointerEvent) {
     if (e.button > 0) return;
     e.preventDefault();
+    // Focus for the arrow keys, without the keyboard focus ring for a press.
+    this.el.classList.add("by-pointer");
     this.el.setPointerCapture(e.pointerId);
     this.el.focus({ preventScroll: true });
     const sw = this.sw();
@@ -109,7 +126,7 @@ export class Segmented {
     this.x.to(x, 0.1, 0.9);
     // Like the Mac control, the selection follows the lens while dragging.
     const i = clamp(Math.floor((x + sw / 2) / sw), 0, this.n - 1);
-    if (this.moved && i !== this.index) {
+    if (this.live && this.moved && i !== this.index) {
       this.index = i;
       this.onChange(i);
     }

@@ -1,4 +1,5 @@
 import { Camera, EyeOff, Languages, Minimize2 } from "lucide-react";
+import { useEffect } from "react";
 import appIcon from "../assets/app-icon.png";
 import { useAppPrefs } from "../lib/appPrefs";
 import { Glass } from "./Glass";
@@ -25,6 +26,12 @@ export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: ()
     }
     onClose();
   };
+  // Esc closes it, as the other dialogs (unless a shortcut is being recorded in it).
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".kbd.recording") && done();
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
   const features = [
     { icon: <Camera size={17} strokeWidth={2} />, title: "按快捷键截图", text: "框选区域或点选窗口，回车复制；O 识别文字，T 翻译。" },
     { icon: <EyeOff size={17} strokeWidth={2} />, title: "打码与自动识别", text: "拖入图片或 PDF，一键找出手机号、地址、二维码等。" },
@@ -33,7 +40,7 @@ export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: ()
   ];
   return (
     <div className="scrim">
-      <Glass className="dialog welcome" radius={20} frost={0.55} plain={plain} role="dialog" aria-labelledby="welcome-title">
+      <Glass className="dialog welcome" radius={20} frost={0.8} plain={plain} role="dialog" aria-labelledby="welcome-title">
         <header className="welcome-head">
           <img src={appIcon} alt="" width={56} height={56} draggable={false} />
           <span>
