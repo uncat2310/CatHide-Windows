@@ -105,4 +105,6 @@ export const TARGET_CHIPS: { id: TargetLang; label: string }[] = [
   { id: "ja", label: "日" },
   { id: "ko", label: "韩" },
 ];
-export const codeOfTarget = (name?: string): TargetLang => (name === "英语" ? "en" : name === "日语" ? "ja" : name === "韩语" ? "ko" : "zh");
+/** "英语" / "日语" / "韩语" / "简体中文", or already a code ("en"…), as a language code. */
+export const codeOfTarget = (name?: string): TargetLang =>
+  name === "英语" || name === "en" ? "en" : name === "日语" || name === "ja" ? "ja" : name === "韩语" || name === "ko" ? "ko" : "zh";

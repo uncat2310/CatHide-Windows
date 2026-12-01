@@ -88,7 +88,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <Glass className="dialog settings soft-scroll" radius={20} frost={0.55} plain={plain} role="dialog" aria-labelledby="settings-title">
+      <Glass className="dialog settings soft-scroll" radius={20} frost={0.8} plain={plain} role="dialog" aria-labelledby="settings-title">
         <header className="settings-head">
           <h2 id="settings-title">设置</h2>
           {onWelcome && (

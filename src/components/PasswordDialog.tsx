@@ -11,7 +11,7 @@ export function PasswordDialog(p: { name: string; error?: string; onSubmit: (pas
   }, [p.error]);
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && p.onCancel()}>
-      <Glass className="dialog" radius={18} frost={0.4} role="dialog" aria-labelledby="pw-title">
+      <Glass className="dialog" radius={18} frost={0.65} role="dialog" aria-labelledby="pw-title">
         <h2 id="pw-title">“{p.name}”需要密码</h2>
         <p>这个 PDF 设置了打开密码。密码只用于在本机打开文件，不会被保存。</p>
         <form

@@ -114,7 +114,9 @@ export class LensOverlay {
     }
     this.map.setAttribute("width", `${w}`);
     this.map.setAttribute("height", `${h}`);
-    this.shift.setAttribute("scale", (2 * MAX_SHIFT * amt).toFixed(2));
+    // A small lens bends less (the full bend would smear a 13 px label).
+    const size = Math.min(1, Math.max(0.35, h / 80));
+    this.shift.setAttribute("scale", (2 * MAX_SHIFT * amt * size).toFixed(2));
   }
 
   destroy() {
