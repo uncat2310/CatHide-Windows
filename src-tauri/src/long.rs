@@ -64,101 +64,172 @@ unsafe fn grab(area: RECT) -> Vec<u32> {
     out
 }
 
-fn row_hashes(px: &[u32], w: usize) -> Vec<(u64, bool)> {
+/// Bins across a row (the scrollbar side left out).
+const BINS: usize = 24;
+
+/// Each row in short: the brightness of `BINS` stretches across it, and whether it has anything
+/// on it (a plain row matches anywhere, so it says nothing about the shift).
+struct Row {
+    bins: [u32; BINS],
+    busy: bool,
+}
+
+fn rows_of(px: &[u32], w: usize) -> Vec<Row> {
+    // Leave out the edges: the scrollbar (right) moves as the page scrolls.
+    let (x0, x1) = (w * 2 / 100, w - (w * 6 / 100).max(14).min(w / 3));
+    let span = (x1 - x0).max(BINS);
     px.chunks(w)
         .map(|row| {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for &p in row {
-                h = (h ^ (p & 0x00FF_FFFF) as u64).wrapping_mul(0x100000001b3);
+            let mut bins = [0u32; BINS];
+            let (mut lo, mut hi) = (255u32, 0u32);
+            for (i, &p) in row[x0..x1].iter().enumerate() {
+                let l = ((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8;
+                bins[i * BINS / span] += l;
+                lo = lo.min(l);
+                hi = hi.max(l);
             }
-            // A row of one colour matches anywhere: it says nothing about the shift.
-            let plain = row.iter().all(|&p| (p & 0x00FF_FFFF) == (row[0] & 0x00FF_FFFF));
-            (h, plain)
+            Row { bins, busy: hi - lo > 24 }
         })
         .collect()
 }
 
-/// How far `next` moved up from `prev` (rows), when they overlap: the shift at which most of
-/// next's informative top rows equal prev's rows lower down.
-fn shift(prev: &[(u64, bool)], next: &[(u64, bool)]) -> Option<usize> {
+/// Average brightness difference per pixel between two rows.
+fn diff(a: &Row, b: &Row, per_bin: f32) -> f32 {
+    a.bins.iter().zip(&b.bins).map(|(x, y)| x.abs_diff(*y)).sum::<u32>() as f32 / (per_bin * BINS as f32)
+}
+
+/// How far `next` moved up from `prev` (rows): the shift at which most of next's rows with
+/// something on them look like prev's rows lower down (small rendering differences allowed).
+/// `expected`: the last shift, preferred among equally good ones (lists of look-alike rows).
+fn shift(prev: &[Row], next: &[Row], per_bin: f32, expected: Option<usize>) -> Option<usize> {
     let h = prev.len();
     let mut best: Option<(usize, f32)> = None;
-    for dy in 1..h.saturating_sub(8) {
+    for dy in 1..h.saturating_sub(12) {
         let (mut hit, mut seen) = (0usize, 0usize);
         for k in 0..h - dy {
-            if next[k].1 {
+            if !next[k].busy {
                 continue;
             }
             seen += 1;
-            if next[k].0 == prev[k + dy].0 {
+            if diff(&next[k], &prev[k + dy], per_bin) < 3.0 {
                 hit += 1;
             }
         }
-        if seen >= 6 && hit >= 6 {
-            let score = hit as f32 / seen as f32;
-            if score >= 0.6 && best.is_none_or(|b| score > b.1 + 0.02) {
-                best = Some((dy, score));
-            }
+        if seen < 8 || hit < 8 {
+            continue;
+        }
+        let score = hit as f32 / seen as f32;
+        if score < 0.55 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((b, s)) => score > s + 0.03 || ((score - s).abs() <= 0.03 && expected.is_some_and(|e| dy.abs_diff(e) < b.abs_diff(e))),
+        };
+        if better {
+            best = Some((dy, score));
         }
     }
     best.map(|b| b.0)
 }
 
+/// Whether two screens show the same thing (nothing scrolled).
+fn same(a: &[Row], b: &[Row], per_bin: f32) -> bool {
+    let busy: Vec<usize> = (0..a.len()).filter(|&k| a[k].busy || b[k].busy).collect();
+    if busy.is_empty() {
+        return true;
+    }
+    busy.iter().filter(|&&k| diff(&a[k], &b[k], per_bin) < 3.0).count() * 100 >= busy.len() * 97
+}
+
+unsafe fn settle(area: RECT) -> Vec<u32> {
+    // Wait for smooth scrolling to finish: two equal captures in a row.
+    let start = Instant::now();
+    let mut next = grab(area);
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let again = grab(area);
+        let settled = again == next;
+        next = again;
+        if settled || start.elapsed() > Duration::from_millis(1500) {
+            return next;
+        }
+    }
+}
+
 unsafe fn scroll_and_stitch(area: RECT) -> (Vec<u8>, u32, u32) {
     let (w, h) = ((area.right - area.left) as usize, (area.bottom - area.top) as usize);
-    if w < 16 || h < 32 {
+    if w < 32 || h < 48 {
         return (Vec::new(), 0, 0);
     }
+    let x0 = w * 2 / 100;
+    let x1 = w - (w * 6 / 100).max(14).min(w / 3);
+    let per_bin = ((x1 - x0).max(BINS) / BINS) as f32;
     let mut back = POINT::default();
     let _ = GetCursorPos(&mut back);
-    let centre = POINT { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
+    // The pointer near the left edge: less of the page lights up under it than in the middle.
+    let at = POINT { x: area.left + (w as i32 / 12).clamp(6, 60), y: (area.top + area.bottom) / 2 };
     // Let the screenshot overlay go away first.
-    std::thread::sleep(Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = SetCursorPos(at.x, at.y);
+    std::thread::sleep(Duration::from_millis(150));
     let mut prev = grab(area);
     if prev.len() != w * h {
         return (Vec::new(), 0, 0);
     }
+    let mut prev_rows = rows_of(&prev, w);
     let mut result: Vec<u32> = prev.clone();
-    let notches = if h > 700 { 3 } else if h > 360 { 2 } else { 1 };
-    let mut still = 0;
+    // About a third of the area per step: plenty of overlap to match on.
+    let notches = ((h as i32 / 3) / 100).clamp(1, 5);
+    let (mut still, mut lost) = (0, 0);
+    let mut expected: Option<usize> = None;
     while !STOP.load(Ordering::Relaxed) && result.len() / w < MAX_HEIGHT {
         if GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000 != 0 {
             break;
         }
-        let _ = SetCursorPos(centre.x, centre.y);
+        let _ = SetCursorPos(at.x, at.y);
         let wheel = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (-120i32 * notches) as u32, ..Default::default() } },
         };
         SendInput(&[wheel], std::mem::size_of::<INPUT>() as i32);
-        // Wait for the page to settle (smooth scrolling): two equal captures in a row.
-        let start = Instant::now();
-        let mut next = grab(area);
-        loop {
-            std::thread::sleep(Duration::from_millis(90));
-            let again = grab(area);
-            let settled = again == next;
-            next = again;
-            if settled || start.elapsed() > Duration::from_millis(1200) {
-                break;
-            }
-        }
+        let mut next = settle(area);
         if next.len() != w * h {
             break;
         }
-        if next == prev {
-            // Nothing moved: the bottom (or the area doesn't scroll).
+        let mut next_rows = rows_of(&next, w);
+        if same(&prev_rows, &next_rows, per_bin) {
+            // Nothing moved: the bottom (a page still loading gets one more try).
             still += 1;
             if still >= 2 {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(400));
             continue;
         }
         still = 0;
-        let Some(dy) = shift(&row_hashes(&prev, w), &row_hashes(&next, w)) else { break };
+        let mut found = shift(&prev_rows, &next_rows, per_bin, expected);
+        if found.is_none() {
+            // Something was still changing (an image loading, an animation): look again.
+            std::thread::sleep(Duration::from_millis(500));
+            next = settle(area);
+            next_rows = rows_of(&next, w);
+            found = shift(&prev_rows, &next_rows, per_bin, expected);
+        }
+        let Some(dy) = found else {
+            lost += 1;
+            if lost >= 2 {
+                break;
+            }
+            continue;
+        };
+        lost = 0;
+        expected = Some(dy);
         result.extend_from_slice(&next[(h - dy) * w..]);
         prev = next;
+        prev_rows = next_rows;
     }
+    let _ = prev;
     let _ = SetCursorPos(back.x, back.y);
     let rows = result.len() / w;
     let mut rgba = Vec::with_capacity(result.len() * 4);
@@ -292,18 +363,33 @@ mod tests {
         s
     }
 
+    /// Small rendering differences (anti-aliasing): ±3 on each channel.
+    fn noisy(mut s: Vec<u32>, seed: u32) -> Vec<u32> {
+        let mut r = seed;
+        for p in s.iter_mut() {
+            r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+            let d = (r >> 29) as u32; // 0..7
+            let c = |v: u32| (v as i32 + d as i32 - 3).clamp(0, 255) as u32;
+            *p = c(*p >> 16 & 255) << 16 | c(*p >> 8 & 255) << 8 | c(*p & 255);
+        }
+        s
+    }
+
     #[test]
     fn finds_the_scroll() {
         let (w, h) = (120, 500);
         let p = page(3000, w);
+        let per_bin = ((w - w * 2 / 100 - (w * 6 / 100).max(14).min(w / 3)).max(BINS) / BINS) as f32;
         for (step, header) in [(150, 0), (300, 0), (120, 40), (37, 30)] {
             let a = screen(&p, w, 400, h, header);
-            let b = screen(&p, w, 400 + step, h, header);
-            assert_eq!(shift(&row_hashes(&a, w), &row_hashes(&b, w)), Some(step), "step {step} header {header}");
+            let b = noisy(screen(&p, w, 400 + step, h, header), step as u32);
+            assert_eq!(shift(&rows_of(&a, w), &rows_of(&b, w), per_bin, None), Some(step), "step {step} header {header}");
         }
-        // Not moved / unrelated: no shift.
+        // Not moved: the same, even with noise; unrelated: no shift.
         let a = screen(&p, w, 0, h, 0);
+        assert!(same(&rows_of(&a, w), &rows_of(&noisy(a.clone(), 9), w), per_bin));
         let c = screen(&p, w, 2000, h, 0);
-        assert_eq!(shift(&row_hashes(&a, w), &row_hashes(&c, w)), None);
+        assert!(!same(&rows_of(&a, w), &rows_of(&c, w), per_bin));
+        assert_eq!(shift(&rows_of(&a, w), &rows_of(&c, w), per_bin, None), None);
     }
 }

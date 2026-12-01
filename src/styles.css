@@ -851,3 +851,21 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: var(-
 }
 .translate-panel .tp-edit:focus { border-color: var(--accent); }
 .translate-panel footer { gap: 6px; align-items: center; }
+
+/* 长截图 window */
+html.long-page, html.long-page body { background: var(--surface); }
+html.long-page #root { height: 100%; }
+.long { display: flex; flex-direction: column; height: 100%; color: var(--fg); font-size: 13px; }
+.long header { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--fg-08); flex-wrap: wrap; }
+.long header b { font-size: 14px; }
+.long header small { color: var(--fg-65); font-variant-numeric: tabular-nums; }
+.long header .btn { display: inline-flex; align-items: center; gap: 5px; }
+.long-hint { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--fg-65); font-size: 12px; margin-right: 4px; }
+.long-note { margin: 6px 12px 0; color: var(--danger); font-size: 12px; }
+.long-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 28px; }
+.long-stage { position: relative; margin: 0 auto; max-width: 100%; width: fit-content; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18); }
+.long-stage img { display: block; max-width: 100%; height: auto; user-select: none; }
+.long-shade { position: absolute; left: 0; right: 0; background: rgba(0, 0, 0, 0.55); pointer-events: none; }
+.long-trim { position: absolute; left: -12px; right: -12px; height: 18px; cursor: ns-resize; display: flex; align-items: center; touch-action: none; }
+.long-trim span { flex: 1; height: 3px; border-radius: 2px; background: var(--accent); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7); position: relative; }
+.long-trim span::after { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 10px; margin: -5px 0 0 -22px; border-radius: 5px; background: var(--accent); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }
