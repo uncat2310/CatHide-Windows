@@ -148,19 +148,24 @@ struct AddonStatus {
     installed: bool,
     /// Download size in bytes.
     size: u64,
+    /// The optional Korean model, and its size.
+    korean: bool,
+    korean_size: u64,
 }
 
 #[tauri::command]
 fn enhanced_ocr_status(app: AppHandle) -> AddonStatus {
     #[cfg(windows)]
     {
-        let installed = addon_dir(&app).is_some_and(|d| paddle::installed(&d) && !d.join("remove-on-start").exists());
-        AddonStatus { installed, size: paddle::total_size() }
+        let dir = addon_dir(&app);
+        let installed = dir.as_ref().is_some_and(|d| paddle::installed(d) && !d.join("remove-on-start").exists());
+        let korean = installed && dir.as_ref().is_some_and(|d| paddle::korean_installed(d));
+        AddonStatus { installed, size: paddle::total_size(), korean, korean_size: paddle::KOREAN.2 }
     }
     #[cfg(not(windows))]
     {
         let _ = app;
-        AddonStatus { installed: false, size: 0 }
+        AddonStatus { installed: false, size: 0, korean: false, korean_size: 0 }
     }
 }
 
@@ -177,6 +182,21 @@ async fn enhanced_ocr_install(app: AppHandle) -> Result<(), String> {
         tauri::async_runtime::spawn_blocking(move || worker.join().unwrap_or_else(|_| Err("下载线程意外退出".into())))
             .await
             .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("这个平台暂不支持增强识别".into())
+    }
+}
+
+/// Download the add-on's Korean model ("enhanced-progress" as for the add-on).
+#[tauri::command]
+async fn enhanced_korean_install(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let dir = addon_dir(&app).ok_or("找不到应用数据文件夹")?;
+        on_own_thread(move || paddle::install_korean(&dir, |done, total| drop(app.emit("enhanced-progress", [done, total])))).await
     }
     #[cfg(not(windows))]
     {
@@ -601,6 +621,10 @@ fn load_translate_config(app: &AppHandle) -> translate::Config {
 
 #[derive(serde::Serialize)]
 struct TranslateState {
+    #[serde(rename = "aiOcr")]
+    ai_ocr: bool,
+    #[serde(rename = "visionModel")]
+    vision_model: String,
     provider: String,
     #[serde(rename = "baseUrl")]
     base_url: String,
@@ -615,7 +639,7 @@ struct TranslateState {
 #[cfg(windows)]
 fn translate_state() -> TranslateState {
     let c = translate::config();
-    TranslateState { provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
+    TranslateState { ai_ocr: c.ai_ocr, vision_model: c.vision_model, provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
 }
 
 #[tauri::command]
@@ -633,7 +657,8 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
     #[cfg(windows)]
     {
         let target = if ["zh", "en", "ja", "ko"].contains(&target.as_str()) { target } else { "zh".into() };
-        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking };
+        let now = translate::config();
+        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking, ai_ocr: now.ai_ocr, vision_model: now.vision_model };
         if let Some(key) = key {
             translate::save_key(key.trim())?;
         }
@@ -649,6 +674,28 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
     #[cfg(not(windows))]
     {
         let _ = (app, provider, base_url, model, target, thinking, key);
+        Err("这个平台暂不支持翻译".into())
+    }
+}
+
+/// AI 识别 on or off, and its vision model ("" = the translation model).
+#[tauri::command]
+fn set_ai_ocr(app: AppHandle, on: bool, vision_model: String) -> Result<TranslateState, String> {
+    #[cfg(windows)]
+    {
+        let c = translate::Config { ai_ocr: on, vision_model: vision_model.trim().into(), ..translate::config() };
+        if let Some(f) = translate_file(&app) {
+            if let Some(d) = f.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(f, serde_json::to_vec(&c).unwrap_or_default());
+        }
+        translate::set_config(c);
+        Ok(translate_state())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, on, vision_model);
         Err("这个平台暂不支持翻译".into())
     }
 }
@@ -695,13 +742,13 @@ async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> 
         let mut bgra = rgba.clone();
         bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
         let r = on_own_thread(move || {
-            let text = detect::read_text(&bgra, w, h, translate::addon().as_deref());
+            let (text, who) = translate::read_picture(&bgra, w, h)?;
             if text.trim().is_empty() {
                 return Err("图里没有识别到文字".to_string());
             }
             if only_text {
                 let text = text.trim().to_string();
-                return Ok(translate::Translated { original: text.clone(), text, target: "", provider: "Windows 文字识别（本机）".into() });
+                return Ok(translate::Translated { original: text.clone(), text, target: "", provider: who });
             }
             // The page shows the translation as it streams in ("translate-partial").
             translate::translate_streaming(&text, &|so_far| drop(window.emit("translate-partial", serde_json::json!({ "original": text.trim(), "text": so_far }))))
@@ -868,7 +915,7 @@ fn exr_to_png(path: &Path) -> Result<Vec<u8>, String> {
     encode_png(size.width() as u32, size.height() as u32, &pixels.rgba)
 }
 
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, width, height);
     enc.set_color(png::ColorType::Rgba);
@@ -1305,7 +1352,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, ocr_languages, install_ocr_language])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_korean_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, ocr_languages, install_ocr_language, set_ai_ocr])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

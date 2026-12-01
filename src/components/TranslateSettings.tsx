@@ -10,7 +10,7 @@ const TARGETS: { id: TargetLang; label: string }[] = [
   { id: "ko", label: "韩文" },
 ];
 
-type Draft = Omit<TranslateConfig, "hasKey">;
+type Draft = Omit<TranslateConfig, "hasKey" | "aiOcr" | "visionModel">;
 
 /** Settings → 翻译: target language, bilibili's free Index-Translate or any OpenAI-compatible service. */
 export function TranslateSettings() {
@@ -21,6 +21,8 @@ export function TranslateSettings() {
   const [models, setModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [openModels, setOpenModels] = useState(0);
+  const [visionModel, setVisionModel] = useState("");
+  useEffect(() => setVisionModel(t.cfg?.visionModel ?? ""), [t.cfg?.visionModel]);
   useEffect(() => {
     if (t.cfg && !dirty) setDraft({ provider: t.cfg.provider, baseUrl: t.cfg.baseUrl, model: t.cfg.model, target: t.cfg.target, thinking: t.cfg.thinking });
   }, [t.cfg, dirty]);
@@ -175,6 +177,35 @@ export function TranslateSettings() {
               </span>
               <input type="checkbox" role="switch" checked={draft.thinking} onChange={(e) => apply({ thinking: e.target.checked })} />
             </label>
+            <label className="tr-switch">
+              <span>
+                用 AI 识别图片里的文字
+                <Help>
+                  识别文字和截图翻译时，把图片本身发给上面的服务，让能看图的模型来读，手写、艺术字、韩文等更准，但图片会离开电脑。需要支持看图的模型，例如 qwen-vl-max、glm-4v、doubao-vision；DeepSeek 不能看图。原位翻译仍在本机找文字位置。
+                </Help>
+              </span>
+              <input type="checkbox" role="switch" checked={!!saved.aiOcr} onChange={(e) => void t.setAiOcr(e.target.checked, visionModel)} />
+            </label>
+            {saved.aiOcr && (
+              <div className="tr-row">
+                <span>看图模型</span>
+                <span className="tr-model">
+                  <Combo
+                    editable
+                    ariaLabel="看图模型"
+                    value={visionModel}
+                    options={models}
+                    onChange={(m) => setVisionModel(m)}
+                    placeholder={draft.model ? `留空用 ${draft.model}` : "例如 qwen-vl-max"}
+                    emptyHint="先点上面的「获取模型」"
+                  />
+                  <button className="btn small" disabled={visionModel.trim() === (saved.visionModel ?? "")} onClick={() => void t.setAiOcr(true, visionModel)}>
+                    保存
+                  </button>
+                </span>
+              </div>
+            )}
+            {saved.aiOcr && <small className="warn">开启后，识别文字和截图翻译会把图片上传到 {draft.baseUrl || "你填的接口"}。</small>}
             <div className="addon">
               <small>
                 API Key 存在系统凭据里
