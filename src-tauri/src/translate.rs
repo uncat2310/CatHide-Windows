@@ -256,6 +256,11 @@ pub struct Paragraph {
     /// How many rows it was printed on, and their height (for sizing the translation).
     pub rows: usize,
     pub row_h: f32,
+    /// Where each of its rows (or columns) is: the translation goes row for row where it can,
+    /// and the text there is erased.
+    pub lines: Vec<crate::detect::Rect>,
+    /// Written top to bottom (its `lines` are columns).
+    pub vertical: bool,
 }
 
 /// The paragraphs of `text_of`, in reading order, with where each one is.
@@ -295,10 +300,11 @@ fn vertical_paragraphs(columns: &[&crate::detect::Line]) -> Vec<Paragraph> {
                 let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
                 p.rect = Rect { x: x0, y: y0, w: (o.x + o.w).max(r.x + r.w) - x0, h: (o.y + o.h).max(r.y + r.h) - y0 };
                 p.rows += 1;
+                p.lines.push(r);
             }
             // For sizing a translation written across, a vertical column counts as rows of its width.
             // (at least two, so the translation wraps inside the column's width).
-            _ => out.push(Paragraph { rect: r, text: t, rows: 2, row_h: r.w }),
+            _ => out.push(Paragraph { rect: r, text: t, rows: 2, row_h: r.w, lines: vec![r], vertical: true }),
         }
     }
     out
@@ -317,19 +323,34 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
         let mut out: Vec<(Rect, String)> = Vec::new();
         let mut s = String::new();
         let (mut x0, mut x1) = (f32::MAX, f32::MIN);
-        let mut prev: Option<&Word> = None;
+        let mut prev: Option<Word> = None;
         let mut edge = f32::MIN;
         let rr = row.rect;
         for (seg_i, (_, words)) in row.segs.iter().enumerate() {
             for (i, w) in words.iter().enumerate() {
+                // An icon read as a symbol (□ ☆ ▶) is not text: left out (not translated, not
+                // erased); one stuck to the front of a word ("☆1") is cut off it.
+                let lead = w.text.chars().take_while(|&c| icon_like(c)).count();
+                if lead == w.text.chars().count() {
+                    continue;
+                }
+                let w = if lead > 0 {
+                    let n = w.text.chars().count() as f32;
+                    let dx = w.rect.w * lead as f32 / n;
+                    Word { text: w.text.chars().skip(lead).collect(), rect: Rect { x: w.rect.x + dx, w: w.rect.w - dx, ..w.rect }, ..w.clone() }
+                } else {
+                    w.clone()
+                };
                 let centre = w.rect.x + w.rect.w / 2.0;
                 // Read twice where two pieces overlap: keep the first reading.
                 if centre < edge {
                     continue;
                 }
-                if let Some(p) = prev {
+                if let Some(p) = prev.as_ref() {
+                    // Much wider than a space (about a third of the height): items laid out
+                    // apart (a menu bar's File Edit View, tabs, cells).
                     let apart = w.rect.x - (p.rect.x + p.rect.w);
-                    if apart > 1.3 * p.rect.h.max(w.rect.h).max(rr.h * 0.6) && !s.trim().is_empty() {
+                    if apart > 1.0 * p.rect.h.max(w.rect.h).max(rr.h * 0.6) && !s.trim().is_empty() {
                         out.push((Rect { x: x0, y: rr.y, w: x1 - x0, h: rr.h }, std::mem::take(&mut s)));
                         (x0, x1) = (f32::MAX, f32::MIN);
                     }
@@ -345,13 +366,13 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 if after_mark && !s.ends_with(' ') {
                     s.push(' ');
                 }
-                let gap = prev.map(|p| w.rect.x - (p.rect.x + p.rect.w)).unwrap_or(0.0);
-                let height = prev.map(|p| p.rect.h.max(w.rect.h)).unwrap_or(w.rect.h);
+                let gap = prev.as_ref().map(|p| w.rect.x - (p.rect.x + p.rect.w)).unwrap_or(0.0);
+                let height = prev.as_ref().map(|p| p.rect.h.max(w.rect.h)).unwrap_or(w.rect.h);
                 let space = match w.space_before {
                     // Within a piece PaddleOCR knows; across pieces, look at the gap.
                     Some(known) if !(i == 0 && seg_i > 0) => known,
                     _ if s.is_empty() => false,
-                    _ => latin && !(prev.is_some_and(|p| digits(&p.text)) && digits(&w.text) && gap < height * 0.42) && (w.space_before.is_none() || gap > height * 0.25),
+                    _ => latin && !(prev.as_ref().is_some_and(|p| digits(&p.text)) && digits(&w.text) && gap < height * 0.42) && (w.space_before.is_none() || gap > height * 0.25),
                 };
                 if space && !s.is_empty() && !s.ends_with(' ') {
                     s.push(' ');
@@ -423,14 +444,30 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                     let o = para.rect;
                     let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
                     para.rect = Rect { x: x0, y: y0, w: (o.x + o.w).max(r.x + r.w) - x0, h: (o.y + o.h).max(r.y + r.h) - y0 };
-                    para.row_h = (para.row_h * para.rows as f32 + r.h) / (para.rows + 1) as f32;
+                    para.row_h = (para.row_h * para.rows as f32 + type_height(r.h, t)) / (para.rows + 1) as f32;
                     para.rows += 1;
+                    para.lines.push(*r);
                 }
-                _ => out.push(Paragraph { rect: *r, text: t.clone(), rows: 1, row_h: r.h }),
+                _ => out.push(Paragraph { rect: *r, text: t.clone(), rows: 1, row_h: type_height(r.h, t), lines: vec![*r], vertical: false }),
             }
         }
     }
     out
+}
+
+/// The height a row of text takes with its descenders: a Latin row without any (g j p q y) is
+/// read in a shorter box than one with them, though in the same type ("Overview" and "Pull
+/// requests" side by side); its translation should be the same size, so it counts as taller.
+fn type_height(box_h: f32, text: &str) -> f32 {
+    let latin = text.chars().any(|c| c.is_ascii_alphabetic()) && !text.chars().any(is_cjk);
+    let descends = text.chars().any(|c| "gjpqyQ()[]{}|/,;".contains(c));
+    if latin && !descends { box_h * 1.2 } else { box_h }
+}
+
+/// Symbols an icon is read as: geometric shapes, stars, check boxes and marks, icon-font glyphs
+/// (arrows stay: "A → B" is text).
+fn icon_like(c: char) -> bool {
+    matches!(c as u32, 0x25A0..=0x25FF | 0x2605 | 0x2606 | 0x2610..=0x2612 | 0x2713..=0x2718 | 0x2B1B..=0x2B1C | 0x2B24 | 0xF000..=0xF8FF)
 }
 
 /// About how wide the first word of a row is (its share of the row's characters): one character
@@ -531,7 +568,7 @@ fn read_by_ai(bgra: &[u8], width: u32, height: u32, base_url: &str, model: &str)
     Ok(t.trim().to_string())
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {

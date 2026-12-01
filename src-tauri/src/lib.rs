@@ -3,6 +3,7 @@ use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub mod detect;
+mod erase;
 #[cfg(windows)]
 mod paddle;
 mod pdf;
@@ -785,7 +786,11 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
                 .iter()
                 .map(|p| {
                     let (bg, fg, busy) = translate::colours_of(&rgba, w, h, &p.rect, p.row_h);
-                    serde_json::json!({ "x": p.rect.x, "y": p.rect.y, "w": p.rect.w, "h": p.rect.h, "rows": p.rows, "rowH": p.row_h, "text": p.text, "bg": bg, "fg": fg, "busy": busy })
+                    // The picture there with the text taken out, and how the text looked.
+                    let look = erase::look(&rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
+                    let patch = look.patch.as_ref().and_then(|pt| encode_png(pt.w as u32, pt.h as u32, &pt.rgba).ok().map(|png| serde_json::json!({ "x": pt.x, "y": pt.y, "w": pt.w, "h": pt.h, "png": translate::base64(&png) })));
+                    let lines: Vec<[f32; 4]> = if p.vertical { Vec::new() } else { p.lines.iter().map(|l| [l.x, l.y, l.w, l.h]).collect() };
+                    serde_json::json!({ "x": p.rect.x, "y": p.rect.y, "w": p.rect.w, "h": p.rect.h, "rows": p.rows, "rowH": p.row_h, "text": p.text, "bg": look.bg, "fg": look.fg, "busy": busy, "lines": lines, "bold": look.bold, "align": look.align.name(), "patch": patch })
                 })
                 .collect();
             let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
@@ -1694,6 +1699,27 @@ fn native_glass_test(what: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Test instances only (CATHIDE_TEST_NO_KEY): 原位翻译 of a picture (RGBA body, x-width,
+/// x-height) as the screenshot overlay draws it, returned as a PNG; nothing is shown.
+#[tauri::command]
+async fn inplace_preview_test(request: Request<'_>) -> Result<Response, String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
+        return Err("只在测试时可用".into());
+    }
+    let (w, h) = (header_u32(&request, "x-width")?, header_u32(&request, "x-height")?);
+    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片尺寸和数据不符".into());
+    }
+    #[cfg(windows)]
+    {
+        let rgba = rgba.clone();
+        on_own_thread(move || snip::inplace_preview(&rgba, w, h, None)).await.map(Response::new)
+    }
+    #[cfg(not(windows))]
+    Err("这个平台暂不支持".into())
+}
+
 /// Test instances only (CATHIDE_TEST_NO_KEY): the real 划词翻译 popup with `text`, as the hotkey
 /// would show it (without reading anything from other programs).
 #[tauri::command]
@@ -1715,6 +1741,8 @@ fn set_ui_theme(app: AppHandle, theme: String) {
     {
         let theme = if theme == "light" || theme == "dark" { theme.as_str() } else { "system" };
         glass::set_theme(theme);
+        // The 划词 popup and the 长截图 window follow at once.
+        let _ = app.emit("ui-theme", theme);
         // Remembered for starts in the tray, before any page has said (written only when it changes).
         save_data(app.path().app_local_data_dir().ok().map(|d| d.join("theme.txt")), theme.as_bytes());
     }
@@ -1735,14 +1763,19 @@ fn open_link(url: String) -> Result<(), String> {
     Err("这个平台暂不支持".into())
 }
 
-/// Win 11's rounded corners for the frameless popup.
+/// Win 11's rounded corners for the frameless popup, without the system's 1 px border (the page
+/// draws the glass's own light rim instead).
 #[cfg(windows)]
 fn round_corners(w: &tauri::WebviewWindow) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
     if let Ok(hwnd) = w.hwnd() {
+        let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
         let pref = DWMWCP_ROUND;
+        // DWMWA_COLOR_NONE: no border.
+        let none: u32 = 0xFFFF_FFFE;
         unsafe {
-            let _ = DwmSetWindowAttribute(windows::Win32::Foundation::HWND(hwnd.0), DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
         }
     }
 }
@@ -1869,7 +1902,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

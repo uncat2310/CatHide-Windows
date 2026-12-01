@@ -12,8 +12,16 @@ pub struct Block {
     pub row_h: f32,
     pub bg: [u8; 3],
     pub fg: [u8; 3],
-    /// Not one flat background colour: a frosted card instead of a solid one.
+    /// Not one flat background colour: a frosted card instead of a solid one (only without a
+    /// patch).
     pub busy: bool,
+    /// Its rows, [x, y, w, h] (none for vertical text): the translation goes row for row there.
+    pub lines: Vec<[f32; 4]>,
+    /// The original was bold / centred: the translation is too.
+    pub bold: bool,
+    pub center: bool,
+    /// The picture there with the text taken out, drawn instead of a card.
+    pub patch: Option<crate::erase::Patch>,
 }
 
 /// Where and how a translation is drawn.
@@ -26,9 +34,30 @@ pub struct Fit {
     pub size: f32,
     pub line_h: f32,
     pub lines: Vec<String>,
-    /// From the card's top to the first line.
-    pub top: f32,
-    pub pad_x: f32,
+    /// Each line on one of the original's rows (else evenly in the card).
+    pub rows: bool,
+    /// Where each line starts, and its middle.
+    pub line_x: Vec<f32>,
+    pub line_y: Vec<f32>,
+}
+
+/// `measure(text, size, bold)`: the width of `text` at font size `size` (pixels).
+pub type Measure<'a> = &'a dyn Fn(&str, f32, bool) -> f32;
+
+/// Where each line goes at the fit's size: on the original's rows, or evenly in the card; left,
+/// or centred as the original was.
+fn place(b: &Block, mut f: Fit, measure: Measure) -> Fit {
+    let widths: Vec<f32> = f.lines.iter().map(|l| measure(l, f.size, b.bold)).collect();
+    if f.rows && b.lines.len() >= f.lines.len() {
+        f.line_x = (0..f.lines.len()).map(|k| if b.center { b.x + (b.w - widths[k]) / 2.0 } else { b.lines[k][0] }).collect();
+        f.line_y = (0..f.lines.len()).map(|k| b.lines[k][1] + b.lines[k][3] / 2.0).collect();
+    } else {
+        let pad = (b.row_h * 0.3).max(2.0);
+        let top = (f.h - f.lines.len() as f32 * f.line_h) / 2.0;
+        f.line_x = (0..f.lines.len()).map(|k| if b.center { f.x + (f.w - widths[k]) / 2.0 } else { f.x + pad }).collect();
+        f.line_y = (0..f.lines.len()).map(|k| f.y + top + (k as f32 + 0.5) * f.line_h).collect();
+    }
+    f
 }
 
 const LINE: f32 = 1.22;
@@ -85,25 +114,60 @@ fn wrap(width: &dyn Fn(&str) -> f32, text: &str, max_w: f32, break_words: bool) 
     lines
 }
 
-/// `measure(text, size)`: the width of `text` at font size `size` (pixels).
-pub fn fit_block(b: &Block, text: &str, right: f32, measure: &dyn Fn(&str, f32) -> f32) -> Fit {
+/// Where and how big `text` goes in the paragraph's place: row for row on the original's rows
+/// where it fits (as src/lib/inplace.ts), else evenly in the box, growing right or down.
+pub fn fit_block(b: &Block, text: &str, right: f32, measure: Measure) -> Fit {
+    let text = text.trim();
     let pad_x = (b.row_h * 0.3).max(2.0);
     let pad_y = (b.row_h * 0.1).max(1.0);
     let (bx, mut by, mut bw, mut bh) = (b.x - pad_x, b.y - pad_y, b.w + 2.0 * pad_x, b.h + 2.0 * pad_y);
     let room = b.w.max(right - b.x - pad_x);
     let max = (b.row_h * 0.8).min(bh / LINE).max(6.0);
     let min = (b.row_h * 0.55).max(7.0);
+    if b.lines.len() == b.rows && b.rows > 0 {
+        let max_w = if b.center { b.w } else { b.lines.iter().map(|r| b.x + b.w - r[0]).fold(f32::MAX, f32::min) + b.row_h * 0.15 };
+        let mut size = max.min(b.row_h * 0.8);
+        while size >= min {
+            let s = size;
+            let width = |t: &str| measure(t, s, b.bold);
+            let lines = wrap(&width, text, max_w, false);
+            let widest = lines.iter().map(|l| width(l)).fold(0.0, f32::max);
+            if lines.len() <= b.lines.len() && widest <= max_w + 0.5 {
+                let fit = Fit { x: bx, y: by, w: bw, h: bh, size, line_h: size * LINE, lines, rows: true, line_x: Vec::new(), line_y: Vec::new() };
+                return place(b, fit, measure);
+            }
+            size *= 0.94;
+        }
+    }
     let mut size = max;
     let mut lines;
     loop {
         let s = size;
-        let width = |t: &str| measure(t, s);
+        let width = |t: &str| measure(t, s, b.bold);
         lines = wrap(&width, text, b.w, false);
         let widest = lines.iter().map(|l| width(l)).fold(0.0, f32::max);
         if lines.len() as f32 * size * LINE <= bh + 0.5 && widest <= b.w + 0.5 {
             break;
         }
         if size <= min {
+            // One row that is longer translated: first on one line, using the room to its right.
+            if b.rows == 1 {
+                let mut s = max.min(b.row_h * 0.7);
+                let mut one = None;
+                while s >= min {
+                    if measure(text, s, b.bold) <= room {
+                        one = Some(s);
+                        break;
+                    }
+                    s *= 0.95;
+                }
+                if let Some(s) = one {
+                    size = s;
+                    lines = vec![text.to_string()];
+                    bw = bw.max(measure(text, s, b.bold) + 2.0 * pad_x);
+                    break;
+                }
+            }
             let sentence = (b.rows == 1 && b.w > b.row_h * 6.0).then(|| two_lines(b, text, measure)).flatten();
             if let Some((s, l)) = sentence {
                 size = s;
@@ -115,15 +179,15 @@ pub fn fit_block(b: &Block, text: &str, right: f32, measure: &dyn Fn(&str, f32) 
                 }
             } else if b.rows == 1 {
                 size = min.max((b.row_h * 0.7).min(max));
-                let need = measure(text, size);
+                let need = measure(text, size, b.bold);
                 if need > room {
                     size = (size * room / need).max(6.0);
                 }
                 lines = vec![text.to_string()];
-                bw = bw.max(measure(text, size).min(room) + 2.0 * pad_x);
+                bw = bw.max(measure(text, size, b.bold).min(room) + 2.0 * pad_x);
             } else {
                 let s = size;
-                let width = |t: &str| measure(t, s);
+                let width = |t: &str| measure(t, s, b.bold);
                 let word = tokens(text).iter().map(|t| width(t)).fold(0.0, f32::max);
                 let inner = room.min(b.w.max(word));
                 lines = wrap(&width, text, inner, true);
@@ -135,14 +199,14 @@ pub fn fit_block(b: &Block, text: &str, right: f32, measure: &dyn Fn(&str, f32) 
     }
     let line_h = size * LINE;
     let h = bh.max(lines.len() as f32 * line_h + pad_y);
-    Fit { x: bx, y: by, w: bw, h, size, line_h, top: (h - lines.len() as f32 * line_h) / 2.0, lines, pad_x }
+    place(b, Fit { x: bx, y: by, w: bw, h, size, line_h, lines, rows: false, line_x: Vec::new(), line_y: Vec::new() }, measure)
 }
 
-fn two_lines(b: &Block, text: &str, measure: &dyn Fn(&str, f32) -> f32) -> Option<(f32, Vec<String>)> {
+fn two_lines(b: &Block, text: &str, measure: Measure) -> Option<(f32, Vec<String>)> {
     let mut size = b.row_h * 0.62;
     while size >= (b.row_h * 0.42).max(7.0) {
         let s = size;
-        let width = |t: &str| measure(t, s);
+        let width = |t: &str| measure(t, s, b.bold);
         let lines = wrap(&width, text, b.w, false);
         let wide = lines.iter().map(|l| width(l)).fold(0.0, f32::max);
         if lines.len() <= 2 && wide <= b.w + 0.5 && lines.len() as f32 * size * LINE <= b.h * 1.7 {
@@ -170,32 +234,41 @@ fn right_of(blocks: &[Block], i: usize, width: f32) -> f32 {
     right
 }
 
-pub fn fit_all(blocks: &[Block], translated: &[Option<String>], width: f32, measure: &dyn Fn(&str, f32) -> f32) -> Vec<Option<Fit>> {
+pub fn fit_all(blocks: &[Block], translated: &[Option<String>], width: f32, measure: Measure) -> Vec<Option<Fit>> {
+    let rights: Vec<f32> = (0..blocks.len()).map(|i| right_of(blocks, i, width)).collect();
     let fits: Vec<Option<Fit>> = blocks
         .iter()
         .enumerate()
-        .map(|(i, b)| translated.get(i).cloned().flatten().map(|t| fit_block(b, &t, right_of(blocks, i, width), measure)))
+        .map(|(i, b)| translated.get(i).cloned().flatten().map(|t| fit_block(b, &t, rights[i], measure)))
         .collect();
-    // Text that was the same size in the picture is the same size translated.
+    // Text that was the same size in the picture is the same size translated (as evenSizes in
+    // src/lib/inplace.ts): the median of its group, larger only where it still fits.
     let sizes: Vec<Option<f32>> = fits.iter().map(|f| f.as_ref().map(|f| f.size)).collect();
     fits.into_iter()
         .enumerate()
         .map(|(i, f)| {
-            let mut f = f?;
-            let h = blocks[i].row_h;
-            // No larger than the median of its group (a long sentence squeezed small doesn't drag
-            // the others down).
+            let f = f?;
+            let b = &blocks[i];
+            let h = b.row_h;
             let mut group: Vec<f32> = sizes
                 .iter()
                 .enumerate()
-                .filter_map(|(j, s)| s.filter(|_| (blocks[j].row_h - h).abs() <= 0.12 * blocks[j].row_h.max(h)))
+                .filter_map(|(j, s)| s.filter(|_| blocks[j].bold == b.bold && (blocks[j].row_h - h).abs() <= 0.15 * blocks[j].row_h.max(h)))
                 .collect();
             group.sort_by(f32::total_cmp);
-            let cap = f.size.min(group.get(group.len().saturating_sub(1) / 2).copied().unwrap_or(f.size));
-            if cap < f.size - 0.25 {
-                f.size = cap;
-                f.line_h = cap * LINE;
-                f.top = (f.h - f.lines.len() as f32 * f.line_h) / 2.0;
+            let median = group.get(group.len() / 2).copied().unwrap_or(f.size);
+            if median < f.size - 0.25 {
+                return Some(place(b, Fit { size: median, line_h: median * LINE, ..f }, measure));
+            }
+            if median > f.size + 0.25 && f.rows && median <= b.row_h * 1.05 {
+                let limit = if b.center { b.x + b.w } else { (b.x + b.w).max(rights[i]) };
+                let fits_there = f.lines.iter().enumerate().all(|(k, l)| {
+                    let w = measure(l, median, b.bold);
+                    if b.center { w <= b.w } else { f.line_x[k] + w <= limit }
+                });
+                if fits_there {
+                    return Some(place(b, Fit { size: median, line_h: median * LINE, ..f }, measure));
+                }
             }
             Some(f)
         })

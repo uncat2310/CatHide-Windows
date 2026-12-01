@@ -778,14 +778,15 @@ fn face_now(picked: Option<&str>) -> &'static str {
     }
 }
 
-unsafe fn face_font(size: f32, face: &str) -> HFONT {
+unsafe fn face_font(size: f32, face: &str, bold: bool) -> HFONT {
     let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
-    CreateFontW(-(size.round().max(1.0) as i32), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, PCWSTR(name.as_ptr()))
+    CreateFontW(-(size.round().max(1.0) as i32), 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, PCWSTR(name.as_ptr()))
 }
 
-/// Paints the translations: all the cards, then all the text (a card never hides a neighbour's
-/// words). (`ox`, `oy`): where the picture's (0, 0) is on `dc`; `origin`: the selection's top-left
-/// on the screen copy, for frosted cards cut from `blur`.
+/// Paints the translations: all the backgrounds (the picture with the text erased, or a card),
+/// then all the text (a background never hides a neighbour's words). (`ox`, `oy`): where the
+/// picture's (0, 0) is on `dc`; `origin`: the selection's top-left on the screen copy, for
+/// frosted cards cut from `blur`.
 unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, blur: Option<&Surface>, origin: (i32, i32)) {
     let items: Vec<(&crate::inplace::Fit, &crate::inplace::Block)> = ip.fits.iter().zip(&ip.blocks).filter_map(|(f, b)| f.as_ref().map(|f| (f, b))).collect();
     if items.is_empty() {
@@ -797,9 +798,20 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
         right: ox + (f.x + f.w).round() as i32,
         bottom: oy + (f.y + f.h).round() as i32,
     };
+    for (_, b) in &items {
+        if let Some(p) = &b.patch {
+            // RGBA → the DIB's BGRA, top row first.
+            let bgra: Vec<u8> = p.rgba.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: p.w, biHeight: -p.h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+                ..Default::default()
+            };
+            let _ = SetDIBitsToDevice(dc, ox + p.x, oy + p.y, p.w as u32, p.h as u32, 0, 0, 0, p.h as u32, bgra.as_ptr() as *const _, &info, DIB_RGB_COLORS);
+        }
+    }
     if let Some(blur) = blur {
         for (f, b) in &items {
-            if b.busy {
+            if b.busy && b.patch.is_none() {
                 let r = card(f);
                 let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(blur.dc), origin.0 + r.left - ox, origin.1 + r.top - oy, SRCCOPY);
             }
@@ -808,6 +820,9 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
     {
         let g = Gfx::new(dc);
         for (f, b) in &items {
+            if b.patch.is_some() {
+                continue;
+            }
             let [r0, g0, b0] = b.bg;
             let alpha: u32 = if b.busy { 0xB8 } else { 0xFF };
             let argb = alpha << 24 | (r0 as u32) << 16 | (g0 as u32) << 8 | b0 as u32;
@@ -817,14 +832,14 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
     }
     SetBkMode(dc, TRANSPARENT);
     for (f, b) in &items {
-        let font = face_font(f.size, face);
+        let font = face_font(f.size, face, b.bold);
         let old = SelectObject(dc, font.into());
         let mut tm = TEXTMETRICW::default();
         let _ = GetTextMetricsW(dc, &mut tm);
         SetTextColor(dc, rgb(b.fg[0], b.fg[1], b.fg[2]));
         for (k, line) in f.lines.iter().enumerate() {
-            let y = oy as f32 + f.y + f.top + k as f32 * f.line_h + (f.line_h - tm.tmHeight as f32) / 2.0;
-            let _ = TextOutW(dc, ox + (f.x + f.pad_x).round() as i32, y.round() as i32, &wide(line));
+            let y = oy as f32 + f.line_y[k] - tm.tmHeight as f32 / 2.0;
+            let _ = TextOutW(dc, ox + f.line_x[k].round() as i32, y.round() as i32, &wide(line));
         }
         SelectObject(dc, old);
         let _ = DeleteObject(font.into());
@@ -851,6 +866,70 @@ unsafe fn set_clipboard_text(hwnd: HWND, text: &str) {
         }
     }
     let _ = CloseClipboard();
+}
+
+/// The paragraphs of a picture as 原位翻译 draws them: where, how big, the picture there with
+/// the text taken out, and how the text looked (colours, bold, centred).
+fn blocks_of(rgba: &[u8], w: u32, h: u32, paras: &[crate::translate::Paragraph]) -> Vec<crate::inplace::Block> {
+    paras
+        .iter()
+        .map(|p| {
+            let (bg, fg, busy) = crate::translate::colours_of(rgba, w, h, &p.rect, p.row_h);
+            let look = crate::erase::look(rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
+            let lines = if p.vertical { Vec::new() } else { p.lines.iter().map(|l| [l.x, l.y, l.w, l.h]).collect() };
+            crate::inplace::Block { x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, rows: p.rows, row_h: p.row_h, bg: look.bg, fg: look.fg, busy, lines, bold: look.bold, center: look.align == crate::erase::Align::Center, patch: look.patch }
+        })
+        .collect()
+}
+
+/// Lays out translations, measuring with `face` (regular and bold) on `dc`.
+fn fits_for(dc: HDC, face: &str, blocks: &[crate::inplace::Block], translated: &[Option<String>], width: f32) -> Vec<Option<crate::inplace::Fit>> {
+    // Width at 100 px, scaled: text width grows in step with the font size.
+    let cache = RefCell::new(std::collections::HashMap::<(String, bool), f32>::new());
+    let fonts = unsafe { [face_font(100.0, face, false), face_font(100.0, face, true)] };
+    let measure = |t: &str, size: f32, bold: bool| -> f32 {
+        let w100 = *cache.borrow_mut().entry((t.to_string(), bold)).or_insert_with(|| unsafe {
+            let old = SelectObject(dc, fonts[bold as usize].into());
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &wide(t), &mut sz);
+            SelectObject(dc, old);
+            sz.cx as f32
+        });
+        w100 * size / 100.0
+    };
+    let fits = crate::inplace::fit_all(blocks, translated, width, &measure);
+    unsafe {
+        for f in fonts {
+            let _ = DeleteObject(f.into());
+        }
+    }
+    fits
+}
+
+/// Test builds: 原位翻译 of a picture as the screenshot overlay would draw it (reading, erasing,
+/// translating, laying out and painting with GDI), as a PNG. Nothing is shown.
+pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut bgra = rgba.to_vec();
+    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+    let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
+    let paras = crate::translate::paragraphs_of(&lines);
+    if paras.is_empty() {
+        return Err("没有识别到文字".into());
+    }
+    let blocks = blocks_of(rgba, w, h, &paras);
+    let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
+    let (translated, name, _) = crate::translate::translate_paragraphs(&texts, target, &|_| {})?;
+    unsafe {
+        let mut surface = Surface::new(w as i32, h as i32).ok_or("内存不足")?;
+        surface.pixels_mut().copy_from_slice(&bgra);
+        let face = face_for(name);
+        let fits = fits_for(surface.dc, face, &blocks, &translated, w as f32);
+        let shot = InPlaceShot { sel: RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, status: InPlaceStatus::Done { target: name }, blocks, translated, fits };
+        draw_inplace(surface.dc, 0, 0, &shot, face, None, (0, 0));
+        let _ = GdiFlush();
+        let out: Vec<u8> = surface.pixels().chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        crate::encode_png(w, h, &out)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1700,14 +1779,7 @@ impl Overlay {
             if paras.is_empty() {
                 return post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
             }
-            let blocks: Vec<crate::inplace::Block> = paras
-                .iter()
-                .map(|p| {
-                    let (bg, fg, busy) = crate::translate::colours_of(&shot.rgba, w, h, &p.rect, p.row_h);
-                    crate::inplace::Block { x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, rows: p.rows, row_h: p.row_h, bg, fg, busy }
-                })
-                .collect();
-            post(InPlaceMsg::Blocks(blocks));
+            post(InPlaceMsg::Blocks(blocks_of(&shot.rgba, w, h, &paras)));
             let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
             let r = crate::translate::translate_paragraphs(&texts, target, &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
             post(InPlaceMsg::Done(r.map(|(done, target, _)| (done, target))));
@@ -1745,23 +1817,7 @@ impl Overlay {
         let dc = self.back.dc;
         let Some(ip) = self.inplace.as_mut() else { return };
         let width = (ip.sel.right - ip.sel.left) as f32;
-        // Width at 100 px, scaled: text width grows in step with the font size.
-        let cache = RefCell::new(std::collections::HashMap::<String, f32>::new());
-        let font = unsafe { face_font(100.0, face) };
-        let measure = |t: &str, size: f32| -> f32 {
-            let w100 = *cache.borrow_mut().entry(t.to_string()).or_insert_with(|| unsafe {
-                let old = SelectObject(dc, font.into());
-                let mut sz = SIZE::default();
-                let _ = GetTextExtentPoint32W(dc, &wide(t), &mut sz);
-                SelectObject(dc, old);
-                sz.cx as f32
-            });
-            w100 * size / 100.0
-        };
-        ip.fits = crate::inplace::fit_all(&ip.blocks, &ip.translated, width, &measure);
-        unsafe {
-            let _ = DeleteObject(font.into());
-        }
+        ip.fits = fits_for(dc, face, &ip.blocks, &ip.translated, width);
     }
 
     /// Test builds: the toolbar as last painted (a strip just around it, none of the selection),
