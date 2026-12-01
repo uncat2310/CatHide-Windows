@@ -378,6 +378,11 @@ export class GlassEngine {
     });
   }
 
+  /** Where the glass panels are now (CSS px), for layers that must stay out from under them. */
+  glassShapes(): GlassShape[] {
+    return this.collectShapes();
+  }
+
   private collectShapes(): GlassShape[] {
     const out: GlassShape[] = [];
     for (const [el, o] of this.surfaces) {

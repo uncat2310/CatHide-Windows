@@ -466,6 +466,36 @@ impl Gfx {
     }
 }
 
+impl Gfx {
+    /// The soft shadow a floating glass panel casts (drawn before its backdrop).
+    unsafe fn glass_shadow(&self, r: RECT, radius: f32, scale: f32) {
+        for (grow, dy, alpha) in [(6.0, 6.0, 0x10u32), (3.0, 3.0, 0x18), (1.0, 1.0, 0x22)] {
+            let g = grow * scale;
+            let rr = RECT { left: r.left - g as i32, top: r.top - g as i32 + (dy * scale) as i32, right: r.right + g as i32, bottom: r.bottom + g as i32 + (dy * scale) as i32 };
+            self.round_rect(rr, radius + g, alpha << 24, None);
+        }
+    }
+
+    /// Glass over its blurred backdrop: a dark tint (light icons stay legible), a hairline rim,
+    /// and light along the top edge, as the app's own bars.
+    unsafe fn glass_face(&self, r: RECT, radius: f32, tint: u32, scale: f32) {
+        self.round_rect(r, radius, tint, Some((0x30FFFFFF, 1.0)));
+        let (l, t, rr) = (r.left as f32 + radius * 0.8, r.top as f32 + 1.0 * scale.max(1.0), r.right as f32 - radius * 0.8);
+        if rr > l {
+            self.lines(&[P { x: l, y: t }, P { x: rr, y: t }], 0x55FFFFFF, 1.0);
+        }
+    }
+}
+
+/// The blurred screen inside a rounded rectangle: what a glass panel shows through.
+unsafe fn glass_under(dc: HDC, blur: &Surface, r: RECT, radius: i32) {
+    let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
+    SelectClipRgn(dc, Some(rgn));
+    let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(blur.dc), r.left, r.top, SRCCOPY);
+    SelectClipRgn(dc, None);
+    let _ = DeleteObject(rgn.into());
+}
+
 /// A rounded rectangle as a new GDI+ path (the caller deletes it).
 unsafe fn round_path(l: f32, t: f32, r: f32, b: f32, radius: f32) -> *mut gp::GpPath {
     let d = (radius * 2.0).min(r - l).min(b - t).max(0.01);
@@ -1408,6 +1438,25 @@ impl Overlay {
             (text, RECT { left: x, top: y, right: x + tw, bottom: y + th })
         });
 
+        // Glass panels (the size label, the toolbar, its tooltip): their shadow, then the blurred
+        // screen behind them; their tint and rim come below.
+        let sc = self.scale;
+        let panels: Vec<(RECT, f32)> = label_rect.map(|r| (r, 6.0 * sc)).into_iter().chain(self.toolbar_rect.map(|r| (r, 12.0 * sc))).chain(tip.map(|t| (t.1, 8.0 * sc))).collect();
+        if !panels.is_empty() {
+            self.ensure_blur();
+            {
+                let g = Gfx::new(dc);
+                for (r, rad) in &panels {
+                    g.glass_shadow(*r, *rad, sc);
+                }
+            }
+            if let Some(blur) = self.blur.as_ref() {
+                for (r, rad) in &panels {
+                    glass_under(dc, blur, *r, *rad as i32);
+                }
+            }
+        }
+
         {
             let g = Gfx::new(dc);
             // Arrow being placed by clicks: a dot at the start, then a faint preview to the pointer.
@@ -1439,10 +1488,10 @@ impl Overlay {
                 }
             }
             if let Some(lr) = label_rect {
-                g.round_rect(lr, 5.0 * self.scale, 0xB8000000, None);
+                g.glass_face(lr, 6.0 * sc, 0x9E141416, sc);
             }
             if let Some(bar) = self.toolbar_rect {
-                g.round_rect(bar, 10.0 * self.scale, 0xF0212121, Some((0x1FFFFFFF, 1.0)));
+                g.glass_face(bar, 12.0 * sc, 0x9E141416, sc);
                 for (r, item, i) in &self.toolbar {
                     match item {
                         None => {
@@ -1465,7 +1514,7 @@ impl Overlay {
                 }
             }
             if let Some((_, tr)) = tip {
-                g.round_rect(tr, 6.0 * self.scale, 0xF0212121, Some((0x1FFFFFFF, 1.0)));
+                g.glass_face(tr, 8.0 * sc, 0xB8141416, sc);
             }
         }
 
@@ -1730,7 +1779,15 @@ impl Overlay {
         }
         {
             let g = Gfx::new(dc);
-            g.round_rect(r, 7.0 * self.scale, if failed { 0xE0B3261E } else { 0xD8202020 }, None);
+            g.glass_shadow(r, 9.0 * self.scale, self.scale);
+        }
+        self.ensure_blur();
+        if let Some(blur) = self.blur.as_ref() {
+            glass_under(dc, blur, r, (9.0 * self.scale) as i32);
+        }
+        {
+            let g = Gfx::new(dc);
+            g.glass_face(r, 9.0 * self.scale, if failed { 0xC8B3261E } else { 0x9E141416 }, self.scale);
             for (cr, code) in &self.inplace_chips {
                 let on = *code == current;
                 let hover = contains(cr, self.mouse);
