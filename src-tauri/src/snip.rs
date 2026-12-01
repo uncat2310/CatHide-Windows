@@ -1350,14 +1350,18 @@ impl Overlay {
             };
             let mut bgra = shot.rgba;
             bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
-            let text = crate::detect::read_text(&bgra, shot.width, shot.height, crate::translate::addon().as_deref());
+            let read = crate::translate::read_picture(&bgra, shot.width, shot.height);
             drop(bgra);
+            let (text, who) = match read {
+                Ok(r) => r,
+                Err(e) => return post(TransMsg::Done(Err(e))),
+            };
             if text.trim().is_empty() {
                 return post(TransMsg::Done(Err("选区里没有识别到文字".into())));
             }
             if !translate {
                 let text = text.trim().to_string();
-                return post(TransMsg::Done(Ok(crate::translate::Translated { original: text.clone(), text, target: "", provider: "Windows 文字识别（本机）".into() })));
+                return post(TransMsg::Done(Ok(crate::translate::Translated { original: text.clone(), text, target: "", provider: who })));
             }
             post(TransMsg::Recognized(text.trim().to_string()));
             post(TransMsg::Done(crate::translate::translate_streaming(&text, &|so_far| post(TransMsg::Partial(so_far.to_string())))));

@@ -75,10 +75,13 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
     // each row again whole, so words and the spaces between them come out right.
     let read_by_paddle = enhanced
         .and_then(|dir| {
-            let pieces = crate::paddle::recognize(dir, bgra, width, height).ok()?;
-            let rows = crate::translate::row_rects(&pieces);
+            // Rows from where text was detected (not from what was read: a row the main model
+            // can't read at all still gets read by the Korean model), each read whole.
+            let found = crate::paddle::detect_rects(dir, bgra, width, height).ok()?;
+            let boxes: Vec<Line> = found.into_iter().map(|rect| Line { words: vec![Word { text: "·".into(), rect, space_before: None }] }).collect();
+            let rows = crate::translate::row_rects(&boxes);
             let again = crate::paddle::recognize_rects(dir, bgra, width, height, &rows).ok();
-            again.filter(|l| !l.is_empty()).or(Some(pieces))
+            again.filter(|l| !l.is_empty()).or_else(|| crate::paddle::recognize(dir, bgra, width, height).ok())
         })
         .filter(|l| !l.is_empty());
     let paddle = read_by_paddle.is_some();
@@ -87,7 +90,12 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
     // A reader for one language reads everything as that language: other text comes out as
     // gibberish with a few of its letters in it. Only lines mostly in its script replace the main
     // reader's (Japanese mixes kana with kanji, so less of it is kana).
-    let mut extra: Vec<(&str, fn(char) -> bool, usize)> = vec![("ko", |c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F), 60)];
+    // (Korean is read by PaddleOCR's own Korean model when that is installed: much better.)
+    let paddle_korean = paddle && enhanced.is_some_and(crate::paddle::reads_korean);
+    let mut extra: Vec<(&str, fn(char) -> bool, usize)> = Vec::new();
+    if !paddle_korean {
+        extra.push(("ko", |c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F), 60));
+    }
     if !paddle {
         extra.push(("ja", |c| matches!(c as u32, 0x3040..=0x30FF), 25));
     }

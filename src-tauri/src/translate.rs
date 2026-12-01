@@ -25,11 +25,16 @@ pub struct Config {
     pub target: String,
     /// Let a reasoning model think first (slower; off unless the user turns it on).
     pub thinking: bool,
+    /// AI 识别: send the picture itself to the custom service's vision model to read its text
+    /// (off unless the user turns it on: the picture leaves the computer).
+    pub ai_ocr: bool,
+    /// The vision model for AI 识别 ("" = the translation model).
+    pub vision_model: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false }
+        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false, ai_ocr: false, vision_model: String::new() }
     }
 }
 
@@ -253,6 +258,11 @@ pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 let hangul = |c: char| matches!(c as u32, 0xAC00..=0xD7AF);
                 let latin = (s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b)))
                     || (s.chars().last().is_some_and(hangul) && w.text.chars().next().is_some_and(hangul));
+                // The Korean model reads "괜찮아? 같이" without the space after the mark.
+                let after_mark = s.chars().last().is_some_and(|a| "?!.,".contains(a)) && w.text.chars().next().is_some_and(hangul);
+                if after_mark && !s.ends_with(' ') {
+                    s.push(' ');
+                }
                 let gap = prev.map(|p| w.rect.x - (p.rect.x + p.rect.w)).unwrap_or(0.0);
                 let height = prev.map(|p| p.rect.h.max(w.rect.h)).unwrap_or(w.rect.h);
                 let space = match w.space_before {
@@ -322,6 +332,111 @@ pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 }
                 _ => out.push(Paragraph { rect: *r, text: t.clone(), rows: 1, row_h: r.h }),
             }
+        }
+    }
+    out
+}
+
+/// The text of a picture for 识别文字 / 翻译, and who read it: the vision model when AI 识别 is on,
+/// otherwise this computer (PaddleOCR with the add-on, else Windows OCR).
+pub fn read_picture(bgra: &[u8], width: u32, height: u32) -> Result<(String, String), String> {
+    let cfg = config();
+    if cfg.ai_ocr && cfg.provider == "custom" {
+        let model = if cfg.vision_model.trim().is_empty() { cfg.model.trim().to_string() } else { cfg.vision_model.trim().to_string() };
+        let text = read_by_ai(bgra, width, height, &cfg.base_url, &model)?;
+        return Ok((text, format!("AI 识别（{model}）")));
+    }
+    let dir = addon();
+    let who = if dir.is_some() { "PaddleOCR（本机）" } else { "Windows 文字识别（本机）" };
+    Ok((crate::detect::read_text(bgra, width, height, dir.as_deref()), who.into()))
+}
+
+const AI_PROMPT: &str = "请识别图片中的所有文字，按阅读顺序原样输出：同一段落的文字接在一起，不同段落、列表项、对话气泡之间换行。只输出图片里的文字，不要翻译，不要解释，不要使用 Markdown。图片里没有文字时什么也不输出。";
+
+/// The picture's text read by a vision model of the custom service (OpenAI image_url format).
+fn read_by_ai(bgra: &[u8], width: u32, height: u32, base_url: &str, model: &str) -> Result<String, String> {
+    if model.is_empty() {
+        return Err("AI 识别需要先在设置 →「翻译」里填好能看图的模型".into());
+    }
+    let url = endpoint(base_url, "chat/completions")?;
+    // At most about 2048 px on the long side (averaging blocks of pixels): enough to read, and
+    // fewer tokens.
+    let k = width.max(height).div_ceil(2048).max(1) as usize;
+    let (w, h) = (width as usize, height as usize);
+    let (ow, oh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut rgba = vec![0u8; ow * oh * 4];
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            for y in oy * k..((oy + 1) * k).min(h) {
+                for x in ox * k..((ox + 1) * k).min(w) {
+                    let i = (y * w + x) * 4;
+                    // BGRA in, RGBA out.
+                    sum[0] += bgra[i + 2] as u32;
+                    sum[1] += bgra[i + 1] as u32;
+                    sum[2] += bgra[i] as u32;
+                    sum[3] += bgra[i + 3] as u32;
+                    n += 1;
+                }
+            }
+            let o = (oy * ow + ox) * 4;
+            for c in 0..4 {
+                rgba[o + c] = (sum[c] / n.max(1)) as u8;
+            }
+        }
+    }
+    let png = crate::encode_png(ow as u32, oh as u32, &rgba)?;
+    let body = serde_json::json!({
+        "model": model,
+        "temperature": 0,
+        "stream": true,
+        "messages": [{ "role": "user", "content": [
+            { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png)) } },
+            { "type": "text", "text": AI_PROMPT },
+        ] }],
+    });
+    let mut with = body.clone();
+    let off = thinking_fields(&url, false);
+    let has_off = off.as_object().is_some_and(|o| !o.is_empty());
+    if let Some(o) = off.as_object() {
+        for (k, v) in o {
+            with[k] = v.clone();
+        }
+    }
+    let key = load_key().filter(|k| !k.is_empty());
+    let timeout = Duration::from_secs(90);
+    let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, None) {
+        Err(Failure::Status(400, _)) if has_off => request("POST", &url, Some(&body), key.as_deref(), timeout, None),
+        r => r,
+    }
+    .map_err(|f| match f {
+        // Text-only models reject pictures.
+        Failure::Status(400, _) => format!("{}（这个模型可能不支持看图，请换一个视觉模型）", f.message(timeout).replacen("翻译服务", "AI 识别服务", 1)),
+        f => f.message(timeout).replacen("翻译服务", "AI 识别服务", 1),
+    })?;
+    let mut out = match &json["choices"][0]["message"]["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    };
+    if let Some(end) = out.find("</think>") {
+        out = out[end + "</think>".len()..].to_string();
+    }
+    // Some models wrap it in a code block anyway.
+    let t = out.trim();
+    let t = t.strip_prefix("```").map(|r| r.split_once('\n').map(|x| x.1).unwrap_or("")).unwrap_or(t);
+    let t = t.strip_suffix("```").unwrap_or(t);
+    Ok(t.trim().to_string())
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= c.len() { T[(n >> shift & 63) as usize] as char } else { '=' });
         }
     }
     out
@@ -682,6 +797,14 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
 // ----- API key in Windows' Credential Manager (per user, never in a file)
 
 pub fn load_key() -> Option<String> {
+    // Test instances run with this set, so they never read (or send) the user's real key.
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_some() {
+        return None;
+    }
+    load_saved_key()
+}
+
+fn load_saved_key() -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
     unsafe {

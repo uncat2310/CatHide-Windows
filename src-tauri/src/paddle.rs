@@ -29,6 +29,19 @@ pub const ADDON: [(&str, &str, u64, &str); 3] = [
         ADDON_REC_SHA,
     ),
 ];
+/// Optional: PaddleOCR's Korean recognizer (PP-OCRv5 mobile, RapidOCR's ONNX export), for rows
+/// the main model can't read. Same release, downloaded only when the user asks for it.
+pub const KOREAN: (&str, &str, u64, &str) = (
+    "ko.onnx",
+    "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/korean_PP-OCRv5_rec_mobile.onnx",
+    13_488_748,
+    "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b",
+);
+
+pub fn korean_installed(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(KOREAN.0)).map(|m| m.len() == KOREAN.2).unwrap_or(false)
+}
+
 // ONNX Runtime 1.32.0 (Microsoft-signed, from the onnxruntime 1.32.0 package) and RapidOCR's
 // ONNX export of PaddleOCR PP-OCRv6 small.
 const ADDON_DLL_SIZE: u64 = 22_668_640;
@@ -49,6 +62,21 @@ pub fn total_size() -> u64 {
 /// Download the add-on into `dir`, checking every file's size and SHA-256 before it is used.
 /// `progress(done, total)` is called as bytes arrive.
 pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
+    download(dir, &ADDON, progress)
+}
+
+/// Download the Korean recognizer (the add-on itself must be there already).
+pub fn install_korean(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
+    if !installed(dir) {
+        return Err("请先打开「增强识别」".into());
+    }
+    download(dir, &[KOREAN], progress)?;
+    // Loaded with the rest next time.
+    unload();
+    Ok(())
+}
+
+fn download(dir: &Path, files: &[(&str, &str, u64, &str)], progress: impl Fn(u64, u64)) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
     use windows::core::HSTRING;
@@ -59,7 +87,7 @@ pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
-    let total = total_size();
+    let total: u64 = files.iter().map(|f| f.2).sum();
     let mut done = 0u64;
     // Report about every megabyte: thousands of tiny progress events would swamp the page.
     let mut reported = 0u64;
@@ -71,7 +99,7 @@ pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
     };
     let net = |e: windows::core::Error| format!("下载失败，请检查网络后重试（{}）", e.message());
     let client = HttpClient::new().map_err(net)?;
-    for (name, url, size, sha) in ADDON {
+    for &(name, url, size, sha) in files {
         let target = dir.join(name);
         if std::fs::metadata(&target).map(|m| m.len() == size).unwrap_or(false) {
             done += size;
@@ -114,7 +142,7 @@ pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
 pub fn remove(dir: &Path) -> Result<bool, String> {
     unload();
     let mut pending = false;
-    for (name, ..) in ADDON {
+    for name in ADDON.iter().map(|a| a.0).chain([KOREAN.0]) {
         let f = dir.join(name);
         if f.exists() && std::fs::remove_file(&f).is_err() {
             pending = true;
@@ -141,6 +169,8 @@ struct Engine {
     rec: ort::session::Session,
     /// CTC classes: blank, the model's characters, space.
     chars: Vec<String>,
+    /// The Korean recognizer and its classes, when installed.
+    ko: Option<(ort::session::Session, Vec<String>)>,
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -159,11 +189,17 @@ fn load(dir: &Path) -> Result<Engine, String> {
     let session = |path: PathBuf| ort::session::Session::builder(&env).and_then(|mut b| b.commit_from_file(path));
     let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
     let rec = session(dir.join("rec.onnx")).map_err(|e| format!("加载识别模型失败：{e}"))?;
-    let keys = rec.metadata().ok().and_then(|m| m.custom("character")).ok_or("识别模型缺少字符表")?;
-    let mut chars = vec![String::new()];
-    chars.extend(keys.lines().map(String::from));
-    chars.push(" ".into());
-    Ok(Engine { det, rec, chars })
+    let classes = |rec: &ort::session::Session| -> Result<Vec<String>, String> {
+        let keys = rec.metadata().ok().and_then(|m| m.custom("character")).ok_or("识别模型缺少字符表")?;
+        let mut chars = vec![String::new()];
+        chars.extend(keys.lines().map(String::from));
+        chars.push(" ".into());
+        Ok(chars)
+    };
+    let chars = classes(&rec)?;
+    // A broken Korean file only costs Korean: the rest still works.
+    let ko = korean_installed(dir).then(|| session(dir.join(KOREAN.0)).ok()).flatten().and_then(|s| classes(&s).ok().map(|c| (s, c)));
+    Ok(Engine { det, rec, chars, ko })
 }
 
 /// Drop the loaded models (before deleting the add-on).
@@ -180,12 +216,67 @@ pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec
     let engine = guard.as_mut().unwrap();
     let img = Image::from_bgra(bgra, width as usize, height as usize);
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
-    recognize_boxes(engine, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))
+    let read = read_boxes(&mut engine.rec, &engine.chars, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))?;
+    Ok(read.into_iter().flatten().filter(|(_, score)| *score >= TEXT_SCORE).map(|(l, _)| l).collect())
+}
+
+/// Where text is (detection only), as upright rectangles: for finding the rows to read, so a row
+/// the main model can't read at all (Korean) still gets read by the model that can.
+pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Rect>, String> {
+    let mut guard = ENGINE.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(load(dir)?);
+    }
+    let engine = guard.as_mut().unwrap();
+    let img = Image::from_bgra(bgra, width as usize, height as usize);
+    let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
+    Ok(boxes
+        .iter()
+        .map(|b| {
+            let corner = |cx: f32, cy: f32| (b.o.0 + cx * b.ax.0 + cy * b.ay.0, b.o.1 + cx * b.ax.1 + cy * b.ay.1);
+            let pts = [corner(0.0, 0.0), corner(b.len_x, 0.0), corner(0.0, b.len_y), corner(b.len_x, b.len_y)];
+            let (x0, y0) = pts.iter().fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
+            let (x1, y1) = pts.iter().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        })
+        .collect())
 }
 
 /// Reads the given upright rectangles, each as one line (no detection): used to read a whole
 /// row again after detection split it into overlapping pieces.
 pub fn recognize_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect]) -> Result<Vec<Line>, String> {
+    let main = read_rects(dir, bgra, width, height, rects, false)?;
+    let mut out: Vec<Option<(Line, f32)>> = main;
+    // Rows the main model isn't sure of: the Korean model reads them too, and wins where it reads
+    // Hangul with more confidence (the main model doesn't know Hangul at all).
+    let unsure: Vec<usize> = (0..rects.len()).filter(|&i| out[i].as_ref().is_none_or(|(_, s)| *s < 0.93)).collect();
+    if !unsure.is_empty() && korean_installed(dir) {
+        let picked: Vec<Rect> = unsure.iter().map(|&i| rects[i]).collect();
+        if let Ok(ko) = read_rects(dir, bgra, width, height, &picked, true) {
+            for (k, read) in ko.into_iter().enumerate() {
+                let Some((line, score)) = read else { continue };
+                let text: String = line.words.iter().map(|w| w.text.as_str()).collect();
+                let hangul = text.chars().filter(|&c| matches!(c as u32, 0xAC00..=0xD7AF)).count();
+                let letters = text.chars().filter(|c| c.is_alphanumeric()).count().max(1);
+                let i = unsure[k];
+                let better = out[i].as_ref().is_none_or(|(_, s)| score > *s);
+                if hangul * 10 >= letters * 4 && score >= TEXT_SCORE && better {
+                    out[i] = Some((line, score));
+                }
+            }
+        }
+    }
+    Ok(out.into_iter().flatten().filter(|(_, score)| *score >= TEXT_SCORE).map(|(l, _)| l).collect())
+}
+
+/// Whether the Korean recognizer is loaded and used.
+pub fn reads_korean(dir: &Path) -> bool {
+    korean_installed(dir)
+}
+
+/// Each rectangle read as one line with the main (or `korean`) model: None where nothing was
+/// read, otherwise the line and its confidence. Korean when not installed: an error.
+fn read_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect], korean: bool) -> Result<Vec<Option<(Line, f32)>>, String> {
     let mut guard = ENGINE.lock().unwrap();
     if guard.is_none() {
         *guard = Some(load(dir)?);
@@ -196,14 +287,20 @@ pub fn recognize_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: 
     let boxes: Vec<TextBox> = rects
         .iter()
         .map(|r| {
-            // A little room around the row, as detection leaves.
-            let (px, py) = (r.h * 0.3, r.h * 0.15);
+            // Rows are unions of detection boxes, which already leave room around the text.
+            let (px, py) = (0.0, 0.0);
             let (x0, y0) = ((r.x - px).max(0.0), (r.y - py).max(0.0));
             let (x1, y1) = ((r.x + r.w + px).min(w), (r.y + r.h + py).min(h));
             TextBox { o: (x0, y0), ax: (1.0, 0.0), ay: (0.0, 1.0), len_x: (x1 - x0).max(1.0), len_y: (y1 - y0).max(1.0) }
         })
         .collect();
-    recognize_boxes(engine, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))
+    let (rec, chars) = if korean {
+        let (s, c) = engine.ko.as_mut().ok_or("没有安装韩文模型")?;
+        (s, c.as_slice())
+    } else {
+        (&mut engine.rec, engine.chars.as_slice())
+    };
+    read_boxes(rec, chars, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -508,11 +605,13 @@ fn reading_frame(b: &TextBox) -> TextBox {
     }
 }
 
-fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::Result<Vec<Line>> {
+/// Each box read as one line, in the order given: the line and its confidence, None where
+/// nothing was read.
+fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, boxes: &[TextBox]) -> ort::Result<Vec<Option<(Line, f32)>>> {
     let frames: Vec<TextBox> = boxes.iter().map(reading_frame).collect();
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by(|&a, &b| (frames[a].len_x / frames[a].len_y).total_cmp(&(frames[b].len_x / frames[b].len_y)));
-    let mut lines: Vec<(usize, Line)> = Vec::new();
+    let mut lines: Vec<Option<(Line, f32)>> = (0..frames.len()).map(|_| None).collect();
     for batch in order.chunks(BATCH) {
         let max_ratio = batch.iter().map(|&i| frames[i].len_x / frames[i].len_y).fold(REC_MIN_W as f32 / REC_H as f32, f32::max);
         let width = (REC_H as f32 * max_ratio) as usize;
@@ -538,7 +637,7 @@ fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::
             );
         }
         let input = ort::value::Tensor::from_array(([batch.len(), 3, REC_H, width], data))?;
-        let outputs = engine.rec.run(ort::inputs![input])?;
+        let outputs = rec.run(ort::inputs![input])?;
         let (shape, probs) = outputs[0].try_extract_tensor::<f32>()?;
         let (steps, classes) = (shape[1] as usize, shape[2] as usize);
         for (k, &i) in batch.iter().enumerate() {
@@ -558,9 +657,6 @@ fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::
                 continue;
             }
             let score = picked.iter().map(|p| p.2).sum::<f32>() / picked.len() as f32;
-            if score < TEXT_SCORE {
-                continue;
-            }
             // Each step covers width / steps input pixels; map to the box's x axis.
             let step_px = width as f32 / steps as f32 * (f.len_x / widths[k] as f32);
             let mut words = Vec::new();
@@ -568,7 +664,7 @@ fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::
             // for 识别文字 / 翻译 keeps them), but give them no box.
             let mut space = false;
             for (j, &(t, class, _)) in picked.iter().enumerate() {
-                let text = engine.chars.get(class).cloned().unwrap_or_default();
+                let text = chars.get(class).cloned().unwrap_or_default();
                 if text.trim().is_empty() {
                     space = true;
                     continue;
@@ -589,10 +685,9 @@ fn recognize_boxes(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> ort::
                 words.push(Word { text, rect: Rect { x: l, y: t0, w: r - l, h: b - t0 }, space_before });
             }
             if !words.is_empty() {
-                lines.push((i, Line { words }));
+                lines[i] = Some((Line { words }, score));
             }
         }
     }
-    lines.sort_by_key(|(i, _)| *i);
-    Ok(lines.into_iter().map(|(_, l)| l).collect())
+    Ok(lines)
 }

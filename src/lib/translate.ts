@@ -19,6 +19,9 @@ export interface TranslateConfig {
   target: TargetLang;
   thinking: boolean;
   hasKey: boolean;
+  /** AI 识别: the picture is sent to the custom service's vision model. */
+  aiOcr: boolean;
+  visionModel: string;
 }
 
 /** OpenAI-compatible services: picking one fills in its address (and a model when it is certain). */
@@ -63,7 +66,7 @@ export function useTranslateConfig() {
     if (inTauri) void invoke<TranslateConfig>("translate_config").then(setCfg, () => undefined);
   }, []);
   /** `key`: undefined keeps the saved key, "" removes it. */
-  const save = useCallback(async (next: Omit<TranslateConfig, "hasKey">, key?: string) => {
+  const save = useCallback(async (next: Omit<TranslateConfig, "hasKey" | "aiOcr" | "visionModel">, key?: string) => {
     try {
       setCfg(await invoke<TranslateConfig>("set_translate_config", { ...next, key: key ?? null }));
       return true;
@@ -85,5 +88,12 @@ export function useTranslateConfig() {
     }
   }, []);
   const models = useCallback((baseUrl: string) => invoke<string[]>("translate_models", { baseUrl }), []);
-  return { cfg, save, test, testing, note, setNote, models };
+  const setAiOcr = useCallback(async (on: boolean, visionModel: string) => {
+    try {
+      setCfg(await invoke<TranslateConfig>("set_ai_ocr", { on, visionModel }));
+    } catch (e) {
+      setNote({ ok: false, text: String(e) });
+    }
+  }, []);
+  return { cfg, save, test, testing, note, setNote, models, setAiOcr };
 }

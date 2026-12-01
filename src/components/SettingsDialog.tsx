@@ -240,10 +240,23 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               )}
               {enhanced.installed && !enhanced.progress && (
                 <div className="addon">
-                  <small>组件已安装（{formatMB(enhanced.size)}）</small>
+                  <small>组件已安装（{formatMB(enhanced.size + (enhanced.korean ? enhanced.koreanSize : 0))}）</small>
                   <button className="btn small" onClick={enhanced.remove}>
                     删除组件
                   </button>
+                </div>
+              )}
+              {enhanced.installed && !enhanced.progress && (
+                <div className="addon">
+                  <small>
+                    韩文识别模型{enhanced.korean ? "已安装" : `（${formatMB(enhanced.koreanSize)}）`}
+                    <Help>PaddleOCR 的韩文模型，比 Windows 自带的韩文识别准得多，同样在本机运行。主模型没把握的行会再用它读一遍。</Help>
+                  </small>
+                  {!enhanced.korean && (
+                    <button className="btn small" onClick={enhanced.installKorean}>
+                      下载
+                    </button>
+                  )}
                 </div>
               )}
               {enhanced.message && <small className="warn">{enhanced.message}</small>}
