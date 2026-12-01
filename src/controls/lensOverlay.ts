@@ -2,7 +2,7 @@ import type { Lens } from "../engine/types";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 /** Largest sideways shift at the rim, in CSS px, at full lens strength. */
-const MAX_SHIFT = 7;
+const MAX_SHIFT = 9;
 let nextId = 0;
 
 /**

@@ -869,14 +869,14 @@ html.long-page #root { height: 100%; }
 .long-seg { background-repeat: no-repeat; }
 /* Where two parts were joined: a thin seam; 恢复 brings the cut back. */
 .long-seam { position: absolute; left: 0; right: 0; height: 18px; margin-top: -9px; z-index: 2; }
-.long-seam::before { content: ""; position: absolute; left: 0; right: 0; top: 8px; height: 2px; background: repeating-linear-gradient(90deg, #ff5a52 0 8px, transparent 8px 14px); }
+.long-seam::before { content: ""; position: absolute; left: 0; right: 96px; top: 8px; height: 2px; background: repeating-linear-gradient(90deg, #ff5a52 0 8px, transparent 8px 14px); }
 .long-seam .liquid-btn { position: absolute; right: 12px; top: -6px; }
 /* Small liquid-glass button (same recipe as the tool bar). */
 .liquid-btn {
   height: 28px; padding: 0 12px; border-radius: 999px; border: 0; font: inherit; font-size: 12px; cursor: default; color: var(--fg);
   display: inline-flex; align-items: center; gap: 4px; isolation: isolate;
-  backdrop-filter: var(--lg,) blur(3px) saturate(1.9) brightness(calc(1.1 - var(--dark) * 0.2));
-  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.32 - var(--dark) * 0.2)), rgba(255, 255, 255, calc(0.1 - var(--dark) * 0.06)));
+  backdrop-filter: var(--lg,) blur(2px) saturate(2) brightness(calc(1.12 - var(--dark) * 0.2));
+  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.28 - var(--dark) * 0.18)), rgba(255, 255, 255, calc(0.08 - var(--dark) * 0.05)));
   box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.85), inset 0 -1px 1px rgba(255, 255, 255, 0.3), inset 1px 0 1px rgba(255, 255, 255, 0.3), inset -1px 0 1px rgba(255, 255, 255, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.25), 0 4px 14px rgba(0, 0, 0, 0.25);
   text-shadow: 0 0 6px rgba(255, 255, 255, calc(0.6 - var(--dark) * 0.6)), 0 1px 2px rgba(0, 0, 0, calc(var(--dark) * 0.5));
   transition: transform 0.15s;
@@ -897,22 +897,16 @@ html.long-page #root { height: 100%; }
   display: flex; align-items: center; gap: 2px; padding: 6px; border-radius: 999px; white-space: nowrap; isolation: isolate;
 }
 .long-pill.liquid {
-  backdrop-filter: var(--lg,) blur(4px) saturate(1.9) brightness(calc(1.1 - var(--dark) * 0.2));
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, calc(0.26 - var(--dark) * 0.18)), rgba(255, 255, 255, calc(0.08 - var(--dark) * 0.05)));
+  backdrop-filter: var(--lg,) blur(3px) saturate(2) brightness(calc(1.12 - var(--dark) * 0.2));
+  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.22 - var(--dark) * 0.15)), rgba(255, 255, 255, calc(0.06 - var(--dark) * 0.04)));
+  /* The light rim all the way round (brightest on top), a thin dark outline, the shadow below. */
   box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.75),
-    inset 0 -1px 1px rgba(255, 255, 255, 0.22),
-    inset 1px 0 1px rgba(255, 255, 255, 0.28),
-    inset -1px 0 1px rgba(255, 255, 255, 0.28),
-    0 0 0 0.5px rgba(0, 0, 0, 0.22),
-    0 12px 32px rgba(0, 0, 0, 0.28);
-}
-.long-pill.liquid::before {
-  /* the specular sweep across the top */
-  content: ""; position: absolute; inset: 1px 18px auto 18px; height: 45%; border-radius: 999px; pointer-events: none; z-index: -1;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.32), rgba(255, 255, 255, 0));
-  opacity: calc(1 - var(--dark) * 0.55);
+    inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.9),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.35),
+    inset 1.5px 0 1px -0.5px rgba(255, 255, 255, 0.4),
+    inset -1.5px 0 1px -0.5px rgba(255, 255, 255, 0.4),
+    0 0 0 0.5px rgba(0, 0, 0, 0.25),
+    0 14px 36px rgba(0, 0, 0, 0.3);
 }
 .long-pill small { padding: 0 10px 0 12px; color: var(--fg-78); font-variant-numeric: tabular-nums; text-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--dark) * 0.4)); }
 .long-pill .lp { height: 36px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; color: var(--fg); display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 13px; cursor: default; }
