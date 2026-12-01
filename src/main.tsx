@@ -46,17 +46,20 @@ const long = location.hash === "#long" || label === "long";
 if (popup) document.documentElement.classList.add("popup-page");
 if (long) document.documentElement.classList.add("long-page");
 // The small windows follow the app's own light / dark choice, as the main window does (their
-// Acrylic too).
+// Acrylic too): at start from what the app saved, then whenever it changes ("ui-theme").
 if (popup || long) {
+  const apply = (theme: string | null) => {
+    const fixed = theme === "light" || theme === "dark" ? theme : null;
+    if (fixed) document.documentElement.setAttribute("data-theme", fixed);
+    else document.documentElement.removeAttribute("data-theme");
+    void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(fixed)).catch(() => undefined);
+  };
   try {
-    const theme = localStorage.getItem("catHide.appearance");
-    if (theme === "light" || theme === "dark") {
-      document.documentElement.setAttribute("data-theme", theme);
-      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme)).catch(() => undefined);
-    }
+    apply(localStorage.getItem("catHide.appearance"));
   } catch {
     /* follow the system */
   }
+  void import("@tauri-apps/api/event").then(({ listen }) => listen<string>("ui-theme", (e) => apply(e.payload))).catch(() => undefined);
 }
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

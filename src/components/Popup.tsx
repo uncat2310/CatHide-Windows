@@ -72,6 +72,8 @@ export function Popup() {
       const { listen } = await import("@tauri-apps/api/event");
       const take = (m: Show) => {
         setCopied(false);
+        // A button clicked last time keeps no focus ring into this showing.
+        (document.activeElement as HTMLElement | null)?.blur?.();
         if (m.mode === "ocr") {
           job.current++;
           setOcr({ busy: m.busy, provider: m.provider, codes: m.codes });

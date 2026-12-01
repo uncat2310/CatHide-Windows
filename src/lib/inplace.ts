@@ -15,8 +15,18 @@ export interface Block {
   text: string;
   bg: [number, number, number];
   fg: [number, number, number];
-  /** The background isn't one flat colour: a frosted card instead of a solid one. */
+  /** The background isn't one flat colour: a frosted card instead of a solid one (only when
+   * there is no erased patch). */
   busy: boolean;
+  /** Its rows, [x, y, w, h] (none for vertical text): the translation goes row for row there. */
+  lines?: [number, number, number, number][];
+  /** The original was bold / centred: the translation is too. */
+  bold?: boolean;
+  align?: "left" | "center";
+  /** The picture there with the text taken out (PNG), drawn instead of a card. */
+  patch?: { x: number; y: number; w: number; h: number; png: string } | null;
+  /** The patch, decoded (for drawing into the exported picture). */
+  bitmap?: ImageBitmap;
 }
 
 /** Where and how a translation is drawn, in output pixels. */
@@ -28,8 +38,11 @@ export interface Fit {
   size: number;
   lineH: number;
   lines: string[];
-  /** From the box's top to the first line (the text is centred vertically). */
-  top: number;
+  /** "rows": each line on one of the original's rows; "flow": evenly in the box. */
+  mode: "rows" | "flow";
+  /** Where each line starts and its middle (output pixels). */
+  lineX: number[];
+  lineY: number[];
 }
 
 export interface InPlace {
@@ -99,13 +112,41 @@ function wrap(c: OffscreenCanvasRenderingContext2D, text: string, maxW: number, 
 
 const LINE = 1.22;
 
+const fontOf = (b: Block, size: number) => `${b.bold ? "bold " : ""}${size}px ${measuring}`;
+
+/** Where each line goes at `size`: on the original's rows, or evenly in the box; left, or
+ * centred as the original was. */
+function place(b: Block, f: Omit<Fit, "lineX" | "lineY">): Fit {
+  const c = ctx();
+  c.font = fontOf(b, f.size);
+  const widths = f.lines.map((l) => c.measureText(l).width);
+  const centre = b.align === "center";
+  if (f.mode === "rows" && b.lines) {
+    const rows = b.lines;
+    return {
+      ...f,
+      lineX: f.lines.map((_, k) => (centre ? b.x + (b.w - widths[k]) / 2 : rows[k][0])),
+      lineY: f.lines.map((_, k) => rows[k][1] + rows[k][3] / 2),
+    };
+  }
+  const pad = Math.max(2, b.rowH * 0.3);
+  const top = (f.h - f.lines.length * f.lineH) / 2;
+  return {
+    ...f,
+    lineX: f.lines.map((_, k) => (centre ? f.x + (f.w - widths[k]) / 2 : f.x + pad)),
+    lineY: f.lines.map((_, k) => f.y + top + (k + 0.5) * f.lineH),
+  };
+}
+
 /**
- * Where and how big `text` goes in the paragraph's place: the largest size, up to the original
- * text's, at which it fits without breaking words. A one-row label that still doesn't fit (a
- * two-character name becoming "Xiao Ju") grows to the right instead, up to `right` (the next
- * text on that row, or a little past its own end); a paragraph grows downwards.
+ * Where and how big `text` goes in the paragraph's place. First row for row: the original's
+ * rows keep their places (indent, spacing), each taking one line of the translation, as large
+ * as the original text where it fits. Otherwise evenly in the box: the largest size at which it
+ * fits without breaking words; a one-row label that still doesn't fit grows to the right, up to
+ * `right` (the next text on that row, or a little past its own end); a paragraph grows downwards.
  */
-export function fitBlock(b: Block, text: string, right = Infinity): Fit {
+export function fitBlock(b: Block, raw: string, right = Infinity): Fit {
+  const text = raw.trim();
   const c = ctx();
   const padX = Math.max(2, b.rowH * 0.3);
   const padY = Math.max(1, b.rowH * 0.1);
@@ -114,13 +155,41 @@ export function fitBlock(b: Block, text: string, right = Infinity): Fit {
   const widest = (lines: string[]) => Math.max(0, ...lines.map((l) => c.measureText(l).width));
   const max = Math.max(6, Math.min(b.rowH * 0.8, box.h / LINE));
   const min = Math.max(7, b.rowH * 0.55);
+  const rows = b.lines && b.lines.length === b.rows ? b.lines : null;
+  if (rows) {
+    // Left-aligned rows may not run past the paragraph's right edge; centred ones use its width.
+    const maxW = b.align === "center" ? b.w : Math.min(...rows.map((r) => b.x + b.w - r[0])) + b.rowH * 0.15;
+    for (let size = Math.min(max, b.rowH * 0.8); size >= min; size *= 0.94) {
+      c.font = fontOf(b, size);
+      const lines = wrap(c, text, maxW, false);
+      if (lines.length <= rows.length && widest(lines) <= maxW + 0.5) return place(b, { ...box, size, lineH: size * LINE, lines, mode: "rows" });
+    }
+  }
   let size = max;
   let lines: string[] = [];
   for (;;) {
-    c.font = `${size}px ${measuring}`;
+    c.font = fontOf(b, size);
     lines = wrap(c, text, b.w, false);
     if (lines.length * size * LINE <= box.h + 0.5 && widest(lines) <= b.w + 0.5) break;
     if (size <= min) {
+      // One row that is longer translated: first on one line, using the room to its right (as
+      // large as fits there), so it doesn't spill onto the row below.
+      if (b.rows === 1) {
+        let one = 0;
+        for (let s = Math.min(max, b.rowH * 0.7); s >= min; s *= 0.95) {
+          c.font = fontOf(b, s);
+          if (c.measureText(text).width <= room) {
+            one = s;
+            break;
+          }
+        }
+        if (one) {
+          size = one;
+          lines = [text];
+          box.w = Math.max(box.w, c.measureText(text).width + 2 * padX);
+          break;
+        }
+      }
       const sentence = b.rows === 1 && b.w > b.rowH * 6 ? twoLines(c, b, text) : null;
       if (sentence) {
         ({ size, lines } = sentence);
@@ -133,10 +202,10 @@ export function fitBlock(b: Block, text: string, right = Infinity): Fit {
       } else if (b.rows === 1) {
         // One line, as large as fits the room to the right.
         size = Math.max(min, Math.min(max, b.rowH * 0.7));
-        c.font = `${size}px ${measuring}`;
+        c.font = fontOf(b, size);
         const need = c.measureText(text).width;
         if (need > room) size = Math.max(6, (size * room) / need);
-        c.font = `${size}px ${measuring}`;
+        c.font = fontOf(b, size);
         lines = [text];
         box.w = Math.max(box.w, Math.min(room, c.measureText(text).width) + 2 * padX);
       } else {
@@ -152,14 +221,14 @@ export function fitBlock(b: Block, text: string, right = Infinity): Fit {
   }
   const lineH = size * LINE;
   const h = Math.max(box.h, lines.length * lineH + padY);
-  return { ...box, h, size, lineH, lines, top: (h - lines.length * lineH) / 2 };
+  return place(b, { ...box, h, size, lineH, lines, mode: "flow" });
 }
 
 /** A one-row sentence that is longer translated: smaller, on up to two lines within its width
  * and 1.7 times its height; null when even that doesn't fit. */
 function twoLines(c: OffscreenCanvasRenderingContext2D, b: Block, text: string) {
   for (let size = b.rowH * 0.62; size >= Math.max(7, b.rowH * 0.42); size *= 0.95) {
-    c.font = `${size}px ${measuring}`;
+    c.font = fontOf(b, size);
     const lines = wrap(c, text, b.w, false);
     const wide = Math.max(...lines.map((l) => c.measureText(l).width));
     if (lines.length <= 2 && wide <= b.w + 0.5 && lines.length * size * LINE <= b.h * 1.7) return { size, lines };
@@ -184,31 +253,41 @@ function rightOf(blocks: Block[], i: number, width: number) {
  * text that was the same size in the picture is the same size translated (the smallest of them). */
 export function fitAll(blocks: Block[], translated: (string | null)[], before?: InPlace, width = Infinity, font = FONT): (Fit | null)[] {
   measuring = font;
+  const rights = blocks.map((_, i) => rightOf(blocks, i, width));
   const fits = blocks.map((b, i) => {
     const t = translated[i];
     if (!t) return null;
     if (before && before.translated[i] === t && before.blocks === blocks && before.fits[i] && before.font === font) return before.fits[i];
-    return fitBlock(b, t, rightOf(blocks, i, width));
+    return fitBlock(b, t, rights[i]);
   });
-  return evenSizes(blocks, fits);
+  return evenSizes(blocks, fits, rights);
 }
 
-/** One size for text that looked alike: among blocks whose rows are within 12 % in height, none
- * is larger than their median size (only ever smaller, so everything still fits; one long
- * sentence squeezed small doesn't drag the rest down with it). */
-function evenSizes(blocks: Block[], fits: (Fit | null)[]): (Fit | null)[] {
+/** One size for text that looked alike: among blocks of the same weight whose rows are within
+ * 15 % in height (a bold heading and the text under it stay apart), each
+ * takes their (upper) median size — smaller where it was larger (everything still fits), larger where it
+ * was smaller only for lines on the original rows that still fit there (a row without ascenders
+ * or descenders, "1 star", reads a little short). */
+function evenSizes(blocks: Block[], fits: (Fit | null)[], rights: number[]): (Fit | null)[] {
+  const c = ctx();
   return fits.map((f, i) => {
     if (!f) return f;
-    const h = blocks[i].rowH;
+    const b = blocks[i];
+    const h = b.rowH;
     const group: number[] = [];
     fits.forEach((o, j) => {
-      if (o && Math.abs(blocks[j].rowH - h) <= 0.12 * Math.max(h, blocks[j].rowH)) group.push(o.size);
+      if (o && !!blocks[j].bold === !!b.bold && Math.abs(blocks[j].rowH - h) <= 0.15 * Math.max(h, blocks[j].rowH)) group.push(o.size);
     });
-    group.sort((a, b) => a - b);
-    const cap = Math.min(f.size, group[Math.floor((group.length - 1) / 2)] ?? f.size);
-    if (cap >= f.size - 0.25) return f;
-    const lineH = cap * LINE;
-    return { ...f, size: cap, lineH, top: (f.h - f.lines.length * lineH) / 2 };
+    group.sort((a, z) => a - z);
+    const median = group[Math.floor(group.length / 2)] ?? f.size;
+    if (median < f.size - 0.25) return place(b, { ...f, size: median, lineH: median * LINE });
+    if (median > f.size + 0.25 && f.mode === "rows" && b.lines) {
+      c.font = fontOf(b, median);
+      const limit = b.align === "center" ? b.x + b.w : Math.max(b.x + b.w, rights[i]);
+      const fitsThere = f.lines.every((l, k) => (b.align === "center" ? c.measureText(l).width <= b.w : f.lineX[k] + c.measureText(l).width <= limit));
+      if (fitsThere && median <= b.rowH * 1.05) return place(b, { ...f, size: median, lineH: median * LINE });
+    }
+    return f;
   });
 }
 
@@ -228,7 +307,23 @@ export function bakeInPlace(out: OffscreenCanvas, itemId: string) {
   if (v) paintInPlace(out, v);
 }
 
-/** All the cards first, then all the text, so a card never hides its neighbour's words. */
+/** Decodes the erased patches of `blocks` (for drawing into exported pictures). */
+export async function decodePatches(blocks: Block[]) {
+  await Promise.all(
+    blocks.map(async (b) => {
+      if (!b.patch || b.bitmap) return;
+      try {
+        const bytes = Uint8Array.from(atob(b.patch.png), (ch) => ch.charCodeAt(0));
+        b.bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+      } catch {
+        /* drawn with a card instead */
+      }
+    }),
+  );
+}
+
+/** All the backgrounds first (the picture with the text erased, or a card), then all the text,
+ * so a background never hides a neighbour's words. */
 export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
   const g = out.getContext("2d")!;
   const items = v.fits.flatMap((f, i) => (f ? [{ f, b: v.blocks[i] }] : []));
@@ -237,11 +332,15 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
   g.setTransform(1, 0, 0, 1, 0, 0);
   // Frosted cards blur the picture as it was, not their neighbours' cards.
   let original: OffscreenCanvas | null = null;
-  if (items.some((t) => t.b.busy)) {
+  if (items.some((t) => t.b.busy && !t.b.bitmap)) {
     original = new OffscreenCanvas(out.width, out.height);
     original.getContext("2d")!.drawImage(out, 0, 0);
   }
   for (const { f, b } of items) {
+    if (b.bitmap && b.patch) {
+      g.drawImage(b.bitmap, b.patch.x, b.patch.y);
+      continue;
+    }
     g.save();
     g.beginPath();
     g.roundRect(f.x, f.y, f.w, f.h, b.busy ? Math.min(f.h / 2, b.rowH * 0.18) : 2);
@@ -260,9 +359,8 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
   g.textBaseline = "middle";
   for (const { f, b } of items) {
     g.fillStyle = rgb(b.fg);
-    g.font = `${f.size}px ${v.font ?? FONT}`;
-    const pad = Math.max(2, b.rowH * 0.3);
-    f.lines.forEach((line, k) => g.fillText(line, f.x + pad, f.y + f.top + (k + 0.5) * f.lineH));
+    g.font = `${b.bold ? "bold " : ""}${f.size}px ${v.font ?? FONT}`;
+    f.lines.forEach((line, k) => g.fillText(line, f.lineX[k], f.lineY[k]));
   }
   g.restore();
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { ArrowDownToLine, X } from "lucide-react";
 import { ControlPill } from "./components/ControlPill";
 import { DropChoice } from "./components/DropChoice";
 import { EmptyState } from "./components/EmptyState";
@@ -35,7 +35,7 @@ import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
 import { codeOfTarget, translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
-import { fitAll, fontFor, setLive, translatedText, type Block, type InPlace } from "./lib/inplace";
+import { decodePatches, fitAll, fontFor, setLive, translatedText, type Block, type InPlace } from "./lib/inplace";
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
@@ -689,6 +689,8 @@ export default function App() {
     const { listen } = await import("@tauri-apps/api/event");
     const off = await listen<{ job: number; blocks?: Block[]; translated: (string | null)[] }>("translate-overlay-partial", (e) => {
       if (e.payload.job !== job) return;
+      // The erased patches decode in the background (for exporting); then the state is new.
+      if (e.payload.blocks) void decodePatches(e.payload.blocks).then(() => put((v) => ({ ...v })));
       put((v) => {
         const blocks = e.payload.blocks ?? v.blocks;
         const translated = e.payload.translated;
@@ -701,7 +703,12 @@ export default function App() {
       const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
       const r = await translateOverlay(new Uint8Array(data.data.buffer), canvas.width, canvas.height, job, target);
       const font = fontFor(r.target);
-      put((v) => ({ status: "done", blocks: r.blocks, translated: r.translated, font, fits: fitAll(r.blocks, r.translated, v, outW, font), target: r.target, provider: r.provider, lang: codeOfTarget(r.target) }));
+      // The blocks already shown (their patches decoded) when they are the same ones.
+      put((v) => {
+        const blocks = v.blocks.length === r.blocks.length ? v.blocks : r.blocks;
+        if (blocks === r.blocks) void decodePatches(blocks).then(() => put((w) => ({ ...w })));
+        return { status: "done", blocks, translated: r.translated, font, fits: fitAll(blocks, r.translated, v, outW, font), target: r.target, provider: r.provider, lang: codeOfTarget(r.target) };
+      });
     } catch (err) {
       put((v) => ({ ...v, status: "error", message: err instanceof Error ? err.message : String(err) }));
     } finally {
@@ -1266,7 +1273,10 @@ export default function App() {
                 </Glass>
               )}
               {newVersion && !settingsOpen && (
-                <Glass className="update-banner" role="status">
+                <Glass className="update-banner" plain={!hasImage} role="status">
+                  <i className="update-icon" aria-hidden>
+                    <ArrowDownToLine size={14} strokeWidth={2.2} />
+                  </i>
                   <span>发现新版本 {newVersion}</span>
                   <button className="btn small primary" onClick={() => openSettings("update")}>
                     查看

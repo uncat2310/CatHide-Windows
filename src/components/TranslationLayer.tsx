@@ -35,40 +35,51 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
   const z = view.zoom;
   const clip = holes(shapes, view.x, view.y, ow * z, oh * z);
   const items = state.fits.flatMap((f, i) => (f ? [{ f, b: state.blocks[i], i }] : []));
-  // All the cards, then all the text (as in the exported picture), so a card never covers a
-  // neighbour's words.
+  // All the backgrounds (the picture with the text erased, or a card), then all the text (as in
+  // the exported picture), so a background never covers a neighbour's words.
   return (
     <div className="tl-layer" style={{ left: view.x, top: view.y, width: ow * z, height: oh * z, clipPath: clip }} aria-hidden>
-      {items.map(({ f, b, i }) => (
-        <div
-          key={`c${i}`}
-          className={b.busy ? "tl-card busy" : "tl-card"}
-          style={{
-            left: f.x * z,
-            top: f.y * z,
-            width: f.w * z,
-            height: f.h * z,
-            background: b.busy ? css(b.bg, 0.72) : css(b.bg),
-            borderRadius: b.busy ? Math.min(f.h / 2, b.rowH * 0.18) * z : 2,
-          }}
-        />
-      ))}
-      {items.map(({ f, b, i }) => (
-        <div
-          key={`t${i}`}
-          className="tl-text"
-          style={{
-            left: f.x * z + Math.max(2, b.rowH * 0.3) * z,
-            top: (f.y + f.top) * z,
-            color: css(b.fg),
-            font: `${f.size * z}px/${f.lineH * z}px ${state.font ?? FONT}`,
-          }}
-        >
-          {f.lines.map((l, k) => (
-            <div key={k}>{l}</div>
-          ))}
-        </div>
-      ))}
+      {items.map(({ f, b, i }) =>
+        b.patch ? (
+          <img
+            key={`c${i}`}
+            className="tl-patch"
+            src={`data:image/png;base64,${b.patch.png}`}
+            alt=""
+            draggable={false}
+            style={{ left: b.patch.x * z, top: b.patch.y * z, width: b.patch.w * z, height: b.patch.h * z }}
+          />
+        ) : (
+          <div
+            key={`c${i}`}
+            className={b.busy ? "tl-card busy" : "tl-card"}
+            style={{
+              left: f.x * z,
+              top: f.y * z,
+              width: f.w * z,
+              height: f.h * z,
+              background: b.busy ? css(b.bg, 0.72) : css(b.bg),
+              borderRadius: b.busy ? Math.min(f.h / 2, b.rowH * 0.18) * z : 2,
+            }}
+          />
+        ),
+      )}
+      {items.map(({ f, b, i }) =>
+        f.lines.map((l, k) => (
+          <div
+            key={`t${i}-${k}`}
+            className="tl-text"
+            style={{
+              left: f.lineX[k] * z,
+              top: (f.lineY[k] - f.lineH / 2) * z,
+              color: css(b.fg),
+              font: `${b.bold ? "bold " : ""}${f.size * z}px/${f.lineH * z}px ${state.font ?? FONT}`,
+            }}
+          >
+            {l}
+          </div>
+        )),
+      )}
     </div>
   );
 }
