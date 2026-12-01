@@ -18,10 +18,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const MAX_HEIGHT: usize = 30_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Screens taken so far (shown on the bar).
+static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Captures `area` (virtual-screen pixels) scrolling down; `done` gets the stitched RGBA picture.
 pub fn capture(area: RECT, done: impl FnOnce(Vec<u8>, u32, u32) + Send + 'static) {
     STOP.store(false, Ordering::Relaxed);
+    TAKEN.store(1, Ordering::Relaxed);
     let finished = Arc::new(AtomicBool::new(false));
     let ui_finished = finished.clone();
     // The bar (and frame) on a thread of their own, pumping messages.
@@ -226,6 +229,7 @@ unsafe fn scroll_and_stitch(area: RECT) -> (Vec<u8>, u32, u32) {
         lost = 0;
         expected = Some(dy);
         result.extend_from_slice(&next[(h - dy) * w..]);
+        TAKEN.fetch_add(1, Ordering::Relaxed);
         prev = next;
         prev_rows = next_rows;
     }
@@ -270,6 +274,37 @@ fn scrollbar_edge(first: &[u32], last: &[u32], w: usize, h: usize) -> usize {
 
 // ---- the bar under the area ----
 
+/// "长截图 · 已截 3 屏" and the hint, white, centred.
+unsafe fn draw_bar_text(dc: HDC, r: RECT) {
+    use windows::Win32::Graphics::GdiPlus as gp;
+    let mut g = std::ptr::null_mut();
+    if gp::GdipCreateFromHDC(dc, &mut g) != gp::Ok {
+        return;
+    }
+    gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAlias);
+    let mut family = std::ptr::null_mut();
+    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain([0]).collect();
+    gp::GdipCreateFontFamilyFromName(windows::core::PCWSTR(face.as_ptr()), std::ptr::null_mut(), &mut family);
+    let h = (r.bottom - r.top) as f32;
+    let mut font = std::ptr::null_mut();
+    gp::GdipCreateFont(family, h * 0.36, 0, gp::UnitPixel, &mut font);
+    let mut format = std::ptr::null_mut();
+    gp::GdipCreateStringFormat(0, 0, &mut format);
+    gp::GdipSetStringFormatAlign(format, gp::StringAlignmentCenter);
+    gp::GdipSetStringFormatLineAlign(format, gp::StringAlignmentCenter);
+    let mut brush = std::ptr::null_mut();
+    gp::GdipCreateSolidFill(0xF2FFFFFF, &mut brush);
+    let n = TAKEN.load(Ordering::Relaxed);
+    let text: Vec<u16> = format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束").encode_utf16().collect();
+    let layout = gp::RectF { X: 0.0, Y: 0.0, Width: (r.right - r.left) as f32, Height: h };
+    gp::GdipDrawString(g, windows::core::PCWSTR(text.as_ptr()), text.len() as i32, font, &layout, format, brush as *mut gp::GpBrush);
+    gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+    gp::GdipDeleteStringFormat(format);
+    gp::GdipDeleteFont(font);
+    gp::GdipDeleteFontFamily(family);
+    gp::GdipDeleteGraphics(g);
+}
+
 struct Bar {
     finished: Arc<AtomicBool>,
 }
@@ -312,8 +347,19 @@ unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<
     };
     // Not in our own captures.
     let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, (10.0 * s) as i32, (10.0 * s) as i32);
-    let _ = SetWindowRgn(hwnd, Some(rgn), true);
+    // Glass: Windows 11's acrylic behind the whole window, dark, with rounded corners.
+    {
+        use windows::Win32::Graphics::Dwm::*;
+        let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        let backdrop = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const _, 4);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
+    }
+    SetTimer(Some(hwnd), 1, 200, None);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     let _ = tx.send(hwnd.0 as isize);
     let mut msg = MSG::default();
@@ -331,18 +377,16 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let dc = BeginPaint(hwnd, &mut ps);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            let brush = CreateSolidBrush(COLORREF(0x00212121));
-            FillRect(dc, &r, brush);
-            let _ = DeleteObject(brush.into());
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00F0F0F0));
-            let font = CreateFontW(-(r.bottom as f32 * 0.42) as i32, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
-            let old = SelectObject(dc, font.into());
-            let mut text: Vec<u16> = "长截图：正在自动滚动…  点这里或按 Esc 结束".encode_utf16().collect();
-            DrawTextW(dc, &mut text, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(dc, old);
-            let _ = DeleteObject(font.into());
+            // Black is where the acrylic shows; the text is drawn with GDI+ so it keeps its alpha.
+            let black = CreateSolidBrush(COLORREF(0));
+            FillRect(dc, &r, black);
+            let _ = DeleteObject(black.into());
+            draw_bar_text(dc, r);
             let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            let _ = InvalidateRect(Some(hwnd), None, false);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
