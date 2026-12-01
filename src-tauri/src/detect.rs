@@ -84,15 +84,20 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
     let paddle = read_by_paddle.is_some();
     let mut lines = read_by_paddle.unwrap_or_else(|| ocr::recognize(bgra, width, height).0);
     // Scripts the main reader can't do: Korean always, Japanese when Windows OCR read it.
-    let mut extra: Vec<(&str, fn(char) -> bool)> = vec![("ko", |c| matches!(c as u32, 0xAC00..=0xD7AF))];
+    // A reader for one language reads everything as that language: other text comes out as
+    // gibberish with a few of its letters in it. Only lines mostly in its script replace the main
+    // reader's (Japanese mixes kana with kanji, so less of it is kana).
+    let mut extra: Vec<(&str, fn(char) -> bool, usize)> = vec![("ko", |c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F), 60)];
     if !paddle {
-        extra.push(("ja", |c| matches!(c as u32, 0x3040..=0x30FF)));
+        extra.push(("ja", |c| matches!(c as u32, 0x3040..=0x30FF), 25));
     }
-    for (lang, script) in extra {
+    for (lang, script, percent) in extra {
         let Some(found) = ocr::recognize_in(lang, bgra, width, height) else { continue };
         for line in found {
             let text: String = line.words.iter().map(|w| w.text.as_str()).collect();
-            if text.chars().filter(|&c| script(c)).count() < 2 {
+            let ours = text.chars().filter(|&c| script(c)).count();
+            let letters = text.chars().filter(|c| c.is_alphanumeric()).count().max(1);
+            if ours < 2 || ours * 100 < letters * percent {
                 continue;
             }
             let r = line_rect(&line);
@@ -261,8 +266,17 @@ pub(crate) mod ocr {
         (0..langs.Size().unwrap_or(0)).filter_map(|i| langs.GetAt(i).ok()).filter_map(|l| l.LanguageTag().ok().map(|t| t.to_string())).collect()
     }
 
-    /// Adds Windows' own OCR pack for `lang` ("ko" or "ja"), a few MB from Windows Update. That
-    /// takes administrator rights, so Windows asks the user first (UAC); returns once it is done.
+    /// The pack being installed now, and since when (one at a time: Windows' servicing does
+    /// them one after another anyway, and the settings page shows it after being reopened).
+    static INSTALLING: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+    pub fn installing() -> Option<(String, u64)> {
+        INSTALLING.lock().unwrap().as_ref().map(|(l, t)| (l.clone(), t.elapsed().as_secs()))
+    }
+
+    /// Adds Windows' own OCR pack for `lang` ("ko" or "ja"), a few MB from Windows Update, with
+    /// DISM (no window). That takes administrator rights, so Windows asks the user first (UAC);
+    /// returns once it is done, which usually takes a few minutes.
     pub fn install_language(lang: &str) -> Result<(), String> {
         use windows::core::{w, HSTRING};
         use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
@@ -273,12 +287,26 @@ pub(crate) mod ocr {
             "ja" => "ja-JP",
             _ => return Err("不支持这种语言".into()),
         };
-        let args = HSTRING::from(format!("-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Add-WindowsCapability -Online -Name 'Language.OCR~~~{tag}~0.0.1.0' | Out-Null\""));
+        {
+            let mut now = INSTALLING.lock().unwrap();
+            if now.is_some() {
+                return Err("正在安装另一种语言，请稍等它装完".into());
+            }
+            *now = Some((lang.to_string(), std::time::Instant::now()));
+        }
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                *INSTALLING.lock().unwrap() = None;
+            }
+        }
+        let _done = Done;
+        let args = HSTRING::from(format!("/Online /Add-Capability /CapabilityName:Language.OCR~~~{tag}~0.0.1.0 /NoRestart /Quiet"));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: w!("runas"),
-            lpFile: w!("powershell.exe"),
+            lpFile: w!("dism.exe"),
             lpParameters: windows::core::PCWSTR(args.as_ptr()),
             nShow: 0,
             ..Default::default()
@@ -296,8 +324,9 @@ pub(crate) mod ocr {
             }
             let _ = CloseHandle(info.hProcess);
         }
-        if code != 0 {
-            return Err("安装没有完成（需要能连上 Windows 更新）".into());
+        // 3010: done, a restart would finish something else Windows had pending.
+        if code != 0 && code != 3010 {
+            return Err(format!("安装没有完成（错误 {code:#x}，需要能连上 Windows 更新）"));
         }
         Ok(())
     }

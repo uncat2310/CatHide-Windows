@@ -761,12 +761,13 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
 }
 
 /// Languages Windows' own text recognition can read here (for 设置 → 识别更多语言).
+/// `installing`: the pack being installed and for how many seconds so far.
 #[tauri::command]
-fn ocr_languages() -> Vec<String> {
+fn ocr_languages() -> serde_json::Value {
     #[cfg(windows)]
-    return detect::ocr::languages();
+    return serde_json::json!({ "have": detect::ocr::languages(), "installing": detect::ocr::installing().map(|(lang, secs)| serde_json::json!({ "lang": lang, "secs": secs })) });
     #[cfg(not(windows))]
-    Vec::new()
+    serde_json::json!({ "have": [], "installing": null })
 }
 
 /// Installs Windows' OCR pack for Korean or Japanese (Windows asks for administrator rights).

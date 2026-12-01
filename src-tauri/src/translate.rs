@@ -249,7 +249,10 @@ pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 if centre < edge {
                     continue;
                 }
-                let latin = s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b));
+                // Korean is written with spaces between words, and Windows OCR's words are those.
+                let hangul = |c: char| matches!(c as u32, 0xAC00..=0xD7AF);
+                let latin = (s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b)))
+                    || (s.chars().last().is_some_and(hangul) && w.text.chars().next().is_some_and(hangul));
                 let gap = prev.map(|p| w.rect.x - (p.rect.x + p.rect.w)).unwrap_or(0.0);
                 let height = prev.map(|p| p.rect.h.max(w.rect.h)).unwrap_or(w.rect.h);
                 let space = match w.space_before {
@@ -300,11 +303,13 @@ pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 let (p, pt) = &texts[column[k - 1]];
                 let ends = pt.trim_end().chars().last().is_some_and(|c| ".!?。！？:：;；…".contains(c));
                 let gap = r.y - (p.y + p.h);
-                p.w >= 0.72 * widest && !ends && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h
+                // …and in the same language: a Japanese line over a Korean one are two paragraphs.
+                p.w >= 0.72 * widest && !ends && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h && source_of(pt) == source_of(t)
             };
             match out.last_mut() {
                 Some(para) if wraps => {
-                    let latin = para.text.chars().last().is_some_and(|a| !is_cjk(a)) && t.chars().next().is_some_and(|b| !is_cjk(b));
+                    let spaced = |c: char| !is_cjk(c) || matches!(c as u32, 0xAC00..=0xD7AF);
+                    let latin = para.text.chars().last().is_some_and(spaced) && t.chars().next().is_some_and(spaced);
                     if latin {
                         para.text.push(' ');
                     }
