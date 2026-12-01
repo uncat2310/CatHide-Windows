@@ -1596,6 +1596,8 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
             if let Some(args) = browser_args(app) {
                 builder = builder.additional_browser_args(&args);
             }
+            // Liquid glass like the other windows: Acrylic behind a see-through page (the page
+            // draws the pane's tint, sheen and rim).
             let built = builder
                 .title("划词翻译")
                 .inner_size(400.0, 220.0)
@@ -1606,6 +1608,8 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
                 .visible(false)
                 .focused(true)
                 .shadow(true)
+                .transparent(true)
+                .effects(tauri::utils::config::WindowEffectsConfig { effects: vec![tauri::window::Effect::Acrylic], ..Default::default() })
                 .build();
             match built {
                 Ok(w) => {
@@ -1677,6 +1681,9 @@ fn native_glass_test(what: String) -> Result<(), String> {
             snip::trigger();
         } else if what == "menu" {
             menu::test();
+        } else if what == "picker" {
+            snip::test_picker();
+            snip::trigger();
         } else {
             use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
             let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -1684,6 +1691,20 @@ fn native_glass_test(what: String) -> Result<(), String> {
         }
     }
     let _ = what;
+    Ok(())
+}
+
+/// Test instances only (CATHIDE_TEST_NO_KEY): the real 划词翻译 popup with `text`, as the hotkey
+/// would show it (without reading anything from other programs).
+#[tauri::command]
+fn popup_test_show(app: AppHandle, text: String) -> Result<(), String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
+        return Err("只在测试时可用".into());
+    }
+    #[cfg(windows)]
+    std::thread::spawn(move || show_popup(&app, PopupShow { mode: "translate", text, ..Default::default() }, true));
+    #[cfg(not(windows))]
+    let _ = (app, text);
     Ok(())
 }
 
@@ -1848,7 +1869,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

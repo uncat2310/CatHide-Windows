@@ -195,6 +195,16 @@ pub fn test_auto() {
     TEST_AUTO.store(true, Ordering::Relaxed);
 }
 
+/// Test builds: like `test_auto`, but shows a finished 原位翻译 status (no text is read or sent)
+/// and saves its language picker at rest, then while its bead is dragged (the lens).
+static TEST_PICKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const TEST_PICKER_OUT: [&str; 2] = ["E:/Projects/CatHide-Windows/.tools/shots/r2/snip-picker-rest.png", "E:/Projects/CatHide-Windows/.tools/shots/r2/snip-picker-drag.png"];
+
+pub fn test_picker() {
+    TEST_PICKER.store(1, Ordering::Relaxed);
+    TEST_AUTO.store(true, Ordering::Relaxed);
+}
+
 pub fn trigger() {
     let t = THREAD.load(Ordering::Relaxed);
     if t != 0 {
@@ -904,6 +914,11 @@ struct Overlay {
     /// The language picked on the status (None: Chinese, the default), and its buttons there.
     inplace_target: Option<&'static str>,
     inplace_chips: Vec<(RECT, &'static str)>,
+    /// The language picker's track, the language shown on it, and whether its bead is being
+    /// pressed or dragged (it is a magnifying lens then; the language changes on release).
+    inplace_track: Option<RECT>,
+    inplace_current: &'static str,
+    seg_drag: bool,
     hover: Option<RECT>,
     sel: Option<RECT>,
     drag: Drag,
@@ -1033,6 +1048,9 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             glass_cache: Vec::new(),
             inplace_target: None,
             inplace_chips: Vec::new(),
+            inplace_track: None,
+            inplace_current: "zh",
+            seg_drag: false,
             hover,
             sel: None,
             drag: Drag::None,
@@ -1082,9 +1100,14 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
                 let m = o.monitor_of(POINT { x: o.w / 2, y: o.h / 2 });
                 let (cx, cy) = ((m.left + m.right) / 2, (m.top + m.bottom) / 2);
                 let (hw, hh) = (o.px(360.0), o.px(180.0));
-                o.sel = Some(RECT { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh });
-                o.hovered = Some(1);
-                o.tip = Some(1);
+                let sel = RECT { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh };
+                o.sel = Some(sel);
+                if TEST_PICKER.load(Ordering::Relaxed) == 1 {
+                    o.inplace = Some(InPlaceShot { sel, status: InPlaceStatus::Done { target: "简体中文" }, blocks: Vec::new(), translated: Vec::new(), fits: Vec::new() });
+                } else {
+                    o.hovered = Some(1);
+                    o.tip = Some(1);
+                }
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
             SetTimer(Some(hwnd), TEST_TIMER, 900, None);
@@ -1743,6 +1766,25 @@ impl Overlay {
 
     /// Test builds: the toolbar as last painted (a strip just around it, none of the selection),
     /// to `TEST_OUT`.
+    /// Test builds: a strip around the 原位翻译 status and its language picker, to `out`.
+    unsafe fn test_dump_picker(&mut self, out: &str) {
+        let Some(t) = self.inplace_track else { return };
+        let (x0, y0) = ((t.left - self.px(300.0)).max(0), (t.top - self.px(26.0)).max(0));
+        let (x1, y1) = ((t.right + self.px(24.0)).min(self.w), (t.bottom + self.px(26.0)).min(self.h));
+        let _ = GdiFlush();
+        let px = self.back.pixels();
+        let mut rgba = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * self.w + x) * 4) as usize;
+                rgba.extend_from_slice(&[px[i + 2], px[i + 1], px[i], 255]);
+            }
+        }
+        if let Ok(png) = crate::encode_png((x1 - x0) as u32, (y1 - y0) as u32, &rgba) {
+            let _ = std::fs::write(out, png);
+        }
+    }
+
     unsafe fn test_dump(&mut self) {
         let Some(bar) = self.toolbar_rect else { return };
         let Some(sel) = self.sel else { return };
@@ -1823,10 +1865,10 @@ impl Overlay {
     /// into another language (中 英 日 韩).
     unsafe fn paint_inplace_status(&mut self, dc: HDC) {
         self.inplace_chips.clear();
+        self.inplace_track = None;
         let (Some(ip), Some(sel)) = (self.inplace.as_ref(), self.sel) else { return };
         let total = ip.blocks.len();
         let done = ip.translated.iter().filter(|t| t.is_some()).count();
-        let settled = matches!(ip.status, InPlaceStatus::Done { .. } | InPlaceStatus::Failed(_));
         let failed = matches!(ip.status, InPlaceStatus::Failed(_));
         let text = match &ip.status {
             InPlaceStatus::Reading => "正在识别文字…".to_string(),
@@ -1844,10 +1886,14 @@ impl Overlay {
             _ => self.inplace_target.unwrap_or("zh"),
         };
         const CHIPS: [(&str, &str); 4] = [("zh", "中"), ("en", "英"), ("ja", "日"), ("ko", "韩")];
+        self.inplace_current = current;
         let size = self.text_size(dc, self.font, &text);
-        let chip = self.px(24.0);
-        let chips_w = if settled { CHIPS.len() as i32 * (chip + self.px(2.0)) + self.px(8.0) } else { 0 };
-        let (lw, lh) = (size.cx + self.px(16.0) + chips_w, (size.cy + self.px(8.0)).max(chip + self.px(6.0)));
+        // The language picker, as the app's: a recessed track of four, the current one a bead of
+        // glass; the picker stays while it translates, so another language can be picked any time.
+        let (seg, track_h) = (self.px(30.0), self.px(26.0));
+        let track_w = CHIPS.len() as i32 * seg + self.px(4.0);
+        let picker_w = track_w + self.px(8.0);
+        let (lw, lh) = (size.cx + self.px(18.0) + picker_w, (size.cy + self.px(8.0)).max(track_h + self.px(8.0)));
         let screen = self.monitor_of(POINT { x: sel.right, y: sel.top });
         let mut r = RECT { left: sel.right - lw, top: sel.top - lh - self.px(6.0), right: sel.right, bottom: sel.top - self.px(6.0) };
         if r.top < screen.top + self.px(4.0) {
@@ -1855,15 +1901,22 @@ impl Overlay {
         }
         let dx = r.left.max(screen.left + self.px(4.0)) - r.left;
         r = RECT { left: r.left + dx, top: r.top, right: r.right + dx, bottom: r.bottom };
-        let mut text_rect = RECT { right: r.right - chips_w, ..r };
-        if settled {
-            let mut x = text_rect.right;
-            let y = r.top + (lh - chip) / 2;
-            for (code, _) in CHIPS {
-                self.inplace_chips.push((RECT { left: x, top: y, right: x + chip, bottom: y + chip }, code));
-                x += chip + self.px(2.0);
-            }
+        let track = RECT { left: r.right - self.px(4.0) - track_w, top: r.top + (lh - track_h) / 2, right: r.right - self.px(4.0), bottom: r.top + (lh - track_h) / 2 + track_h };
+        let mut text_rect = RECT { left: r.left + self.px(4.0), right: track.left - self.px(4.0), ..r };
+        for (k, (code, _)) in CHIPS.iter().enumerate() {
+            let x = track.left + self.px(2.0) + k as i32 * seg;
+            self.inplace_chips.push((RECT { left: x, top: track.top, right: x + seg, bottom: track.bottom }, code));
         }
+        self.inplace_track = Some(track);
+        let index = CHIPS.iter().position(|(c, _)| *c == current).unwrap_or(0) as i32;
+        // The bead: on the current language, or under the pointer while dragged.
+        let bead_x = if self.seg_drag {
+            (self.mouse.x - seg / 2).clamp(track.left + self.px(2.0), track.right - self.px(2.0) - seg)
+        } else {
+            track.left + self.px(2.0) + index * seg
+        };
+        let bead = RECT { left: bead_x, top: track.top + self.px(2.0), right: bead_x + seg, bottom: track.bottom - self.px(2.0) };
+        let under = ((bead_x + seg / 2 - track.left - self.px(2.0)) / seg).clamp(0, CHIPS.len() as i32 - 1) as usize;
         {
             let g = Gfx::new(dc);
             g.glass_shadow(r, (r.bottom - r.top) as f32 / 2.0, self.scale);
@@ -1874,23 +1927,87 @@ impl Overlay {
             if failed {
                 g.round_rect(r, (r.bottom - r.top) as f32 / 2.0, 0xC8B3261E, None);
             }
-            for (cr, code) in &self.inplace_chips {
-                let on = *code == current;
-                let hover = contains(cr, self.mouse);
-                if on || hover {
-                    g.round_rect(*cr, 5.0 * self.scale, if on { ACCENT } else { 0x30FFFFFF }, None);
-                }
+            let th = (track.bottom - track.top) as f32 / 2.0;
+            // The track, set into the glass; the bead raised on it, lit from above.
+            g.round_rect(track, th, if self.dark { 0x24FFFFFF } else { 0x16000000 }, Some((if self.dark { 0x18FFFFFF } else { 0x14000000 }, 0.6 * self.scale)));
+            if !self.seg_drag {
+                let bh = (bead.bottom - bead.top) as f32 / 2.0;
+                g.round_rect(bead, bh, if self.dark { 0x4CFFFFFF } else { 0xF8FFFFFF }, Some((if self.dark { 0x30FFFFFF } else { 0x22000000 }, 0.6 * self.scale)));
+                let shine = RECT { left: bead.left + self.px(3.0), top: bead.top + self.px(1.0), right: bead.right - self.px(3.0), bottom: bead.top + (bead.bottom - bead.top) / 2 };
+                g.round_rect(shine, bh * 0.8, if self.dark { 0x1AFFFFFF } else { 0x50FFFFFF }, None);
             }
         }
         SetBkMode(dc, TRANSPARENT);
         let old = SelectObject(dc, self.font.into());
-        SetTextColor(dc, if self.dark || failed { rgb(255, 255, 255) } else { rgb(28, 28, 30) });
-        DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        for ((cr, _), (_, label)) in self.inplace_chips.clone().iter().zip(CHIPS) {
+        let strong = if self.dark || failed { rgb(255, 255, 255) } else { rgb(28, 28, 30) };
+        SetTextColor(dc, strong);
+        DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        for (k, ((cr, _), (_, label))) in self.inplace_chips.clone().iter().zip(CHIPS).enumerate() {
             let mut rc = *cr;
+            let on = k == under;
+            SetTextColor(dc, if on { strong } else if self.dark { rgb(196, 196, 202) } else { rgb(86, 86, 92) });
             DrawTextW(dc, &mut wide(label), &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         SelectObject(dc, old);
+        // Pressed or dragged: the bead is a lens, what is under it (the labels) enlarged and
+        // bent at its rim, popping out of the track.
+        if self.seg_drag {
+            let (lw2, lh2) = ((seg as f32 * 1.22) as i32, ((track.bottom - track.top) as f32 * 1.55) as i32);
+            let (cx, cy) = (bead.left + seg / 2, (track.top + track.bottom) / 2);
+            let lens = RECT { left: cx - lw2 / 2, top: cy - lh2 / 2, right: cx - lw2 / 2 + lw2, bottom: cy - lh2 / 2 + lh2 };
+            self.lens(dc, lens, lh2 as f32 / 2.0);
+        }
+    }
+
+    /// The segmented picker's lens at `r`: the back buffer under it, magnified and bent
+    /// (glass::lens), over a soft shadow.
+    unsafe fn lens(&mut self, dc: HDC, r: RECT, radius: f32) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let m = self.px(8.0);
+        let (x0, y0) = ((r.left - m).max(0), (r.top - m).max(0));
+        let (x1, y1) = ((r.right + m).min(self.w), (r.bottom + m).min(self.h));
+        if w < 4 || h < 4 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let _ = GdiFlush();
+        let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut back = Vec::with_capacity(bw * bh * 4);
+        {
+            let src = self.back.pixels();
+            for y in y0..y1 {
+                let i = ((y * self.w + x0) * 4) as usize;
+                back.extend_from_slice(&src[i..i + bw * 4]);
+            }
+        }
+        let glass = crate::glass::lens(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, 1.28);
+        {
+            let g = Gfx::new(dc);
+            g.glass_shadow(r, radius, self.scale);
+        }
+        let _ = GdiFlush();
+        let (sw, sh) = (self.w, self.h);
+        let dst = self.back.pixels_mut();
+        for y in 0..h {
+            let dy = r.top + y;
+            if dy < 0 || dy >= sh {
+                continue;
+            }
+            for x in 0..w {
+                let dx = r.left + x;
+                if dx < 0 || dx >= sw {
+                    continue;
+                }
+                let s = ((y * w + x) * 4) as usize;
+                let a = glass[s + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let d = ((dy * sw + dx) * 4) as usize;
+                for c in 0..3 {
+                    dst[d + c] = (glass[s + c] as u32 + dst[d + c] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
     }
 
     fn take_translation(&mut self) {
@@ -2120,8 +2237,10 @@ impl Overlay {
         if self.trans_click(p) {
             return;
         }
-        if let Some(code) = self.inplace_chips.iter().find(|(r, _)| contains(r, p)).map(|c| c.1) {
-            self.retarget_inplace(code);
+        // The language picker: pressed, its bead becomes a lens that follows the pointer; the
+        // language changes on release (mouse_up).
+        if self.inplace.is_some() && self.inplace_track.is_some_and(|t| contains(&t, p)) {
+            self.seg_drag = true;
             return;
         }
         self.tip = None;
@@ -2248,6 +2367,13 @@ impl Overlay {
 
     fn mouse_up(&mut self, p: POINT) {
         let p = clamp_point(p, &self.bounds());
+        if std::mem::take(&mut self.seg_drag) {
+            let picked = self.inplace_chips.iter().min_by_key(|(r, _)| ((r.left + r.right) / 2 - p.x).abs()).map(|c| c.1);
+            if let Some(code) = picked.filter(|c| *c != self.inplace_current) {
+                self.retarget_inplace(code);
+            }
+            return;
+        }
         if let Some(i) = self.pressed.take() {
             if self.slot_at(p) == Some(i) {
                 if let Some((item, _, _)) = SLOTS[i] {
@@ -2437,8 +2563,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == TEST_TIMER => {
             let _ = KillTimer(Some(hwnd), TEST_TIMER);
-            with(|o| o.test_dump());
-            with(|o| o.finish(None));
+            match TEST_PICKER.load(Ordering::Relaxed) {
+                // The picker at rest; then its bead pressed and dragged between 英 and 日.
+                1 => {
+                    with(|o| o.test_dump_picker(TEST_PICKER_OUT[0]));
+                    TEST_PICKER.store(2, Ordering::Relaxed);
+                    with(|o| {
+                        if let (Some(a), Some(b)) = (o.inplace_chips.get(1), o.inplace_chips.get(2)) {
+                            o.mouse = POINT { x: (a.0.left + a.0.right) / 2 + (b.0.left - a.0.left) * 2 / 5, y: (a.0.top + a.0.bottom) / 2 };
+                        }
+                        o.seg_drag = true;
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    SetTimer(Some(hwnd), TEST_TIMER, 500, None);
+                }
+                2 => {
+                    with(|o| o.test_dump_picker(TEST_PICKER_OUT[1]));
+                    TEST_PICKER.store(0, Ordering::Relaxed);
+                    with(|o| o.seg_drag = false);
+                    with(|o| o.finish(None));
+                }
+                _ => {
+                    with(|o| o.test_dump());
+                    with(|o| o.finish(None));
+                }
+            }
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIP_TIMER => {
