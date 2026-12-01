@@ -21,11 +21,24 @@ interface Result {
 
 type View = { kind: "idle" } | { kind: "busy"; text: string } | { kind: "done"; result: Result } | { kind: "error"; message: string };
 
+/** What Rust asks the popup to show: 划词翻译, or 识别文字 from a screenshot. */
+interface Show {
+  mode: "translate" | "ocr";
+  text: string;
+  busy: boolean;
+  /** Who read it (识别文字), or why it failed. */
+  provider: string;
+  /** What QR codes in the picture say. */
+  codes: string[];
+}
+
 export function Popup() {
   const [original, setOriginal] = useState("");
   const [view, setView] = useState<View>({ kind: "idle" });
   const [pinned, setPinned] = useState(false);
   const [copied, setCopied] = useState(false);
+  /** 识别文字: reading, then the text to look over and edit; translating it switches to "translate". */
+  const [ocr, setOcr] = useState<{ busy: boolean; provider: string; codes: string[] } | null>(null);
   const job = useRef(0);
   const box = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(pinned);
@@ -50,21 +63,29 @@ export function Popup() {
     let off: (() => void)[] = [];
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      off.push(
-        await listen<string>("popup-text", (e) => {
-          setOriginal(e.payload);
+      const take = (m: Show) => {
+        setCopied(false);
+        if (m.mode === "ocr") {
+          job.current++;
+          setOcr({ busy: m.busy, provider: m.provider, codes: m.codes });
+          setOriginal(m.text);
+          setView({ kind: "idle" });
+          if (!m.busy) setPinned(true);
+        } else {
+          setOcr(null);
+          setOriginal(m.text);
           setPinned(false);
-          void translate(e.payload);
-        }),
+          void translate(m.text);
+        }
+      };
+      off.push(
+        await listen<Show>("popup-show", (e) => take(e.payload)),
         await listen<{ job: number; text: string }>("translate-text-partial", (e) => {
           if (e.payload.job === job.current) setView((v) => (v.kind === "busy" ? { kind: "busy", text: e.payload.text } : v));
         }),
       );
-      const first = await invoke<string | null>("popup_text");
-      if (first !== null) {
-        setOriginal(first);
-        void translate(first);
-      }
+      const first = await invoke<Show | null>("popup_text");
+      if (first) take(first);
     })();
     return () => off.forEach((f) => f());
   }, [translate]);
@@ -105,8 +126,8 @@ export function Popup() {
     <div className="popup" ref={box}>
       <header data-tauri-drag-region>
         <Languages size={14} strokeWidth={2} />
-        <span data-tauri-drag-region>{view.kind === "done" ? `划词翻译 → ${view.result.target}` : "划词翻译"}</span>
-        {view.kind === "done" && <small data-tauri-drag-region>{view.result.provider}</small>}
+        <span data-tauri-drag-region>{ocr ? (ocr.busy ? "正在识别文字…" : "识别出的文字") : view.kind === "done" ? `翻译 → ${view.result.target}` : "翻译"}</span>
+        {(ocr ? !ocr.busy && ocr.provider : view.kind === "done") && <small data-tauri-drag-region>{ocr ? ocr.provider : view.kind === "done" ? view.result.provider : ""}</small>}
         <button className="icon-btn" onClick={() => setPinned(!pinned)} aria-pressed={pinned} aria-label={pinned ? "取消固定" : "固定"} data-tip={pinned ? "取消固定" : "固定（点别处不关闭）"}>
           {pinned ? <PinOff size={13} strokeWidth={2} /> : <Pin size={13} strokeWidth={2} />}
         </button>
@@ -117,21 +138,52 @@ export function Popup() {
       <textarea
         className="popup-original soft-scroll"
         value={original}
-        rows={Math.min(4, Math.max(1, original.split("\n").length, Math.ceil(original.length / 34)))}
+        rows={Math.min(ocr ? 12 : 4, Math.max(ocr ? 3 : 1, original.split("\n").length, Math.ceil(original.length / 34)))}
         onChange={(e) => setOriginal(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
+            setOcr(null);
             void translate(original);
           }
         }}
-        placeholder="选中的文字（可以修改，Ctrl+Enter 重新翻译）"
+        placeholder={ocr ? (ocr.busy ? "" : "没有识别到文字") : "选中的文字（可以修改，Ctrl+Enter 重新翻译）"}
         spellCheck={false}
       />
-      {view.kind === "busy" && !view.text && <div className="tp-busy" aria-busy="true" />}
+      {((view.kind === "busy" && !view.text) || ocr?.busy) && <div className="tp-busy" aria-busy="true" />}
+      {ocr && ocr.codes.length > 0 && (
+        <div className="popup-codes">
+          {ocr.codes.map((c) => (
+            <div key={c} className="popup-code">
+              <span title={c}>二维码：{c}</span>
+              {/^https?:\/\//i.test(c) ? (
+                <button className="btn small" onClick={() => void invoke("open_link", { url: c })}>
+                  打开链接
+                </button>
+              ) : (
+                <button className="btn small" onClick={() => void navigator.clipboard.writeText(c)}>
+                  复制
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {ocr && !ocr.busy && (
+        <footer>
+          <button className="btn small" disabled={!original.trim()} onClick={() => (setOcr(null), void translate(original))}>
+            <Languages size={13} strokeWidth={2} />
+            翻译
+          </button>
+          <button className="btn small primary" disabled={!original.trim()} onClick={() => void navigator.clipboard.writeText(original).then(() => (setCopied(true), window.setTimeout(() => setCopied(false), 1200)))}>
+            <Copy size={13} strokeWidth={2} />
+            {copied ? "已复制" : "复制文字"}
+          </button>
+        </footer>
+      )}
       {shown && <p className="popup-text soft-scroll">{shown}</p>}
       {view.kind === "error" && <p className="popup-error">{view.message}</p>}
-      {(view.kind === "done" || view.kind === "error") && (
+      {!ocr && (view.kind === "done" || view.kind === "error") && (
         <footer>
           <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
             {TARGET_CHIPS.map((c) => {

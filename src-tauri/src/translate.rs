@@ -237,6 +237,51 @@ pub struct Paragraph {
 
 /// The paragraphs of `text_of`, in reading order, with where each one is.
 pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
+    // Vertical columns (top to bottom, right to left) are paragraphs of their own kind.
+    let vertical = |l: &&crate::detect::Line| {
+        let r = rect_of(&l.words);
+        l.words.len() >= 2 && r.h >= 1.5 * r.w && l.words.windows(2).all(|p| p[1].rect.y >= p[0].rect.y - 0.3 * p[0].rect.h)
+    };
+    let (columns, lines): (Vec<&crate::detect::Line>, Vec<&crate::detect::Line>) = lines.iter().partition(vertical);
+    let lines: Vec<crate::detect::Line> = lines.into_iter().cloned().collect();
+    let mut out = horizontal_paragraphs(&lines);
+    out.extend(vertical_paragraphs(&columns));
+    out
+}
+
+/// Columns of vertical text, right to left; neighbouring columns of the same height range join
+/// into one paragraph.
+fn vertical_paragraphs(columns: &[&crate::detect::Line]) -> Vec<Paragraph> {
+    use crate::detect::Rect;
+    let mut cols: Vec<(Rect, String)> = columns
+        .iter()
+        .map(|l| (rect_of(&l.words), l.words.iter().map(|w| w.text.as_str()).collect::<String>()))
+        .filter(|(_, t)| !t.trim().is_empty())
+        .collect();
+    cols.sort_by(|a, b| (b.0.x + b.0.w).total_cmp(&(a.0.x + a.0.w)));
+    let mut out: Vec<Paragraph> = Vec::new();
+    for (r, t) in cols {
+        let joins = out.last().is_some_and(|p| {
+            let gap = p.rect.x - (r.x + r.w);
+            gap < 1.2 * r.w && (r.y - p.rect.y).abs() < 1.5 * r.w && !p.text.ends_with(['。', '！', '？', '.', '!', '?'])
+        });
+        match out.last_mut() {
+            Some(p) if joins => {
+                p.text.push_str(&t);
+                let o = p.rect;
+                let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
+                p.rect = Rect { x: x0, y: y0, w: (o.x + o.w).max(r.x + r.w) - x0, h: (o.y + o.h).max(r.y + r.h) - y0 };
+                p.rows += 1;
+            }
+            // For sizing a translation written across, a vertical column counts as rows of its width.
+            // (at least two, so the translation wraps inside the column's width).
+            _ => out.push(Paragraph { rect: r, text: t, rows: 2, row_h: r.w }),
+        }
+    }
+    out
+}
+
+fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
     use crate::detect::{Rect, Word};
     let mut rows = rows_of(lines);
 

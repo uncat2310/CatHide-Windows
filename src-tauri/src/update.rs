@@ -221,12 +221,17 @@ pub fn finish_update() {
 
 /// Opens one of this repository's pages in the default browser.
 pub fn open_page(url: &str) -> Result<(), String> {
-    use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     if !url.starts_with(PAGE_PREFIX) {
         return Err("只能打开猫猫藏藏的 GitHub 页面".into());
     }
+    open_url(url)
+}
+
+/// Any web address in the default browser (the caller checks it is http(s)).
+pub fn open_url(url: &str) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let r = unsafe { ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
     if r.0 as isize > 32 { Ok(()) } else { Err("无法打开浏览器".into()) }
 }

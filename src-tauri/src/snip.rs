@@ -23,6 +23,12 @@ pub enum Action {
     Copy,
     Save,
     Edit,
+    /// 识别文字: the text in a popup, editable.
+    Text,
+    /// 贴图: the shot pinned on the screen where it was.
+    Pin,
+    /// 长截图: the selected area scrolled and stitched (the shot is just its first screen).
+    Long,
 }
 
 /// A mark handed to the editor, in the captured image's pixels (top-left origin), so it stays
@@ -43,6 +49,8 @@ pub struct Shot {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub marks: Vec<PixelMark>,
+    /// Where its top-left corner was on the screen (virtual-screen pixels).
+    pub origin: (i32, i32),
 }
 
 const WM_APP_SNIP: u32 = WM_APP + 1;
@@ -622,11 +630,13 @@ enum Item {
     Copy,
     Ocr,
     Translate,
+    Pin,
+    Long,
 }
 
-/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 保存 精修 | ✕ ✓ — None is a separator.
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 贴图 长截图 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
-const SLOTS: [Option<(Item, u16, &str)>; 14] = [
+const SLOTS: [Option<(Item, u16, &str)>; 16] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头：拖动画出，或点两下定起点和终点后右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊")),
@@ -635,7 +645,9 @@ const SLOTS: [Option<(Item, u16, &str)>; 14] = [
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
     Some((Item::Ocr, 0xE8C1, "识别文字 (O)")),
-    Some((Item::Translate, 0xF2B7, "翻译 (T)")),
+    Some((Item::Translate, 0xF2B7, "翻译 (T)：译文直接替换原文")),
+    Some((Item::Pin, 0xE718, "贴图 (P)：钉在屏幕上")),
+    Some((Item::Long, 0xEC8F, "长截图 (L)：自动往下滚动拼接")),
     Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
     Some((Item::Edit, 0xE9E9, "精修 (E)：送进猫猫藏藏继续打码")),
     None,
@@ -836,6 +848,8 @@ const BOTTOM: u8 = 8;
 struct Overlay {
     w: i32,
     h: i32,
+    /// The virtual screen's top-left: overlay (0, 0) on the screen.
+    origin: POINT,
     src: Surface,
     dim: Surface,
     back: Surface,
@@ -970,6 +984,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         *o.borrow_mut() = Some(Overlay {
             w,
             h,
+            origin,
             src,
             dim,
             back,
@@ -1261,7 +1276,7 @@ impl Overlay {
             self.ensure_blur();
         }
         let Some(out) = Surface::new(w, h) else {
-            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new() };
+            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), origin: (0, 0) };
         };
         let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
         let here = self.inplace.as_ref().is_some_and(|ip| ip.sel == r);
@@ -1294,7 +1309,7 @@ impl Overlay {
         } else {
             Vec::new()
         };
-        Shot { width: w as u32, height: h as u32, rgba, marks }
+        Shot { width: w as u32, height: h as u32, rgba, marks, origin: (self.origin.x + r.left, self.origin.y + r.top) }
     }
 
     // ----- layout and painting
@@ -1505,13 +1520,16 @@ impl Overlay {
             Item::Edit => self.perform(Action::Edit),
             Item::Cancel => self.finish(None),
             Item::Copy => self.perform(Action::Copy),
-            Item::Ocr => self.start_reading(false),
+            Item::Ocr => self.perform(Action::Text),
             Item::Translate => self.start_inplace(),
+            Item::Pin => self.perform(Action::Pin),
+            Item::Long => self.perform(Action::Long),
         }
     }
 
     /// 识别文字 / 翻译: reads the selection (marks burned in, so blurred text stays hidden) on a
     /// worker thread, then translates it if asked; the panel follows along through WM_APP_TRANS.
+    #[allow(dead_code)]
     fn start_reading(&mut self, translate: bool) {
         let Some(sel) = self.sel else { return };
         self.commit_pending_arrow();
@@ -2220,8 +2238,10 @@ impl Overlay {
         } else if self.sel.is_some() {
             match letter {
                 'e' => self.perform(Action::Edit),
-                'o' => self.start_reading(false),
+                'o' => self.perform(Action::Text),
                 't' => self.start_inplace(),
+                'p' => self.perform(Action::Pin),
+                'l' => self.perform(Action::Long),
                 _ => {}
             }
         }

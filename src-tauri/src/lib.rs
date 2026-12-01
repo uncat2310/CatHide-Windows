@@ -9,6 +9,10 @@ mod pdf;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod long;
+#[cfg(windows)]
+mod pin;
+#[cfg(windows)]
 mod selection;
 #[cfg(windows)]
 mod snip;
@@ -924,28 +928,62 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             snip::give_back_focus(previous);
         }
         snip::Action::Save => {
-            use tauri_plugin_dialog::DialogExt;
-            let mut dialog = app.dialog().file().set_title("保存截图").set_file_name(shot_name()).add_filter("PNG 图片", &["png"]);
-            let last = shot_dir_file(app).and_then(|f| std::fs::read_to_string(f).ok()).map(PathBuf::from).filter(|d| d.is_dir());
-            if let Some(dir) = last.or_else(|| app.path().desktop_dir().ok()) {
-                dialog = dialog.set_directory(dir);
-            }
-            if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
-                if let (Some(f), Some(dir)) = (shot_dir_file(app), path.parent()) {
-                    if let Some(d) = f.parent() {
-                        let _ = std::fs::create_dir_all(d);
-                    }
-                    let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
-                }
-                if let Ok(png) = encode_png(shot.width, shot.height, &shot.rgba) {
-                    let _ = std::fs::write(path, png);
-                }
-            }
+            save_shot(app, &shot.rgba, shot.width, shot.height);
             snip::give_back_focus(previous);
+        }
+        snip::Action::Text => ocr_popup(app, shot),
+        snip::Action::Pin => {
+            let save_app = app.clone();
+            pin::show(
+                shot.rgba,
+                shot.width,
+                shot.height,
+                shot.origin,
+                std::sync::Arc::new(|rgba: &[u8], w: u32, h: u32| drop(clipboard_image(w, h, rgba))),
+                std::sync::Arc::new(move |rgba: &[u8], w: u32, h: u32| save_shot(&save_app, rgba, w, h)),
+            );
+        }
+        snip::Action::Long => {
+            let area = windows::Win32::Foundation::RECT { left: shot.origin.0, top: shot.origin.1, right: shot.origin.0 + shot.width as i32, bottom: shot.origin.1 + shot.height as i32 };
+            drop(shot);
+            let app = app.clone();
+            long::capture(area, move |rgba, w, h| {
+                // On the clipboard, and into the main window to look over, crop or mask.
+                let _ = clipboard_image(w, h, &rgba);
+                let Ok(png) = encode_png(w, h, &rgba) else { return };
+                *CAPTURE_MARKS.lock().unwrap() = "[]".into();
+                *CAPTURE.lock().unwrap() = Some(png);
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.emit("capture-ready", ());
+                }
+                open_main(&app);
+            });
         }
     }
     if app.get_webview_window("main").is_none() {
         trim_memory_soon();
+    }
+}
+
+/// 保存 (and the pin's 另存为): a PNG where the user picks, starting in the folder used last.
+#[cfg(windows)]
+fn save_shot(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file().set_title("保存截图").set_file_name(shot_name()).add_filter("PNG 图片", &["png"]);
+    let last = shot_dir_file(app).and_then(|f| std::fs::read_to_string(f).ok()).map(PathBuf::from).filter(|d| d.is_dir());
+    if let Some(dir) = last.or_else(|| app.path().desktop_dir().ok()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
+        if let (Some(f), Some(dir)) = (shot_dir_file(app), path.parent()) {
+            if let Some(d) = f.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+        }
+        if let Ok(png) = encode_png(width, height, rgba) {
+            let _ = std::fs::write(path, png);
+        }
     }
 }
 
@@ -1335,20 +1373,55 @@ fn set_select_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, 
 
 // ---- 划词翻译: the popup beside the mouse ----
 
-/// The text the popup is to translate (it may still be loading when the hotkey fires).
-static POPUP_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// What the popup shows: "translate" (划词翻译) or "ocr" (识别文字 from a screenshot, editable,
+/// with what QR codes in it say).
+#[derive(serde::Serialize, Clone, Default)]
+struct PopupShow {
+    mode: &'static str,
+    text: String,
+    /// Still reading the picture.
+    busy: bool,
+    provider: String,
+    codes: Vec<String>,
+}
+
+/// The popup's content (it may still be loading when it is asked to show).
+static POPUP_TEXT: std::sync::Mutex<Option<PopupShow>> = std::sync::Mutex::new(None);
 
 /// The hotkey: the selected text into the popup beside the mouse pointer.
 #[cfg(windows)]
 fn selection_popup(app: &AppHandle) {
+    let text = selection::selected_text().map(|t| t.trim().to_string()).unwrap_or_default();
+    show_popup(app, PopupShow { mode: "translate", text, ..Default::default() }, true);
+}
+
+/// 识别文字 from the screenshot: the popup at once (reading…), then the text, editable.
+#[cfg(windows)]
+fn ocr_popup(app: &AppHandle, shot: snip::Shot) {
+    show_popup(app, PopupShow { mode: "ocr", busy: true, ..Default::default() }, true);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut bgra = shot.rgba;
+        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        let codes = detect::code_texts(&bgra, shot.width, shot.height);
+        let show = match translate::read_picture(&bgra, shot.width, shot.height) {
+            Ok((text, provider)) => PopupShow { mode: "ocr", text: text.trim().to_string(), provider, codes, busy: false },
+            Err(e) => PopupShow { mode: "ocr", text: String::new(), provider: e, codes, busy: false },
+        };
+        show_popup(&app, show, false);
+    });
+}
+
+/// Shows the popup with `show` (beside the pointer when `place_it`).
+#[cfg(windows)]
+fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let text = selection::selected_text().map(|t| t.trim().to_string()).unwrap_or_default();
     let mut at = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut at);
     }
-    *POPUP_TEXT.lock().unwrap() = Some(text.clone());
+    *POPUP_TEXT.lock().unwrap() = Some(show.clone());
     let w = match app.get_webview_window("popup") {
         Some(w) => w,
         None => {
@@ -1372,13 +1445,66 @@ fn selection_popup(app: &AppHandle) {
             }
         }
     };
-    let scale = w.scale_factor().unwrap_or(1.0);
-    let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new((400.0 * scale) as u32, (220.0 * scale) as u32));
-    let (x, y) = place(at.x, at.y + (14.0 * scale) as i32, size.width as i32, size.height as i32);
-    let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
-    let _ = w.show();
-    let _ = w.set_focus();
-    let _ = w.emit_to("popup", "popup-text", text);
+    if place_it {
+        let scale = w.scale_factor().unwrap_or(1.0);
+        let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new((400.0 * scale) as u32, (220.0 * scale) as u32));
+        let (x, y) = place(at.x, at.y + (14.0 * scale) as i32, size.width as i32, size.height as i32);
+        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    let _ = w.emit_to("popup", "popup-show", show);
+}
+
+/// 贴到屏幕 from the main window: the picture (raw RGBA; headers x-width, x-height) pinned near
+/// the pointer, shrunk to fit the screen when it is larger.
+#[tauri::command]
+fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
+    let dim = |name: &str| -> Result<u32, String> {
+        request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
+    };
+    let (w, h) = (dim("x-width")?, dim("x-height")?);
+    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片尺寸和数据不符".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        let save_app = app.clone();
+        pin::show(
+            rgba.clone(),
+            w,
+            h,
+            (at.x - (w as i32).min(600) / 2, at.y - (h as i32).min(400) / 2),
+            std::sync::Arc::new(|rgba: &[u8], w: u32, h: u32| drop(clipboard_image(w, h, rgba))),
+            std::sync::Arc::new(move |rgba: &[u8], w: u32, h: u32| save_shot(&save_app, rgba, w, h)),
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, rgba);
+        Err("这个平台暂不支持".into())
+    }
+}
+
+/// Opens a link from a QR code in the browser (only web addresses).
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return Err("只能打开网址".into());
+    }
+    #[cfg(windows)]
+    return update::open_url(u);
+    #[cfg(not(windows))]
+    Err("这个平台暂不支持".into())
 }
 
 /// Win 11's rounded corners for the frameless popup.
@@ -1416,7 +1542,7 @@ fn place(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
 
 /// The popup page asks what to translate when it has just loaded.
 #[tauri::command]
-fn popup_text() -> Option<String> {
+fn popup_text() -> Option<PopupShow> {
     POPUP_TEXT.lock().unwrap().clone()
 }
 
@@ -1503,7 +1629,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

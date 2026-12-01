@@ -1,4 +1,6 @@
 import { Copy, Languages, TextSelect, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { codeOfTarget, TARGET_CHIPS, type TargetLang } from "../lib/translate";
 import type { Translated } from "../lib/translate";
 import { Glass } from "./Glass";
 
@@ -51,7 +53,8 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
         </div>
       )}
       {view.kind === "error" && <p className="tp-error">{view.message}</p>}
-      {view.kind === "done" && (
+      {view.kind === "done" && view.ocr && <EditableText key={view.result.text} text={view.result.text} onCopy={onCopy} />}
+      {view.kind === "done" && !view.ocr && (
         <>
           <div className="tp-scroll soft-scroll">
             {!view.ocr && (
@@ -71,5 +74,66 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
         </>
       )}
     </Glass>
+  );
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+/** 识别文字's result: the text to correct by hand, then copy or translate (translation below). */
+function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) => void }) {
+  const [value, setValue] = useState(text);
+  const [tr, setTr] = useState<{ busy: boolean; text: string; target?: string; error?: string } | null>(null);
+  const job = useRef(1000);
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      off = await listen<{ job: number; text: string }>("translate-text-partial", (e) => {
+        if (e.payload.job === job.current) setTr((t) => (t?.busy ? { ...t, text: e.payload.text } : t));
+      });
+    });
+    return () => off?.();
+  }, []);
+  const translate = async (target?: TargetLang) => {
+    const mine = ++job.current;
+    setTr({ busy: true, text: "" });
+    try {
+      const r = await invoke<{ text: string; target: string }>("translate_text", { text: value, job: mine, target: target ?? null });
+      if (mine === job.current) setTr({ busy: false, text: r.text, target: r.target });
+    } catch (e) {
+      if (mine === job.current) setTr({ busy: false, text: "", error: String(e) });
+    }
+  };
+  return (
+    <>
+      <textarea className="tp-edit soft-scroll" value={value} onChange={(e) => setValue(e.target.value)} spellCheck={false} aria-label="识别出的文字（可以修改）" />
+      {tr?.busy && !tr.text && <div className="tp-busy" aria-busy="true" />}
+      {tr?.text && <p className="tp-text tp-scroll soft-scroll">{tr.text}</p>}
+      {tr?.error && <p className="tp-error">{tr.error}</p>}
+      <footer>
+        {tr && !tr.busy && (
+          <span className="tr-seg lang-chips" role="radiogroup" aria-label="译成">
+            {TARGET_CHIPS.map((c) => {
+              const on = !!tr.target && codeOfTarget(tr.target) === c.id;
+              return (
+                <button key={c.id} role="radio" aria-checked={on} className={on ? "on" : ""} onClick={() => void translate(c.id)}>
+                  {c.label}
+                </button>
+              );
+            })}
+          </span>
+        )}
+        <button className="btn small" disabled={!value.trim() || tr?.busy} onClick={() => void translate()}>
+          <Languages size={13} strokeWidth={2} />
+          翻译
+        </button>
+        <button className="btn small primary" disabled={!value.trim()} onClick={() => onCopy(tr?.text && !tr.busy ? tr.text : value)}>
+          <Copy size={13} strokeWidth={2} />
+          {tr?.text && !tr.busy ? "复制译文" : "复制文字"}
+        </button>
+      </footer>
+    </>
   );
 }

@@ -841,3 +841,13 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: var(-
 .lang-chips { margin-right: auto; }
 .lang-chips button { height: 24px; padding: 0 9px; }
 .popup footer, .inplace-bar footer { align-items: center; gap: 6px; }
+.popup-codes { display: grid; gap: 4px; }
+.popup-code { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-78); }
+.popup-code span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.popup footer .btn:first-child:not(.primary) { margin-left: auto; }
+.translate-panel .tp-edit {
+  width: 100%; box-sizing: border-box; min-height: 120px; max-height: 40vh; resize: vertical; border: 1px solid var(--fg-16); border-radius: 8px; padding: 8px 10px;
+  background: var(--fg-08); color: var(--fg); font: inherit; font-size: 13.5px; line-height: 1.55; outline: none;
+}
+.translate-panel .tp-edit:focus { border-color: var(--accent); }
+.translate-panel footer { gap: 6px; align-items: center; }
