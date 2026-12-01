@@ -192,7 +192,9 @@ fn rows_of(lines: &[crate::detect::Line]) -> Vec<Row<'_>> {
             let near = rows.len() > first
                 && rows.last().is_some_and(|row: &Row| {
                     let o = row.rect;
-                    r.x - (o.x + o.w) < 3.0 * r.h.min(o.h)
+                    // Close enough to be one line of text; further apart, separate items (tabs,
+                    // menu entries, table cells) that stay where they are.
+                    r.x - (o.x + o.w) < 1.5 * r.h.min(o.h)
                 });
             if near {
                 let row = rows.last_mut().unwrap();
@@ -287,11 +289,16 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
 
     // 2. Each row's text.
     let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
-    let row_text = |row: &mut Row| -> String {
+    // A row's text, split where it has a wide gap: items laid out apart on one line (a page's
+    // tabs, a table's cells, a menu) stay apart, each where it was.
+    let row_text = |row: &mut Row| -> Vec<(Rect, String)> {
         row.segs.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        let mut out: Vec<(Rect, String)> = Vec::new();
         let mut s = String::new();
+        let (mut x0, mut x1) = (f32::MAX, f32::MIN);
         let mut prev: Option<&Word> = None;
         let mut edge = f32::MIN;
+        let rr = row.rect;
         for (seg_i, (_, words)) in row.segs.iter().enumerate() {
             for (i, w) in words.iter().enumerate() {
                 let centre = w.rect.x + w.rect.w / 2.0;
@@ -299,6 +306,15 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 if centre < edge {
                     continue;
                 }
+                if let Some(p) = prev {
+                    let apart = w.rect.x - (p.rect.x + p.rect.w);
+                    if apart > 1.3 * p.rect.h.max(w.rect.h).max(rr.h * 0.6) && !s.trim().is_empty() {
+                        out.push((Rect { x: x0, y: rr.y, w: x1 - x0, h: rr.h }, std::mem::take(&mut s)));
+                        (x0, x1) = (f32::MAX, f32::MIN);
+                    }
+                }
+                x0 = x0.min(w.rect.x);
+                x1 = x1.max(w.rect.x + w.rect.w);
                 // Korean is written with spaces between words, and Windows OCR's words are those.
                 let hangul = |c: char| matches!(c as u32, 0xAC00..=0xD7AF);
                 let latin = (s.chars().last().is_some_and(|a| !is_cjk(a)) && w.text.chars().next().is_some_and(|b| !is_cjk(b)))
@@ -324,9 +340,12 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
                 prev = Some(w);
             }
         }
-        s
+        if !s.trim().is_empty() {
+            out.push((Rect { x: x0, y: rr.y, w: x1 - x0, h: rr.h }, s));
+        }
+        out
     };
-    let texts: Vec<(Rect, String)> = rows.iter_mut().map(|row| (row.rect, row_text(row))).filter(|(_, t)| !t.is_empty()).collect();
+    let texts: Vec<(Rect, String)> = rows.iter_mut().flat_map(|row| row_text(row)).filter(|(_, t)| !t.trim().is_empty()).collect();
 
     // 3. Columns: a row joins the column right above it when they overlap sideways and sit close
     //    (a chat's contact list and its messages, a page's two columns stay apart).
