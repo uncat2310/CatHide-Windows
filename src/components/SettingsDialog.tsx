@@ -115,10 +115,14 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
 
         {snip.available && (
           <section className="settings-sec">
-            <h3>截图</h3>
+            <h3>截图与划词</h3>
             <SnipKey>
               截图快捷键
-              <Help>在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 O 识别文字、按 T 翻译，按 E 送进这里精修。</Help>
+              <Help>在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 O 识别文字、按 T 把译文直接替换到截图里，按 E 送进这里精修。</Help>
+            </SnipKey>
+            <SnipKey kind="select">
+              划词翻译快捷键
+              <Help>在网页、文档、聊天里选中文字后按下，鼠标旁边弹出译文。能选中的文字用它比截图翻译更准、更快。</Help>
             </SnipKey>
           </section>
         )}

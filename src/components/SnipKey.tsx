@@ -7,8 +7,8 @@ import { standaloneKey, useSnipHotkey, type SnipHotkey } from "../lib/snipHotkey
  * The system-wide screenshot hotkey: click, then press the new combination (Esc cancels). Used in
  * settings and on the welcome page. `children` renders the label beside it.
  */
-export function SnipKey({ children, compact }: { children?: React.ReactNode; compact?: boolean }) {
-  const snip = useSnipHotkey();
+export function SnipKey({ children, compact, kind = "snip" }: { children?: React.ReactNode; compact?: boolean; kind?: "snip" | "select" }) {
+  const snip = useSnipHotkey(kind);
   const [recording, setRecording] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const snipRef = useRef<SnipHotkey>(snip);
@@ -49,12 +49,12 @@ export function SnipKey({ children, compact }: { children?: React.ReactNode; com
       <div className="switch-line">
         <span>{children}</span>
         <span className="snip-key">
-          <button className={recording ? "kbd recording" : "kbd"} onClick={() => record(!recording)} aria-label={`截图快捷键：${snip.enabled ? snip.label : "未设置"}，点击修改`}>
+          <button className={recording ? "kbd recording" : "kbd"} onClick={() => record(!recording)} aria-label={`${kind === "snip" ? "截图" : "划词翻译"}快捷键：${snip.enabled ? snip.label : "未设置"}，点击修改`}>
             {recording ? "按下新的快捷键…" : snip.enabled ? snip.label : "未设置"}
           </button>
           {!compact && (
             <>
-              <button className="icon-btn" disabled={snip.enabled && snip.label === "F1"} onClick={() => (setNote(null), snip.setDefault())} aria-label="恢复默认的 F1" data-tip="恢复默认 F1">
+              <button className="icon-btn" disabled={snip.enabled && snip.label === snip.defaultLabel} onClick={() => (setNote(null), snip.setDefault())} aria-label={`恢复默认的 ${snip.defaultLabel}`} data-tip={`恢复默认 ${snip.defaultLabel}`}>
                 <RotateCcw size={13} strokeWidth={2} />
               </button>
               <button className="icon-btn" disabled={!snip.enabled} onClick={() => (setNote(null), snip.disable())} aria-label="不用快捷键" data-tip="不用快捷键">
@@ -65,7 +65,7 @@ export function SnipKey({ children, compact }: { children?: React.ReactNode; com
         </span>
       </div>
       {note && <small className="warn">{note}</small>}
-      {!note && snip.enabled && !snip.ok && <small className="warn">{snip.label} 已被其他程序（例如 Snipaste）占用，请换一个。</small>}
+      {!note && snip.enabled && !snip.ok && <small className="warn">{snip.label} 已被其他程序{kind === "snip" ? "（例如 Snipaste）" : ""}占用，请换一个。</small>}
     </div>
   );
 }

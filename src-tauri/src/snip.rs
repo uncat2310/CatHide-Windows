@@ -49,8 +49,44 @@ const WM_APP_SNIP: u32 = WM_APP + 1;
 const WM_APP_HOTKEY: u32 = WM_APP + 2;
 /// A translation job reported progress (see TRANS_INBOX).
 const WM_APP_TRANS: u32 = WM_APP + 3;
+/// A 原位翻译 job reported progress (see INPLACE_INBOX).
+const WM_APP_INPLACE: u32 = WM_APP + 5;
+/// Register / change the 划词翻译 hotkey (id 2) on the hotkey thread.
+const WM_APP_HOTKEY2: u32 = WM_APP + 4;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static HOTKEY: AtomicBool = AtomicBool::new(false);
+static HOTKEY2: AtomicBool = AtomicBool::new(false);
+/// What the 划词翻译 hotkey does (set once at start); run on a thread of its own.
+static SELECTION: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Whether the 划词翻译 hotkey is registered.
+pub fn selection_hotkey_registered() -> bool {
+    HOTKEY2.load(Ordering::Relaxed)
+}
+
+/// Sets what the 划词翻译 hotkey does (once).
+pub fn on_selection_hotkey(f: impl Fn() + Send + Sync + 'static) {
+    let _ = SELECTION.set(Box::new(f));
+}
+
+/// Changes the 划词翻译 hotkey (`vk` 0 = none); true when Windows accepted it.
+pub fn set_selection_hotkey(mods: u32, vk: u32) -> bool {
+    let t = THREAD.load(Ordering::Relaxed);
+    if t == 0 {
+        return false;
+    }
+    let before = DONE.load(Ordering::Relaxed);
+    unsafe {
+        let _ = PostThreadMessageW(t, WM_APP_HOTKEY2, WPARAM(mods as usize), LPARAM(vk as isize));
+    }
+    for _ in 0..100 {
+        if DONE.load(Ordering::Relaxed) != before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    HOTKEY2.load(Ordering::Relaxed)
+}
 /// Bumped by the hotkey thread after each (re)registration, so `set_hotkey` can wait for it.
 static DONE: AtomicU32 = AtomicU32::new(0);
 
@@ -82,6 +118,17 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
         let _ = tx.send(ok);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
+                WM_HOTKEY if msg.wParam.0 == 2 => {
+                    if SELECTION.get().is_some() {
+                        std::thread::spawn(|| (SELECTION.get().unwrap())());
+                    }
+                }
+                WM_APP_HOTKEY2 => {
+                    let _ = UnregisterHotKey(None, 2);
+                    let (mods, vk) = (msg.wParam.0 as u32, msg.lParam.0 as u32);
+                    HOTKEY2.store(vk != 0 && RegisterHotKey(None, 2, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok(), Ordering::Relaxed);
+                    DONE.fetch_add(1, Ordering::Relaxed);
+                }
                 WM_HOTKEY | WM_APP_SNIP => {
                     let previous = GetForegroundWindow();
                     match run_overlay() {
@@ -639,6 +686,107 @@ enum TransMsg {
 /// Messages from the worker thread (job number first), read on WM_APP_TRANS.
 static TRANS_INBOX: std::sync::Mutex<Vec<(u32, TransMsg)>> = std::sync::Mutex::new(Vec::new());
 
+// ---------------------------------------------------------------------------------------------
+// 原位翻译 (T): each paragraph's translation painted over it inside the selection, in the colours
+// around it (layout in inplace.rs); copied / saved pictures include it.
+
+enum InPlaceStatus {
+    Reading,
+    Translating,
+    Done { target: &'static str },
+    Failed(String),
+}
+
+struct InPlaceShot {
+    /// The selection it was made for; another selection drops it.
+    sel: RECT,
+    status: InPlaceStatus,
+    blocks: Vec<crate::inplace::Block>,
+    translated: Vec<Option<String>>,
+    fits: Vec<Option<crate::inplace::Fit>>,
+}
+
+enum InPlaceMsg {
+    Blocks(Vec<crate::inplace::Block>),
+    Partial(Vec<Option<String>>),
+    Done(Result<(Vec<Option<String>>, &'static str), String>),
+}
+
+static INPLACE_INBOX: std::sync::Mutex<Vec<(u32, InPlaceMsg)>> = std::sync::Mutex::new(Vec::new());
+
+/// The face to write a language in ("简体中文", "英语", "日语", "韩语").
+fn face_for(target: &str) -> &'static str {
+    match target {
+        "英语" => "Segoe UI",
+        "日语" => "Yu Gothic UI",
+        "韩语" => "Malgun Gothic",
+        _ => "Microsoft YaHei UI",
+    }
+}
+
+/// The face for the language the translation is going into, before the answer says.
+fn face_now() -> &'static str {
+    match crate::translate::config().target.as_str() {
+        "en" => "Segoe UI",
+        "ja" => "Yu Gothic UI",
+        "ko" => "Malgun Gothic",
+        _ => "Microsoft YaHei UI",
+    }
+}
+
+unsafe fn face_font(size: f32, face: &str) -> HFONT {
+    let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
+    CreateFontW(-(size.round().max(1.0) as i32), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, PCWSTR(name.as_ptr()))
+}
+
+/// Paints the translations: all the cards, then all the text (a card never hides a neighbour's
+/// words). (`ox`, `oy`): where the picture's (0, 0) is on `dc`; `origin`: the selection's top-left
+/// on the screen copy, for frosted cards cut from `blur`.
+unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, blur: Option<&Surface>, origin: (i32, i32)) {
+    let items: Vec<(&crate::inplace::Fit, &crate::inplace::Block)> = ip.fits.iter().zip(&ip.blocks).filter_map(|(f, b)| f.as_ref().map(|f| (f, b))).collect();
+    if items.is_empty() {
+        return;
+    }
+    let card = |f: &crate::inplace::Fit| RECT {
+        left: ox + f.x.round() as i32,
+        top: oy + f.y.round() as i32,
+        right: ox + (f.x + f.w).round() as i32,
+        bottom: oy + (f.y + f.h).round() as i32,
+    };
+    if let Some(blur) = blur {
+        for (f, b) in &items {
+            if b.busy {
+                let r = card(f);
+                let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(blur.dc), origin.0 + r.left - ox, origin.1 + r.top - oy, SRCCOPY);
+            }
+        }
+    }
+    {
+        let g = Gfx::new(dc);
+        for (f, b) in &items {
+            let [r0, g0, b0] = b.bg;
+            let alpha: u32 = if b.busy { 0xB8 } else { 0xFF };
+            let argb = alpha << 24 | (r0 as u32) << 16 | (g0 as u32) << 8 | b0 as u32;
+            let radius = if b.busy { (f.h / 2.0).min(b.row_h * 0.18) } else { 2.0 };
+            g.round_rect(card(f), radius, argb, None);
+        }
+    }
+    SetBkMode(dc, TRANSPARENT);
+    for (f, b) in &items {
+        let font = face_font(f.size, face);
+        let old = SelectObject(dc, font.into());
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut tm);
+        SetTextColor(dc, rgb(b.fg[0], b.fg[1], b.fg[2]));
+        for (k, line) in f.lines.iter().enumerate() {
+            let y = oy as f32 + f.y + f.top + k as f32 * f.line_h + (f.line_h - tm.tmHeight as f32) / 2.0;
+            let _ = TextOutW(dc, ox + (f.x + f.pad_x).round() as i32, y.round() as i32, &wide(line));
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(font.into());
+    }
+}
+
 /// Puts text on the clipboard (owned by `hwnd`).
 unsafe fn set_clipboard_text(hwnd: HWND, text: &str) {
     use windows::Win32::Foundation::HANDLE;
@@ -706,6 +854,13 @@ struct Overlay {
     trans: Option<Trans>,
     /// Bumped for every translation, so a late answer for an old one is ignored.
     trans_job: u32,
+    /// 原位翻译 of the selection, and its job number (as `trans_job`).
+    inplace: Option<InPlaceShot>,
+    inplace_job: u32,
+    /// The face its translations are written in.
+    inplace_face: &'static str,
+    /// Holding \ shows the original under the translations.
+    comparing: bool,
     hover: Option<RECT>,
     sel: Option<RECT>,
     drag: Drag,
@@ -826,6 +981,10 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             hwnd: HWND::default(),
             trans: None,
             trans_job: 0,
+            inplace: None,
+            inplace_job: 0,
+            inplace_face: "Microsoft YaHei UI",
+            comparing: false,
             hover,
             sel: None,
             drag: Drag::None,
@@ -872,7 +1031,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         let _ = SetFocus(Some(hwnd));
         let mut msg = MSG::default();
         while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_HOTKEY || msg.message == WM_APP_SNIP {
+            if (msg.message == WM_HOTKEY && msg.wParam.0 != 2) || msg.message == WM_APP_SNIP {
                 // The shortcut again while selecting cancels, as on the Mac.
                 with(|o| o.finish(None));
                 continue;
@@ -1100,6 +1259,13 @@ impl Overlay {
             return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new() };
         };
         let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
+        let here = self.inplace.as_ref().is_some_and(|ip| ip.sel == r);
+        if here && self.inplace.as_ref().is_some_and(|ip| ip.blocks.iter().any(|b| b.busy)) {
+            self.ensure_blur();
+        }
+        if let Some(ip) = self.inplace.as_ref().filter(|_| here) {
+            draw_inplace(out.dc, 0, 0, ip, self.inplace_face, self.blur.as_ref(), (r.left, r.top));
+        }
         if !edit {
             draw_marks(out.dc, r.left, r.top, r, &self.marks, self.blur.as_ref(), self.scale);
         }
@@ -1178,6 +1344,17 @@ impl Overlay {
         let shown = self.sel.or(self.hover);
         if let Some(r) = shown {
             let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(self.src.dc), r.left, r.top, SRCCOPY);
+        }
+        if self.inplace.as_ref().is_some_and(|ip| Some(ip.sel) != self.sel) {
+            self.inplace = None;
+        }
+        if let (Some(sel), false) = (self.sel, self.comparing) {
+            if self.inplace.as_ref().is_some_and(|ip| ip.blocks.iter().any(|b| b.busy)) {
+                self.ensure_blur();
+            }
+            if let Some(ip) = &self.inplace {
+                draw_inplace(dc, sel.left, sel.top, ip, self.inplace_face, self.blur.as_ref(), (sel.left, sel.top));
+            }
         }
         if let Some(sel) = self.sel {
             let mut all = self.marks.clone();
@@ -1309,6 +1486,7 @@ impl Overlay {
             SelectObject(dc, old);
         }
         self.paint_translation(dc);
+        self.paint_inplace_status(dc);
         let _ = BitBlt(target, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
     }
 
@@ -1323,7 +1501,7 @@ impl Overlay {
             Item::Cancel => self.finish(None),
             Item::Copy => self.perform(Action::Copy),
             Item::Ocr => self.start_reading(false),
-            Item::Translate => self.start_reading(true),
+            Item::Translate => self.start_inplace(),
         }
     }
 
@@ -1366,6 +1544,139 @@ impl Overlay {
             post(TransMsg::Recognized(text.trim().to_string()));
             post(TransMsg::Done(crate::translate::translate_streaming(&text, &|so_far| post(TransMsg::Partial(so_far.to_string())))));
         });
+    }
+
+    /// 原位翻译 (T): reads the selection's paragraphs and translates them on a worker thread;
+    /// the translations appear over the originals as they come (WM_APP_INPLACE). T again: off.
+    fn start_inplace(&mut self) {
+        if self.inplace.is_some() {
+            self.inplace = None;
+            self.inplace_job += 1;
+            return;
+        }
+        let Some(sel) = self.sel else { return };
+        self.commit_pending_arrow();
+        self.tool = None;
+        self.trans = None;
+        let shot = unsafe { self.output(Action::Copy, sel) };
+        if shot.width == 0 {
+            return;
+        }
+        self.inplace_job += 1;
+        let job = self.inplace_job;
+        self.inplace_face = face_now();
+        self.inplace = Some(InPlaceShot { sel, status: InPlaceStatus::Reading, blocks: Vec::new(), translated: Vec::new(), fits: Vec::new() });
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let post = |m: InPlaceMsg| {
+                INPLACE_INBOX.lock().unwrap().push((job, m));
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_INPLACE, WPARAM(0), LPARAM(0));
+                }
+            };
+            let (w, h) = (shot.width, shot.height);
+            let mut bgra = shot.rgba.clone();
+            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
+            drop(bgra);
+            let paras = crate::translate::paragraphs_of(&lines);
+            if paras.is_empty() {
+                return post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
+            }
+            let blocks: Vec<crate::inplace::Block> = paras
+                .iter()
+                .map(|p| {
+                    let (bg, fg, busy) = crate::translate::colours_of(&shot.rgba, w, h, &p.rect, p.row_h);
+                    crate::inplace::Block { x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, rows: p.rows, row_h: p.row_h, bg, fg, busy }
+                })
+                .collect();
+            post(InPlaceMsg::Blocks(blocks));
+            let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
+            let r = crate::translate::translate_paragraphs(&texts, &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
+            post(InPlaceMsg::Done(r.map(|(done, target, _)| (done, target))));
+        });
+    }
+
+    fn take_inplace(&mut self) {
+        let msgs = std::mem::take(&mut *INPLACE_INBOX.lock().unwrap());
+        let mut changed = false;
+        for (job, m) in msgs {
+            let Some(ip) = self.inplace.as_mut().filter(|_| job == self.inplace_job) else { continue };
+            match m {
+                InPlaceMsg::Blocks(b) => {
+                    ip.blocks = b;
+                    ip.status = InPlaceStatus::Translating;
+                }
+                InPlaceMsg::Partial(t) => ip.translated = t,
+                InPlaceMsg::Done(Ok((t, target))) => {
+                    ip.translated = t;
+                    ip.status = InPlaceStatus::Done { target };
+                    self.inplace_face = face_for(target);
+                }
+                InPlaceMsg::Done(Err(e)) => ip.status = InPlaceStatus::Failed(e),
+            }
+            changed = true;
+        }
+        if changed {
+            self.fit_inplace();
+        }
+    }
+
+    /// Lays out the translations, measuring with the face they are drawn in.
+    fn fit_inplace(&mut self) {
+        let face = self.inplace_face;
+        let dc = self.back.dc;
+        let Some(ip) = self.inplace.as_mut() else { return };
+        let width = (ip.sel.right - ip.sel.left) as f32;
+        // Width at 100 px, scaled: text width grows in step with the font size.
+        let cache = RefCell::new(std::collections::HashMap::<String, f32>::new());
+        let font = unsafe { face_font(100.0, face) };
+        let measure = |t: &str, size: f32| -> f32 {
+            let w100 = *cache.borrow_mut().entry(t.to_string()).or_insert_with(|| unsafe {
+                let old = SelectObject(dc, font.into());
+                let mut sz = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &wide(t), &mut sz);
+                SelectObject(dc, old);
+                sz.cx as f32
+            });
+            w100 * size / 100.0
+        };
+        ip.fits = crate::inplace::fit_all(&ip.blocks, &ip.translated, width, &measure);
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+    }
+
+    /// The 原位翻译 status beside the selection's top-right corner.
+    unsafe fn paint_inplace_status(&mut self, dc: HDC) {
+        let (Some(ip), Some(sel)) = (self.inplace.as_ref(), self.sel) else { return };
+        let total = ip.blocks.len();
+        let done = ip.translated.iter().filter(|t| t.is_some()).count();
+        let text = match &ip.status {
+            InPlaceStatus::Reading => "正在识别文字…".to_string(),
+            InPlaceStatus::Translating => format!("正在翻译 {done}/{total} 段…"),
+            InPlaceStatus::Done { target } => format!("已译为{target} · 按住 \\ 看原文 · 再按 T 关闭"),
+            InPlaceStatus::Failed(e) => format!("翻译没有完成：{e}"),
+        };
+        let size = self.text_size(dc, self.font, &text);
+        let (lw, lh) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
+        let screen = self.monitor_of(POINT { x: sel.right, y: sel.top });
+        let mut r = RECT { left: sel.right - lw, top: sel.top - lh - self.px(6.0), right: sel.right, bottom: sel.top - self.px(6.0) };
+        if r.top < screen.top + self.px(4.0) {
+            r = RECT { left: sel.right - lw - self.px(6.0), top: sel.top + self.px(6.0), right: sel.right - self.px(6.0), bottom: sel.top + self.px(6.0) + lh };
+        }
+        let dx = r.left.max(screen.left + self.px(4.0)) - r.left;
+        r = RECT { left: r.left + dx, top: r.top, right: r.right + dx, bottom: r.bottom };
+        {
+            let g = Gfx::new(dc);
+            let fill = if matches!(ip.status, InPlaceStatus::Failed(_)) { 0xE0B3261E } else { 0xD0000000 };
+            g.round_rect(r, 6.0 * self.scale, fill, None);
+        }
+        SetBkMode(dc, TRANSPARENT);
+        let old = SelectObject(dc, self.font.into());
+        SetTextColor(dc, rgb(255, 255, 255));
+        DrawTextW(dc, &mut wide(&text), &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
     }
 
     fn take_translation(&mut self) {
@@ -1815,6 +2126,10 @@ impl Overlay {
         let key = VIRTUAL_KEY(vk);
         match key {
             VK_ESCAPE => return self.finish(None),
+            VK_OEM_5 => {
+                self.comparing = self.inplace.is_some();
+                return;
+            }
             VK_RETURN => return self.perform(Action::Copy),
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
                 // Arrows nudge the selection; Shift moves 10 pt.
@@ -1849,7 +2164,7 @@ impl Overlay {
             match letter {
                 'e' => self.perform(Action::Edit),
                 'o' => self.start_reading(false),
-                't' => self.start_reading(true),
+                't' => self.start_inplace(),
                 _ => {}
             }
         }
@@ -1929,6 +2244,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| o.take_translation());
             redraw();
             return LRESULT(0);
+        }
+        WM_APP_INPLACE => {
+            with(|o| o.take_inplace());
+            redraw();
+            return LRESULT(0);
+        }
+        WM_KEYUP if wp.0 as u16 == VK_OEM_5.0 => {
+            with(|o| o.comparing = false);
+            redraw();
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
