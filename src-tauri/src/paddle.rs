@@ -667,8 +667,11 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
                     continue;
                 }
                 let space_before = Some(std::mem::take(&mut space) && !words.is_empty());
-                let start = if j == 0 { (t as f32 - 0.5).max(0.0) } else { (picked[j - 1].0 + t) as f32 / 2.0 + 0.5 };
-                let end = picked.get(j + 1).map(|n| (t + n.0) as f32 / 2.0 + 0.5).unwrap_or(t as f32 + 1.5);
+                // Halfway to the neighbours, but no further than a character's width: a wide gap
+                // stays a gap (items apart on one line are told apart by it).
+                let reach = 2.5;
+                let start = if j == 0 { (t as f32 - 0.5).max(0.0) } else { ((picked[j - 1].0 + t) as f32 / 2.0 + 0.5).max(t as f32 - reach) };
+                let end = picked.get(j + 1).map(|n| ((t + n.0) as f32 / 2.0 + 0.5).min(t as f32 + reach + 1.0)).unwrap_or(t as f32 + 1.5);
                 let (x0, x1) = ((start * step_px).max(0.0), (end * step_px).min(f.len_x));
                 let corner = |cx: f32, cy: f32| (f.o.0 + cx * f.ax.0 + cy * f.ay.0, f.o.1 + cx * f.ax.1 + cy * f.ay.1);
                 let pts = [corner(x0, 0.0), corner(x1, 0.0), corner(x0, f.len_y), corner(x1, f.len_y)];

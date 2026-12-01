@@ -127,12 +127,15 @@ void main(){
       tint = max(tint, clamp(mix(needLight, needDark, uDark), 0.0, 0.58) * smoothstep(0.0, 0.08, fr));
     }
     g = mix(g, uTintColor, tint);
-    g += mix(0.10, 0.05, uDark) * pow(1.0 - x, 4.0) * uSpec * 2.0;
+    // Light at the edge, as Apple's glass: a soft glow along the bend, and a hairline rim that is
+    // clear only where it faces the light (top-left) and faintly on the far side; nearly nothing
+    // elsewhere, so the outline never reads as a white border.
+    g += mix(0.07, 0.035, uDark) * pow(1.0 - x, 4.0) * uSpec * 1.3;
     vec2 L = normalize(vec2(-0.5, -0.86));
     float ln = dot(n, L);
-    float rim = 1.0 - smoothstep(0.0, 1.6 * uDpr, -d);
-    g += rim * (0.10 + 0.75 * pow(max(ln, 0.0), 1.5) + 0.35 * pow(max(-ln, 0.0), 2.0)) * uSpec * mix(1.0, 0.7, uDark);
-    g += pow(1.0 - x, 7.0) * max(ln, 0.0) * uSpec * 0.35;
+    float rim = 1.0 - smoothstep(0.0, 1.1 * uDpr, -d);
+    g += rim * (0.02 + 0.5 * pow(max(ln, 0.0), 2.0) + 0.16 * pow(max(-ln, 0.0), 3.0)) * uSpec * mix(1.0, 0.55, uDark);
+    g += pow(1.0 - x, 8.0) * max(ln, 0.0) * uSpec * 0.18;
     float cover = clamp(0.5 - d, 0.0, 1.0);
     col = mix(col, g, cover);
     alpha = mix(alpha, 1.0, cover); // glass panels stay opaque
