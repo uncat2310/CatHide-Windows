@@ -273,40 +273,17 @@ fn scrollbar_edge(first: &[u32], last: &[u32], w: usize, h: usize) -> usize {
 }
 
 // ---- the bar under the area ----
-
-/// "长截图 · 已截 3 屏" and the hint, white, centred.
-unsafe fn draw_bar_text(dc: HDC, r: RECT) {
-    use windows::Win32::Graphics::GdiPlus as gp;
-    let mut g = std::ptr::null_mut();
-    if gp::GdipCreateFromHDC(dc, &mut g) != gp::Ok {
-        return;
-    }
-    gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAlias);
-    let mut family = std::ptr::null_mut();
-    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain([0]).collect();
-    gp::GdipCreateFontFamilyFromName(windows::core::PCWSTR(face.as_ptr()), std::ptr::null_mut(), &mut family);
-    let h = (r.bottom - r.top) as f32;
-    let mut font = std::ptr::null_mut();
-    gp::GdipCreateFont(family, h * 0.36, 0, gp::UnitPixel, &mut font);
-    let mut format = std::ptr::null_mut();
-    gp::GdipCreateStringFormat(0, 0, &mut format);
-    gp::GdipSetStringFormatAlign(format, gp::StringAlignmentCenter);
-    gp::GdipSetStringFormatLineAlign(format, gp::StringAlignmentCenter);
-    let mut brush = std::ptr::null_mut();
-    gp::GdipCreateSolidFill(0xF2FFFFFF, &mut brush);
-    let n = TAKEN.load(Ordering::Relaxed);
-    let text: Vec<u16> = format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束").encode_utf16().collect();
-    let layout = gp::RectF { X: 0.0, Y: 0.0, Width: (r.right - r.left) as f32, Height: h };
-    gp::GdipDrawString(g, windows::core::PCWSTR(text.as_ptr()), text.len() as i32, font, &layout, format, brush as *mut gp::GpBrush);
-    gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
-    gp::GdipDeleteStringFormat(format);
-    gp::GdipDeleteFont(font);
-    gp::GdipDeleteFontFamily(family);
-    gp::GdipDeleteGraphics(g);
-}
+//
+// Liquid glass like the app's bars (glass.rs), made afresh a few times a second from whatever is
+// behind it on the screen (it is left out of screen captures, so a capture shows what is behind).
 
 struct Bar {
     finished: Arc<AtomicBool>,
+    /// The glass panel's size and the shadow's room around it, in pixels.
+    w: i32,
+    h: i32,
+    pad: i32,
+    scale: f32,
 }
 
 thread_local! {
@@ -325,7 +302,6 @@ unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<
         ..Default::default()
     };
     RegisterClassExW(&class);
-    BAR.with(|b| *b.borrow_mut() = Some(Bar { finished }));
     let monitor = MonitorFromPoint(POINT { x: area.left, y: area.bottom }, MONITOR_DEFAULTTONEAREST);
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(monitor, &mut info);
@@ -333,33 +309,33 @@ unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<
     let mut dpi = (96u32, 96u32);
     let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(monitor, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
     let s = dpi.0 as f32 / 96.0;
-    let (bw, bh) = ((360.0 * s) as i32, (34.0 * s) as i32);
+    let (bw, bh, pad) = ((330.0 * s) as i32, (38.0 * s) as i32, (12.0 * s) as i32);
     let mut x = (area.left + area.right) / 2 - bw / 2;
-    let mut y = area.bottom + (8.0 * s) as i32;
-    if y + bh > work.bottom {
-        y = area.bottom - bh - (8.0 * s) as i32;
-    }
+    let mut y = area.bottom - bh - (18.0 * s) as i32;
     x = x.clamp(work.left, (work.right - bw).max(work.left));
     y = y.clamp(work.top, (work.bottom - bh).max(work.top));
-    let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("CatHideLongBar"), w!("长截图"), WS_POPUP, x, y, bw, bh, None, None, Some(instance.into()), None) else {
+    BAR.with(|b| *b.borrow_mut() = Some(Bar { finished, w: bw, h: bh, pad, scale: s }));
+    let Ok(hwnd) = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("CatHideLongBar"),
+        w!("长截图"),
+        WS_POPUP,
+        x - pad,
+        y - pad,
+        bw + pad * 2,
+        bh + pad * 2,
+        None,
+        None,
+        Some(instance.into()),
+        None,
+    ) else {
         let _ = tx.send(0);
         return;
     };
-    // Not in our own captures.
+    // Not in our own captures (nor in the grab of what is behind it).
     let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    // Glass: Windows 11's acrylic behind the whole window, dark, with rounded corners.
-    {
-        use windows::Win32::Graphics::Dwm::*;
-        let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-        let backdrop = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const _, 4);
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
-    }
-    SetTimer(Some(hwnd), 1, 200, None);
+    render_bar(hwnd);
+    SetTimer(Some(hwnd), 1, 150, None);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     let _ = tx.send(hwnd.0 as isize);
     let mut msg = MSG::default();
@@ -370,23 +346,118 @@ unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<
     BAR.with(|b| *b.borrow_mut() = None);
 }
 
+/// Makes the glass from what is behind the bar now, draws the shadow and the text, and hands it
+/// to the window with per-pixel alpha.
+unsafe fn render_bar(hwnd: HWND) {
+    let Some((bw, bh, pad, s)) = BAR.with(|b| b.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale))) else { return };
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut wr);
+    let (px, py) = (wr.left + pad, wr.top + pad);
+    // What is behind, with room for the blur and the bending rim.
+    let m = (30.0 * s) as i32;
+    let back_rect = RECT { left: px - m, top: py - m, right: px + bw + m, bottom: py + bh + m };
+    let back: Vec<u8> = grab(back_rect).iter().flat_map(|p| p.to_le_bytes()).collect();
+    let (gw, gh) = ((bw + m * 2) as usize, (bh + m * 2) as usize);
+    if back.len() != gw * gh * 4 {
+        return;
+    }
+    let dark = crate::glass::dark();
+    let radius = bh as f32 / 2.0;
+    let glass = crate::glass::panel(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark);
+    // The window: the glass with a soft shadow around it.
+    let (ww, wh) = (bw + pad * 2, bh + pad * 2);
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: ww, biHeight: -wh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let old = SelectObject(mem, bmp.into());
+        let out = std::slice::from_raw_parts_mut(bits as *mut u8, (ww * wh * 4) as usize);
+        for y in 0..wh {
+            for x in 0..ww {
+                let o = ((y * ww + x) * 4) as usize;
+                let (gx, gy) = (x - pad, y - pad);
+                if gx >= 0 && gy >= 0 && gx < bw && gy < bh {
+                    let i = ((gy * bw + gx) * 4) as usize;
+                    if glass[i + 3] > 0 {
+                        // Glass over its shadow.
+                        let a = glass[i + 3] as u32;
+                        let sh = shadow_alpha(gx as f32 + 0.5, gy as f32 + 0.5 - 2.0 * s, bw as f32, bh as f32, radius, pad as f32);
+                        let under = sh * (255 - a) / 255;
+                        out[o] = glass[i];
+                        out[o + 1] = glass[i + 1];
+                        out[o + 2] = glass[i + 2];
+                        out[o + 3] = (a + under).min(255) as u8;
+                        continue;
+                    }
+                }
+                let sh = shadow_alpha(gx as f32 + 0.5, gy as f32 + 0.5 - 2.0 * s, bw as f32, bh as f32, radius, pad as f32);
+                out[o..o + 4].copy_from_slice(&[0, 0, 0, sh as u8]);
+            }
+        }
+        draw_bar_text(bits as *mut u8, ww, wh, RECT { left: pad, top: pad, right: pad + bw, bottom: pad + bh }, dark);
+        let size = SIZE { cx: ww, cy: wh };
+        let src = POINT::default();
+        let pos = POINT { x: wr.left, y: wr.top };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+    }
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
+}
+
+/// A soft drop shadow's alpha at (x, y) around a rounded rectangle of `w`×`h`.
+fn shadow_alpha(x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) -> u32 {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (qx, qy) = ((x - cx).abs() - (cx - r), (y - cy).abs() - (cy - r));
+    let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+    let t = (1.0 - d.max(0.0) / spread).clamp(0.0, 1.0);
+    (t * t * 70.0) as u32
+}
+
+/// "长截图 · 已截 3 屏" and the hint, on the glass (GDI+ onto the premultiplied pixels).
+unsafe fn draw_bar_text(bits: *mut u8, w: i32, h: i32, r: RECT, dark: bool) {
+    use windows::Win32::Graphics::GdiPlus as gp;
+    let mut bmp = std::ptr::null_mut();
+    if gp::GdipCreateBitmapFromScan0(w, h, w * 4, 0x000E_200B, Some(bits), &mut bmp) != gp::Ok {
+        return;
+    }
+    let mut g = std::ptr::null_mut();
+    gp::GdipGetImageGraphicsContext(bmp as *mut gp::GpImage, &mut g);
+    gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAliasGridFit);
+    let mut family = std::ptr::null_mut();
+    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain([0]).collect();
+    gp::GdipCreateFontFamilyFromName(windows::core::PCWSTR(face.as_ptr()), std::ptr::null_mut(), &mut family);
+    let bh = (r.bottom - r.top) as f32;
+    let mut font = std::ptr::null_mut();
+    gp::GdipCreateFont(family, bh * 0.36, 0, gp::UnitPixel, &mut font);
+    let mut format = std::ptr::null_mut();
+    gp::GdipCreateStringFormat(0, 0, &mut format);
+    gp::GdipSetStringFormatAlign(format, gp::StringAlignmentCenter);
+    gp::GdipSetStringFormatLineAlign(format, gp::StringAlignmentCenter);
+    let mut brush = std::ptr::null_mut();
+    gp::GdipCreateSolidFill(if dark { 0xF5FFFFFF } else { 0xF01C1C1E }, &mut brush);
+    let n = TAKEN.load(Ordering::Relaxed);
+    let text: Vec<u16> = format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束").encode_utf16().collect();
+    let layout = gp::RectF { X: r.left as f32, Y: r.top as f32, Width: (r.right - r.left) as f32, Height: bh };
+    gp::GdipDrawString(g, windows::core::PCWSTR(text.as_ptr()), text.len() as i32, font, &layout, format, brush as *mut gp::GpBrush);
+    gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+    gp::GdipDeleteStringFormat(format);
+    gp::GdipDeleteFont(font);
+    gp::GdipDeleteFontFamily(family);
+    gp::GdipDeleteGraphics(g);
+    gp::GdipDisposeImage(bmp as *mut gp::GpImage);
+}
+
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            let mut r = RECT::default();
-            let _ = GetClientRect(hwnd, &mut r);
-            // Black is where the acrylic shows; the text is drawn with GDI+ so it keeps its alpha.
-            let black = CreateSolidBrush(COLORREF(0));
-            FillRect(dc, &r, black);
-            let _ = DeleteObject(black.into());
-            draw_bar_text(dc, r);
-            let _ = EndPaint(hwnd, &ps);
-            return LRESULT(0);
-        }
         WM_TIMER => {
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            render_bar(hwnd);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -405,7 +476,6 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         _ => {}
     }
-    let _ = SIZE::default();
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 

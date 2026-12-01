@@ -7,6 +7,8 @@ pub mod detect;
 mod paddle;
 mod pdf;
 #[cfg(windows)]
+mod glass;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod long;
@@ -1672,6 +1674,22 @@ fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     }
 }
 
+/// The app's light / dark setting ("light", "dark" or "system"), for the native windows' glass.
+#[tauri::command]
+fn set_ui_theme(app: AppHandle, theme: String) {
+    #[cfg(windows)]
+    {
+        glass::set_theme(&theme);
+        // Remembered for starts in the tray, before any page has said.
+        if let Ok(dir) = app.path().app_local_data_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("theme.txt"), theme.as_bytes());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, theme);
+}
+
 /// Opens a link from a QR code in the browser (only web addresses).
 #[tauri::command]
 fn open_link(url: String) -> Result<(), String> {
@@ -1807,7 +1825,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -1823,6 +1841,9 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let ok = snip::start(key.mods, key.vk, move |action, shot, previous| handle_shot(&handle, action, shot, previous));
                 show_hotkey(app.handle(), &key, ok);
+                if let Some(t) = app.path().app_local_data_dir().ok().and_then(|d| std::fs::read_to_string(d.join("theme.txt")).ok()) {
+                    glass::set_theme(t.trim());
+                }
                 // 划词翻译 on the same hotkey thread.
                 let handle = app.handle().clone();
                 snip::on_selection_hotkey(move || selection_popup(&handle));
