@@ -7,6 +7,10 @@ pub mod detect;
 mod paddle;
 mod pdf;
 #[cfg(windows)]
+mod inplace;
+#[cfg(windows)]
+mod selection;
+#[cfg(windows)]
 mod snip;
 #[cfg(windows)]
 mod translate;
@@ -1239,6 +1243,27 @@ impl Hotkey {
             .unwrap_or(Hotkey { mods: 0, vk: 0x70, label: "F1".into() })
     }
 
+    /// The 划词翻译 hotkey: default Ctrl+Alt+D (Alt+D alone is the browsers' address bar).
+    fn selection_file(app: &AppHandle) -> Option<PathBuf> {
+        app.path().app_local_data_dir().ok().map(|d| d.join("selection-hotkey.json"))
+    }
+
+    fn load_selection(app: &AppHandle) -> Hotkey {
+        Self::selection_file(app)
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Hotkey { mods: 3, vk: 0x44, label: "Ctrl+Alt+D".into() })
+    }
+
+    fn save_selection(&self, app: &AppHandle) {
+        if let Some(f) = Self::selection_file(app) {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, serde_json::to_vec(self).unwrap_or_default());
+        }
+    }
+
     fn save(&self, app: &AppHandle) {
         if let Some(f) = Self::file(app) {
             if let Some(dir) = f.parent() {
@@ -1309,6 +1334,170 @@ fn set_snip_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, sa
     }
 }
 
+/// The 划词翻译 hotkey, as `snip_hotkey`.
+#[tauri::command]
+fn select_hotkey(app: AppHandle) -> Option<HotkeyState> {
+    #[cfg(windows)]
+    {
+        let key = Hotkey::load_selection(&app);
+        return Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || snip::selection_hotkey_registered(), label: key.label });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Sets the 划词翻译 hotkey, as `set_snip_hotkey`.
+#[tauri::command]
+fn set_select_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, save: bool) -> Option<HotkeyState> {
+    #[cfg(windows)]
+    {
+        let key = match vk {
+            Some(vk) => Hotkey { mods, vk, label },
+            None => Hotkey::load_selection(&app),
+        };
+        let ok = snip::set_selection_hotkey(key.mods, key.vk);
+        if save {
+            key.save_selection(&app);
+        }
+        return Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || ok, label: key.label });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, mods, vk, label, save);
+        None
+    }
+}
+
+// ---- 划词翻译: the popup beside the mouse ----
+
+/// The text the popup is to translate (it may still be loading when the hotkey fires).
+static POPUP_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The hotkey: the selected text into the popup beside the mouse pointer.
+#[cfg(windows)]
+fn selection_popup(app: &AppHandle) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let text = selection::selected_text().map(|t| t.trim().to_string()).unwrap_or_default();
+    let mut at = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut at);
+    }
+    *POPUP_TEXT.lock().unwrap() = Some(text.clone());
+    let w = match app.get_webview_window("popup") {
+        Some(w) => w,
+        None => {
+            let built = tauri::WebviewWindowBuilder::new(app, "popup", tauri::WebviewUrl::App("index.html".into()))
+                .title("划词翻译")
+                .inner_size(400.0, 220.0)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .focused(true)
+                .shadow(true)
+                .build();
+            match built {
+                Ok(w) => {
+                    round_corners(&w);
+                    w
+                }
+                Err(_) => return,
+            }
+        }
+    };
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new((400.0 * scale) as u32, (220.0 * scale) as u32));
+    let (x, y) = place(at.x, at.y + (14.0 * scale) as i32, size.width as i32, size.height as i32);
+    let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = w.emit_to("popup", "popup-text", text);
+}
+
+/// Win 11's rounded corners for the frameless popup.
+#[cfg(windows)]
+fn round_corners(w: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    if let Ok(hwnd) = w.hwnd() {
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(windows::Win32::Foundation::HWND(hwnd.0), DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+        }
+    }
+}
+
+/// Where a `w`×`h` window at (`x`, `y`) fits on that monitor's work area: flipped above the
+/// pointer when there is no room below, pushed in from the edges.
+#[cfg(windows)]
+fn place(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let area = unsafe {
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(m, &mut info).as_bool() { info.rcWork } else { return (x, y) }
+    };
+    let mut nx = x - w / 5;
+    let mut ny = y;
+    if ny + h > area.bottom {
+        ny = (y - h - 28).max(area.top);
+    }
+    nx = nx.clamp(area.left, (area.right - w).max(area.left));
+    ny = ny.clamp(area.top, (area.bottom - h).max(area.top));
+    (nx, ny)
+}
+
+/// The popup page asks what to translate when it has just loaded.
+#[tauri::command]
+fn popup_text() -> Option<String> {
+    POPUP_TEXT.lock().unwrap().clone()
+}
+
+/// The popup fits its content: `height` in CSS pixels; kept on screen.
+#[tauri::command]
+fn popup_resize(window: tauri::WebviewWindow, height: f64) {
+    #[cfg(windows)]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let _ = window.set_size(tauri::LogicalSize::new(400.0, height.clamp(120.0, 560.0)));
+        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+            let (x, y) = place(pos.x + size.width as i32 / 5, pos.y, size.width as i32, size.height as i32);
+            if (x, y) != (pos.x, pos.y) {
+                let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+            }
+        }
+        let _ = scale;
+    }
+    #[cfg(not(windows))]
+    let _ = (window, height);
+}
+
+#[tauri::command]
+fn popup_hide(window: tauri::WebviewWindow) {
+    let _ = window.hide();
+}
+
+/// Translates text typed or selected (划词翻译), streaming "translate-text-partial" {job, text}
+/// to the window that asked.
+#[tauri::command]
+async fn translate_text(window: tauri::WebviewWindow, text: String, job: u32) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let r = on_own_thread(move || translate::translate_streaming(&text, &|so_far| drop(window.emit_to(window.label(), "translate-text-partial", serde_json::json!({ "job": job, "text": so_far }))))).await?;
+        serde_json::to_value(r).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, text, job);
+        Err("这个平台暂不支持翻译".into())
+    }
+}
+
 /// WebView2 runs with its component updater off (see tauri.windows.conf.json), so the optional
 /// Edge components it fetched before (ad-block lists, speech models) and its local metrics files
 /// are dead weight: remove them before the WebView starts. Caches that make start-up fast stay.
@@ -1352,7 +1541,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_korean_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, ocr_languages, install_ocr_language, set_ai_ocr])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_korean_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, ocr_languages, install_ocr_language, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -1366,6 +1555,11 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let ok = snip::start(key.mods, key.vk, move |action, shot, previous| handle_shot(&handle, action, shot, previous));
                 show_hotkey(app.handle(), &key, ok);
+                // 划词翻译 on the same hotkey thread.
+                let handle = app.handle().clone();
+                snip::on_selection_hotkey(move || selection_popup(&handle));
+                let sel = Hotkey::load_selection(app.handle());
+                snip::set_selection_hotkey(sel.mods, sel.vk);
             }
             Prefs::load(app.handle()).apply(app.handle());
             #[cfg(windows)]

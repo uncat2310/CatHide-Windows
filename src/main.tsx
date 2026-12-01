@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { Popup } from "./components/Popup";
 import "./styles.css";
 
 // .soft-scroll shows its scrollbar only while it scrolls (and a moment after).
@@ -34,8 +35,17 @@ window.addEventListener(
   true,
 );
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// 划词翻译's small window loads the same page at #popup.
+const label = (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } }).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+const popup = location.hash === "#popup" || label === "popup";
+if (popup) {
+  document.documentElement.classList.add("popup-page");
+  try {
+    const theme = localStorage.getItem("catHide.appearance");
+    if (theme === "light" || theme === "dark") document.documentElement.setAttribute("data-theme", theme);
+  } catch {
+    /* follow the system */
+  }
+}
+
+createRoot(document.getElementById("root")!).render(<StrictMode>{popup ? <Popup /> : <App />}</StrictMode>);
