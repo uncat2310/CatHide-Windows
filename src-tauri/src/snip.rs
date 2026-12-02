@@ -1882,7 +1882,7 @@ impl Overlay {
                     let i = ((y * self.w + x0) * 4) as usize;
                     back.extend_from_slice(&src[i..i + bw * 4]);
                 }
-                let g = crate::glass::panel(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark);
+                let g = crate::glass::panel(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, 0.2);
                 if self.glass_cache.len() > 24 {
                     self.glass_cache.clear();
                 }

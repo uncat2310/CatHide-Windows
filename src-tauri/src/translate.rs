@@ -213,9 +213,10 @@ fn rows_of(lines: &[crate::detect::Line]) -> Vec<Row<'_>> {
             let near = rows.len() > first
                 && rows.last().is_some_and(|row: &Row| {
                     let o = row.rect;
-                    // Close enough to be one line of text; further apart, separate items (tabs,
-                    // menu entries, table cells) that stay where they are.
-                    r.x - (o.x + o.w) < 1.5 * r.h.min(o.h)
+                    // Close enough to be one line of text; further apart (about three spaces or
+                    // more), separate items (a menu bar's File Edit View, tabs, table cells) that
+                    // stay where they are.
+                    r.x - (o.x + o.w) < 1.0 * r.h.min(o.h)
                 });
             if near {
                 let row = rows.last_mut().unwrap();

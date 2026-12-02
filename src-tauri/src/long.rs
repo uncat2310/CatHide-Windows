@@ -383,7 +383,7 @@ unsafe fn render_bar(hwnd: HWND) {
     }
     let dark = crate::glass::dark();
     let radius = bh as f32 / 2.0;
-    let glass = crate::glass::panel(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark);
+    let glass = crate::glass::panel(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark, 0.15);
     // The window: the glass with a soft shadow around it.
     let pixels = crate::glass::with_shadow(&glass, bw, bh, pad, radius, s);
     drop(glass);
