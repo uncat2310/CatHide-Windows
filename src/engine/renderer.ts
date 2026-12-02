@@ -110,14 +110,12 @@ export class GlassRenderer {
     gl.uniform1f(u.uBgA, f.backdropAlpha);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // 2. blur A → C (two separable iterations at half resolution)
-    const st = (p.blur * dpr) / 3.2;
-    const passes: [Target, Target, number, number][] = [
-      [T.A, T.B, st / W, 0],
-      [T.B, T.C, 0, st / H],
-      [T.C, T.B, st / W, 0],
-      [T.B, T.C, 0, st / H],
-    ];
+    // 2. blur A → C (separable iterations at half resolution). A wide blur takes more iterations of
+    // short steps rather than long steps, which would leave a comb of copies behind sharp edges.
+    const iters = Math.min(8, Math.max(2, Math.ceil((p.blur / 5) ** 2)));
+    const st = (p.blur * dpr) / 3.2 / Math.sqrt(iters / 2);
+    const passes: [Target, Target, number, number][] = [[T.A, T.B, st / W, 0], [T.B, T.C, 0, st / H]];
+    for (let i = 1; i < iters; i++) passes.push([T.C, T.B, st / W, 0], [T.B, T.C, 0, st / H]);
     for (const [s, d, x, y] of passes) {
       u = this.use(d, this.progs.blur);
       this.bind(0, s.t, u.uSrc);

@@ -24,7 +24,7 @@ interface Props {
  * 识别文字, just the text. */
 export function TranslatePanel({ view, onCopy, onClose }: Props) {
   return (
-    <Glass className="translate-panel" radius={18} frost={0.5} role="dialog" aria-label={view.ocr ? "识别文字" : "翻译"}>
+    <Glass className="translate-panel" radius={18} frost={0.8} role="dialog" aria-label={view.ocr ? "识别文字" : "翻译"}>
       <header>
         {view.ocr ? <TextSelect size={15} strokeWidth={2} /> : <Languages size={15} strokeWidth={2} />}
         <span>

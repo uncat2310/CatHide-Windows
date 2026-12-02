@@ -508,7 +508,7 @@ mod tests {
         let mut r = seed;
         for p in s.iter_mut() {
             r = r.wrapping_mul(1664525).wrapping_add(1013904223);
-            let d = (r >> 29) as u32; // 0..7
+            let d = r >> 29; // 0..7
             let c = |v: u32| (v as i32 + d as i32 - 3).clamp(0, 255) as u32;
             *p = c(*p >> 16 & 255) << 16 | c(*p >> 8 & 255) << 8 | c(*p & 255);
         }

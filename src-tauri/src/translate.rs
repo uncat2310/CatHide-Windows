@@ -388,7 +388,7 @@ fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
         }
         out
     };
-    let texts: Vec<(Rect, String)> = rows.iter_mut().flat_map(|row| row_text(row)).filter(|(_, t)| !t.trim().is_empty()).collect();
+    let texts: Vec<(Rect, String)> = rows.iter_mut().flat_map(row_text).filter(|(_, t)| !t.trim().is_empty()).collect();
 
     // 3. Columns: a row joins the column right above it when they overlap sideways and sit close
     //    (a chat's contact list and its messages, a page's two columns stay apart).
@@ -1042,7 +1042,7 @@ pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect,
             inside.push((dist(&p), p));
         }
     }
-    inside.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    inside.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     let top = &inside[..(inside.len() / 12).max(1).min(inside.len())];
     let lum = |p: [u8; 3]| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
     let fg = if top.first().is_none_or(|t| t.0 < 60) {
