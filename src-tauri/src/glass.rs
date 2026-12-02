@@ -135,7 +135,8 @@ fn sd(px: f32, py: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32) {
 pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, frost: f32) -> Vec<u8> {
     let frost = frost.clamp(0.0, 1.0);
     let mut soft = back.to_vec();
-    blur(&mut soft, bw, bh, (frost * 3.0 * scale).round() as usize);
+    // Bars of icons barely at all; text panels (the 划词 / OCR popup) frosted, as the home screen.
+    blur(&mut soft, bw, bh, (frost * frost * 12.0 * scale).round() as usize);
     let tint: [f32; 3] = if dark { [30.0, 30.0, 32.0] } else { [250.0, 250.0, 252.0] };
     // As clear as reading allows: over a bright screen light glass is nearly clear, over a dark one
     // it veils just enough for dark icons and text to read; dark glass the other way round. One
@@ -154,9 +155,9 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
         if n > 0.0 { (sum / n) as f32 } else { 128.0 }
     };
     let amount = if dark {
-        ((mean - 75.0) / (mean - 30.0).max(1.0)).clamp(0.14 + 0.24 * frost, 0.5 + 0.22 * frost)
+        ((mean - 75.0) / (mean - 30.0).max(1.0)).clamp(0.14 + 0.42 * frost * frost, 0.5 + 0.3 * frost)
     } else {
-        ((195.0 - mean) / (251.0 - mean).max(1.0)).clamp(0.08 + 0.2 * frost, 0.48 + 0.24 * frost)
+        ((205.0 - mean) / (251.0 - mean).max(1.0)).clamp(0.08 + 0.38 * frost * frost, 0.48 + 0.3 * frost)
     };
     let bevel = (14.0 * scale).min(radius.max(1.0));
     let refract = 20.0 * scale;

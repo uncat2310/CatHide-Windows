@@ -408,7 +408,7 @@ mod tests {
         let (w, h) = (240u32, 60u32);
         let row = (80, 20, 80, 20);
         // A button: plain background 80 px each side of the text, then an edge.
-        let img = picture(w, h, |x, y| if texty(x, y, row, 4) { [255, 255, 255] } else if x < 4 || x >= 236 { [0, 0, 0] } else { [40, 90, 200] });
+        let img = picture(w, h, |x, y| if texty(x, y, row, 4) { [255, 255, 255] } else if !(4..236).contains(&x) { [0, 0, 0] } else { [40, 90, 200] });
         let r = Rect { x: 80.0, y: 20.0, w: 80.0, h: 20.0 };
         let button = look(&img, w, h, &r, &[r], 20.0, [40, 90, 200], [255, 255, 255]);
         assert!(button.bold);

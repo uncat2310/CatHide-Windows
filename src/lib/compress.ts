@@ -2,6 +2,8 @@
 // Screenshots of apps and text stay PNG (lossless; a palette PNG when there are few colours),
 // photos become JPEG at the lowest quality that keeps them visually unchanged.
 
+import { crc32 } from "./exif";
+
 export type CompressFormat = { kind: "png" } | { kind: "palette"; colors: number } | { kind: "jpeg"; quality: number };
 export type CompressContent = "graphic" | "photo";
 
@@ -87,22 +89,6 @@ function psnr(a: Uint32Array, b: Uint32Array) {
 }
 
 // ---- palette PNG (lossless, only when the image already has ≤ 256 colours) ----
-
-const CRC = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-
-function crc32(bytes: Uint8Array) {
-  let c = 0xffffffff;
-  for (const b of bytes) c = CRC[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
 
 function chunk(type: string, data: Uint8Array) {
   const out = new Uint8Array(12 + data.length);

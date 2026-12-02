@@ -67,7 +67,7 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <Glass className="dialog compress" radius={18} frost={0.75} role="dialog" aria-labelledby="compress-title">
+      <Glass className="dialog compress" radius={18} frost={0.8} role="dialog" aria-labelledby="compress-title">
         <h2 id="compress-title" className="compress-title">
           <Minimize2 size={16} strokeWidth={2.2} />
           智能压缩

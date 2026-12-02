@@ -90,7 +90,8 @@ function pngChunk(type: string, data: Uint8Array) {
 }
 
 let crcTable: Uint32Array | null = null;
-function crc32(b: Uint8Array) {
+/** CRC-32 as PNG chunks use it. */
+export function crc32(b: Uint8Array) {
   if (!crcTable) {
     crcTable = new Uint32Array(256);
     for (let n = 0; n < 256; n++) {

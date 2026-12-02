@@ -1622,7 +1622,7 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
                     // Moved (dragged by its header): the live glass looks again at once, and often.
                     w.on_window_event(|e| {
                         if let tauri::WindowEvent::Moved(_) = e {
-                            POPUP_NUDGE.store(true, std::sync::atomic::Ordering::Relaxed);
+                            popup_glass_refresh();
                         }
                     });
                     w
@@ -1656,13 +1656,11 @@ const POPUP_RADIUS: f32 = 16.0;
 static POPUP_BACK: std::sync::Mutex<Option<(windows::Win32::Foundation::RECT, Vec<u8>)>> = std::sync::Mutex::new(None);
 /// The popup page's light (1) / dark (2) as it last said (0: not yet; the app's setting then).
 static POPUP_DARK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// Bumped by each request for new glass; a waiting refresh that is no longer the latest gives up.
-static POPUP_GLASS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The pane's latest glass for the page to draw: (width, height, RGBA).
 static POPUP_FRAME: std::sync::Mutex<Option<(u32, u32, Vec<u8>)>> = std::sync::Mutex::new(None);
 /// A live-glass loop is running for the popup.
 static POPUP_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The popup moved: its live glass should look again now rather than at its resting pace.
+/// The popup moved, changed size or theme: its live glass is made again now, not at its resting pace.
 static POPUP_NUDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Takes the screen behind the popup (the popup itself left out of the picture while it is
@@ -1732,7 +1730,7 @@ fn popup_glass(w: &tauri::WebviewWindow) {
             .chunks_exact(4)
             .flat_map(|p| {
                 let a = p[3] as u32;
-                let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+                let un = |c: u8| ((c as u32 * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
                 [un(p[2]), un(p[1]), un(p[0]), p[3]]
             })
             .collect::<Vec<u8>>()
@@ -1770,6 +1768,7 @@ fn popup_live(w: &tauri::WebviewWindow) {
     std::thread::spawn(move || {
         let mut still = 0u32;
         loop {
+            let mut nudged = false;
             let pause = match still {
                 0..=15 => 70,
                 16..=60 => 160,
@@ -1781,8 +1780,8 @@ fn popup_live(w: &tauri::WebviewWindow) {
             while waited < pause {
                 std::thread::sleep(std::time::Duration::from_millis(35));
                 waited += 35;
-                if POPUP_NUDGE.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    still = 0;
+                if POPUP_NUDGE.swap(false, SeqCst) {
+                    (still, nudged) = (0, true);
                     break;
                 }
             }
@@ -1797,7 +1796,7 @@ fn popup_live(w: &tauri::WebviewWindow) {
             if w.is_minimized().unwrap_or(false) {
                 continue;
             }
-            if popup_snapshot(&w, false) {
+            if popup_snapshot(&w, false) || nudged {
                 still = 0;
                 popup_glass(&w);
             } else {
@@ -1807,19 +1806,10 @@ fn popup_live(w: &tauri::WebviewWindow) {
     });
 }
 
-/// New glass in a moment (after a change of size or theme settles), from a fresh look behind it.
+/// New glass now (a change of size or theme): the live loop looks again and remakes it.
 #[cfg(windows)]
-fn popup_glass_soon(w: &tauri::WebviewWindow) {
-    let gen = POPUP_GLASS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let w = w.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        if POPUP_GLASS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen || !w.is_visible().unwrap_or(false) {
-            return;
-        }
-        popup_snapshot(&w, false);
-        popup_glass(&w);
-    });
+fn popup_glass_refresh() {
+    POPUP_NUDGE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// 贴到屏幕 from the main window: the picture (raw RGBA; headers x-width, x-height) pinned near
@@ -1929,9 +1919,7 @@ fn set_ui_theme(app: AppHandle, theme: String) {
         glass::set_theme(theme);
         // The 划词 popup and the 长截图 window follow at once (the popup's glass made again).
         let _ = app.emit("ui-theme", theme);
-        if let Some(p) = app.get_webview_window("popup") {
-            popup_glass_soon(&p);
-        }
+        popup_glass_refresh();
         // Remembered for starts in the tray, before any page has said (written only when it changes).
         save_data(app.path().app_local_data_dir().ok().map(|d| d.join("theme.txt")), theme.as_bytes());
     }
@@ -2013,7 +2001,7 @@ fn popup_resize(window: tauri::WebviewWindow, height: f64, dark: Option<bool>) {
                 let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
             }
         }
-        popup_glass_soon(&window);
+        popup_glass_refresh();
     }
     #[cfg(not(windows))]
     let _ = (window, height, dark);

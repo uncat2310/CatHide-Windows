@@ -111,15 +111,16 @@ void main(){
     float x = clamp(-d / max(uBezel * uDpr, 1.0), 0.0, 1.0);
     float prof = (1.0 - x) * (1.0 - x);
     vec2 off = -n * prof * uRefract * uDpr;
-    // Clear glass, as on the Mac: the content behind stays sharp and is only bent at the rim. Only
-    // panels full of text (high frost) take a slight blur, so a busy picture doesn't fight the words.
-    float haze = smoothstep(0.3, 0.85, fr);
+    // Clear glass, as on the Mac: the content behind stays sharp and is only bent at the rim. Panels
+    // of text to read (frost ≥ 0.75: dialogs, settings, the OCR / translation panel) are frosted
+    // instead, so a busy picture doesn't swim behind the words.
+    float haze = smoothstep(0.6, 0.75, fr);
     vec3 g = vec3(S(uSharp, p + off * (1.0 + uCA)).r, S(uSharp, p + off).g, S(uSharp, p + off * (1.0 - uCA)).b);
     if (haze > 0.001) g = mix(g, vec3(S(uBlur, p + off * (1.0 + uCA)).r, S(uBlur, p + off).g, S(uBlur, p + off * (1.0 - uCA)).b), haze);
     float l = dot(g, vec3(0.299, 0.587, 0.114));
     g = clamp(mix(vec3(l), g, uSat), 0.0, 1.0);
-    // A trace of white (charcoal in dark) so the glass reads as a surface, a little more on text panels.
-    float tint = clamp((uTint + fr * 0.12) * mix(1.0, 1.4, uDark), 0.0, 0.5);
+    // A trace of white (charcoal in dark) so the glass reads as a surface; milky on frosted panels.
+    float tint = clamp((uTint + fr * 0.12 + haze * 0.2) * mix(1.0, 1.4, uDark), 0.0, 0.6);
     // Legibility, like the system glass: where the backdrop is too dark for dark text (light
     // theme) or too bright for light text (dark theme), the glass veils it just enough to read.
     // Over suitable content nothing changes, so it stays clear wherever reading is already easy.
@@ -176,7 +177,7 @@ void main(){
     float x = clamp(-d / bez, 0.0, 1.0);
     vec2 q = r.xy + q0 / lp.z;
     vec2 off = -n * (1.0 - x) * (1.0 - x) * min(uRefract * 1.3 * uDpr, bez * 1.2);
-    float ca = uCA * 1.5;
+    float ca = uCA;
     vec3 g = vec3(S(uSrc, q + off * (1.0 + ca)).r, S(uSrc, q + off).g, S(uSrc, q + off * (1.0 - ca)).b);
     g = mix(g, mix(vec3(1.0), vec3(0.0), uDark), 0.04);
     vec2 L = normalize(vec2(-0.5, -0.86));
