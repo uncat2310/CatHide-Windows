@@ -1602,8 +1602,8 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
                 builder = builder.additional_browser_args(&args);
             }
             // A see-through window: the page draws a rounded pane of the same liquid glass as the
-            // screenshot toolbar (made from the screen behind it, see popup_glass), its shadow in
-            // the margin around it. Windows' own corners are too small (8 px) and can't be changed.
+            // screenshot toolbar (made live from the screen behind it, see popup_live), its shadow
+            // in the margin around it. Windows' own corners are too small (8 px) and can't be changed.
             let built = builder
                 .title("划词翻译")
                 .inner_size(400.0 + 2.0 * POPUP_MARGIN, 220.0 + 2.0 * POPUP_MARGIN)
@@ -1619,11 +1619,10 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
             match built {
                 Ok(w) => {
                     square_frame(&w);
-                    // Moved (dragged by its header): the glass is made again from what is behind.
-                    let win = w.clone();
-                    w.on_window_event(move |e| {
+                    // Moved (dragged by its header): the live glass looks again at once, and often.
+                    w.on_window_event(|e| {
                         if let tauri::WindowEvent::Moved(_) = e {
-                            popup_glass_soon(&win, true);
+                            POPUP_NUDGE.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     });
                     w
@@ -1638,10 +1637,11 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
         let (x, y) = place(at.x, at.y + (14.0 * scale) as i32, size.width as i32, size.height as i32);
         let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
         // The glass from the screen behind it, before it shows (nothing of it in the picture).
-        popup_snapshot(&w);
+        popup_snapshot(&w, true);
         popup_glass(&w);
         let _ = w.show();
         let _ = w.set_focus();
+        popup_live(&w);
     }
     let _ = w.emit_to("popup", "popup-show", show);
 }
@@ -1651,42 +1651,59 @@ const POPUP_MARGIN: f64 = 14.0;
 /// The popup pane's corner radius (logical pixels).
 const POPUP_RADIUS: f32 = 16.0;
 
-/// The screen behind the popup's area (as far down as it can grow): (area, BGRA).
+/// The screen behind the popup's area: (area, BGRA).
 #[cfg(windows)]
 static POPUP_BACK: std::sync::Mutex<Option<(windows::Win32::Foundation::RECT, Vec<u8>)>> = std::sync::Mutex::new(None);
 /// The popup page's light (1) / dark (2) as it last said (0: not yet; the app's setting then).
 static POPUP_DARK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Bumped by each request for new glass; a waiting refresh that is no longer the latest gives up.
 static POPUP_GLASS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The pane's latest glass for the page to draw: (width, height, RGBA).
+static POPUP_FRAME: std::sync::Mutex<Option<(u32, u32, Vec<u8>)>> = std::sync::Mutex::new(None);
+/// A live-glass loop is running for the popup.
+static POPUP_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The popup moved: its live glass should look again now rather than at its resting pace.
+static POPUP_NUDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Takes the screen behind the popup (the popup itself left out of the picture while it is
-/// visible, then put back as it was: other screenshots still show it).
+/// visible, then put back as it was: other screenshots still show it). `tall`: as far down as the
+/// popup can grow (before it shows, when its height isn't known yet); otherwise just its area.
+/// Returns whether what is behind changed since the last time.
 #[cfg(windows)]
-fn popup_snapshot(w: &tauri::WebviewWindow) {
+fn popup_snapshot(w: &tauri::WebviewWindow, tall: bool) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
-    let (Ok(pos), Ok(size), Ok(hwnd)) = (w.outer_position(), w.outer_size(), w.hwnd()) else { return };
+    let (Ok(pos), Ok(size), Ok(hwnd)) = (w.outer_position(), w.outer_size(), w.hwnd()) else { return false };
     let scale = w.scale_factor().unwrap_or(1.0);
     let ctx = (30.0 * scale) as i32;
-    let tallest = ((560.0 + 2.0 * POPUP_MARGIN) * scale) as i32;
-    let area = windows::Win32::Foundation::RECT { left: pos.x - ctx, top: pos.y - ctx, right: pos.x + size.width as i32 + ctx, bottom: pos.y + tallest + ctx };
+    let height = if tall { (((560.0 + 2.0 * POPUP_MARGIN) * scale) as i32).max(size.height as i32) } else { size.height as i32 };
+    let area = windows::Win32::Foundation::RECT { left: pos.x - ctx, top: pos.y - ctx, right: pos.x + size.width as i32 + ctx, bottom: pos.y + height + ctx };
     let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
     let visible = w.is_visible().unwrap_or(false);
-    unsafe {
+    let bytes: Vec<u8> = unsafe {
         if visible {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            std::thread::sleep(std::time::Duration::from_millis(45));
+            // Until the compositor has left it out (a frame or two).
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
         let px = long::grab(area);
         if visible {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         }
-        let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
-        *POPUP_BACK.lock().unwrap() = Some((area, bytes));
+        // BGRA words → bytes as they lie in memory (little-endian), in one copy.
+        std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4).to_vec()
+    };
+    let mut back = POPUP_BACK.lock().unwrap();
+    if let Some((a, old)) = back.as_ref() {
+        if *a == area && *old == bytes {
+            return false;
+        }
     }
+    *back = Some((area, bytes));
+    true
 }
 
-/// Makes the popup pane's glass for its current place and size from the snapshot, and hands it
-/// to the page ("popup-glass": a PNG data URL).
+/// Makes the popup pane's glass for its current place and size from the snapshot, and tells the
+/// page ("popup-glass"), which fetches it with `popup_glass_frame`.
 #[cfg(windows)]
 fn popup_glass(w: &tauri::WebviewWindow) {
     let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
@@ -1696,7 +1713,7 @@ fn popup_glass(w: &tauri::WebviewWindow) {
     if pw < 8 || ph < 8 {
         return;
     }
-    let url = {
+    let rgba = {
         let back = POPUP_BACK.lock().unwrap();
         let Some((area, px)) = back.as_ref() else { return };
         let (bw, bh) = ((area.right - area.left) as usize, (area.bottom - area.top) as usize);
@@ -1710,35 +1727,97 @@ fn popup_glass(w: &tauri::WebviewWindow) {
             _ => glass::dark(),
         };
         let glass = glass::panel(px, bw, bh, ox as usize, oy as usize, pw as usize, ph as usize, POPUP_RADIUS * scale, scale, dark, 0.8);
-        // Premultiplied BGRA → RGBA.
-        let rgba: Vec<u8> = glass
+        // Premultiplied BGRA → premultiplied RGBA → straight RGBA (what ImageData takes).
+        glass
             .chunks_exact(4)
             .flat_map(|p| {
                 let a = p[3] as u32;
                 let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
                 [un(p[2]), un(p[1]), un(p[0]), p[3]]
             })
-            .collect();
-        let Ok(png) = encode_png(pw as u32, ph as u32, &rgba) else { return };
-        format!("data:image/png;base64,{}", translate::base64(&png))
+            .collect::<Vec<u8>>()
     };
-    let _ = w.emit_to("popup", "popup-glass", url);
+    *POPUP_FRAME.lock().unwrap() = Some((pw as u32, ph as u32, rgba));
+    let _ = w.emit_to("popup", "popup-glass", ());
 }
 
-/// New glass in a moment (after a drag or a change of size settles); `moved`: take the screen
-/// behind it again first.
+/// The popup's latest glass: width and height (u32, little-endian), then RGBA; empty if none yet.
+#[tauri::command]
+fn popup_glass_frame() -> tauri::ipc::Response {
+    #[cfg(windows)]
+    if let Some((w, h, px)) = POPUP_FRAME.lock().unwrap().as_ref() {
+        let mut out = Vec::with_capacity(8 + px.len());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(px);
+        return tauri::ipc::Response::new(out);
+    }
+    tauri::ipc::Response::new(Vec::new())
+}
+
+/// Live glass while the popup is up: what is behind it is looked at several times a second and the
+/// glass made again whenever it changed (a page scrolling, a video, a window moving behind). Over
+/// a still screen it only looks, less often the longer nothing changes; it stops once hidden.
 #[cfg(windows)]
-fn popup_glass_soon(w: &tauri::WebviewWindow, moved: bool) {
+fn popup_live(w: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // Shown again while the loop runs at its resting pace: back to looking often.
+    POPUP_NUDGE.store(true, SeqCst);
+    if POPUP_LIVE.swap(true, SeqCst) {
+        return;
+    }
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let mut still = 0u32;
+        loop {
+            let pause = match still {
+                0..=15 => 70,
+                16..=60 => 160,
+                61..=200 => 320,
+                _ => 500,
+            };
+            // In short slices, so a move cuts a long pause short.
+            let mut waited = 0;
+            while waited < pause {
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                waited += 35;
+                if POPUP_NUDGE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    still = 0;
+                    break;
+                }
+            }
+            if !w.is_visible().unwrap_or(false) {
+                POPUP_LIVE.store(false, SeqCst);
+                // Shown again just now (its own start saw this loop still running): carry on.
+                if w.is_visible().unwrap_or(false) && !POPUP_LIVE.swap(true, SeqCst) {
+                    continue;
+                }
+                return;
+            }
+            if w.is_minimized().unwrap_or(false) {
+                continue;
+            }
+            if popup_snapshot(&w, false) {
+                still = 0;
+                popup_glass(&w);
+            } else {
+                still += 1;
+            }
+        }
+    });
+}
+
+/// New glass in a moment (after a change of size or theme settles), from a fresh look behind it.
+#[cfg(windows)]
+fn popup_glass_soon(w: &tauri::WebviewWindow) {
     let gen = POPUP_GLASS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let w = w.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(if moved { 220 } else { 90 }));
+        std::thread::sleep(std::time::Duration::from_millis(60));
         if POPUP_GLASS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen || !w.is_visible().unwrap_or(false) {
             return;
         }
-        if moved {
-            popup_snapshot(&w);
-        }
+        popup_snapshot(&w, false);
         popup_glass(&w);
     });
 }
@@ -1851,7 +1930,7 @@ fn set_ui_theme(app: AppHandle, theme: String) {
         // The 划词 popup and the 长截图 window follow at once (the popup's glass made again).
         let _ = app.emit("ui-theme", theme);
         if let Some(p) = app.get_webview_window("popup") {
-            popup_glass_soon(&p, false);
+            popup_glass_soon(&p);
         }
         // Remembered for starts in the tray, before any page has said (written only when it changes).
         save_data(app.path().app_local_data_dir().ok().map(|d| d.join("theme.txt")), theme.as_bytes());
@@ -1928,15 +2007,13 @@ fn popup_resize(window: tauri::WebviewWindow, height: f64, dark: Option<bool>) {
         }
         // `height`: the pane's; the window has the shadow's margin around it.
         let _ = window.set_size(tauri::LogicalSize::new(400.0 + 2.0 * POPUP_MARGIN, height.clamp(120.0, 560.0) + 2.0 * POPUP_MARGIN));
-        let mut moved = false;
         if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
             let (x, y) = place(pos.x + size.width as i32 / 5, pos.y, size.width as i32, size.height as i32);
             if (x, y) != (pos.x, pos.y) {
                 let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
-                moved = true;
             }
         }
-        popup_glass_soon(&window, moved);
+        popup_glass_soon(&window);
     }
     #[cfg(not(windows))]
     let _ = (window, height, dark);
@@ -2020,7 +2097,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

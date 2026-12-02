@@ -125,6 +125,9 @@ async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null
   return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes };
 }
 
+/** Arrow keys → pan direction (where the view travels on the picture). */
+const ARROWS: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+
 export default function App() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
@@ -1123,6 +1126,14 @@ export default function App() {
         setComparing(true);
         return;
       }
+      // Arrow keys move a zoomed-in picture or a long screenshot (the wheel zooms).
+      if (hasImage && ARROWS[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        held.add(e.key);
+        steer(e.shiftKey);
+        return;
+      }
+      if (e.key === "Shift" && held.size) steer(true);
       const handlers: Partial<Record<Action, () => void>> = {
         openImage: openImages,
         pasteImage: () => void pasteClipboard(),
@@ -1152,12 +1163,26 @@ export default function App() {
         }
       }
     };
-    const keyup = (e: KeyboardEvent) => e.key === "\\" && setComparing(false);
+    // Arrow keys held for panning, and the direction they add up to.
+    const held = new Set<string>();
+    const steer = (fast: boolean) => {
+      let dx = 0, dy = 0;
+      for (const k of held) (dx += ARROWS[k][0]), (dy += ARROWS[k][1]);
+      engine.setKeyPan(Math.sign(dx), Math.sign(dy), fast);
+    };
+    const keyup = (e: KeyboardEvent) => {
+      if (e.key === "\\") setComparing(false);
+      if (held.delete(e.key) || e.key === "Shift") steer(e.shiftKey);
+    };
+    const letGo = () => (held.clear(), engine.setKeyPan(0, 0, false));
     window.addEventListener("keydown", keydown);
     window.addEventListener("keyup", keyup);
+    window.addEventListener("blur", letGo);
     return () => {
       window.removeEventListener("keydown", keydown);
       window.removeEventListener("keyup", keyup);
+      window.removeEventListener("blur", letGo);
+      letGo();
     };
   }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
