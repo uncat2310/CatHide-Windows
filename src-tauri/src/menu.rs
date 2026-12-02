@@ -95,7 +95,7 @@ pub unsafe fn pick(owner: Option<HWND>, at: POINT, entries: Vec<Entry>) -> Optio
         return None;
     }
     let dark = crate::glass::dark();
-    let glass = crate::glass::panel(&back, gw, gh, m as usize, m as usize, w as usize, h as usize, RADIUS * s, s, dark);
+    let glass = crate::glass::panel(&back, gw, gh, m as usize, m as usize, w as usize, h as usize, RADIUS * s, s, dark, 0.5);
     let base = crate::glass::with_shadow(&glass, w, h, pad, RADIUS * s, s);
     let test = TEST_DUMP.swap(false, std::sync::atomic::Ordering::Relaxed);
     let hover = test.then_some(1);

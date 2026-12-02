@@ -27,6 +27,23 @@
   --caption-hover: rgba(0, 0, 0, 0.06);
   --halo: 0 0 1px rgba(255, 255, 255, 0.9), 0 0 6px rgba(255, 255, 255, 0.75);
   --menu-bg: rgba(249, 249, 251, 0.9);
+  /* Liquid glass, light: clear like the Mac's (what is behind, only slightly softened), a bright
+     rim that is strongest along the top, a faint inner glow along the edges, a hairline outline
+     and a wide, soft shadow. Shared by every CSS glass surface (dialogs over the home screen, the
+     划词 window, menus, lists, the update banner, the home buttons). */
+  --glass-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0.18) 55%, rgba(255, 255, 255, 0.26) 100%);
+  --glass-blur: blur(8px) saturate(1.5) brightness(1.04);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(255, 255, 255, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.42), inset 0 0 22px rgba(255, 255, 255, 0.32);
+  --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+  --glass-shadow: 0 22px 56px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.07);
+  --glass-shadow-sm: 0 10px 30px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.07);
+  /* A layer of glass on glass (rows, choices), a raised glass button, a recessed well (inputs). */
+  --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.66), rgba(255, 255, 255, 0.44));
+  --glass-layer-rim: inset 0 1px 0 rgba(255, 255, 255, 1), inset 0 0 0 0.5px rgba(255, 255, 255, 0.7), 0 0 0 0.5px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --glass-btn: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.66));
+  --glass-btn-rim: inset 0 1px 0 #fff, inset 0 -1px 0 rgba(255, 255, 255, 0.5), 0 0 0 0.5px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.08), 0 3px 10px rgba(15, 23, 42, 0.05);
+  --glass-well: linear-gradient(180deg, rgba(15, 23, 42, 0.05), rgba(255, 255, 255, 0.4));
+  --glass-well-rim: inset 0 1px 2px rgba(15, 23, 42, 0.09), inset 0 0 0 0.5px rgba(15, 23, 42, 0.09), 0 1px 0 rgba(255, 255, 255, 0.8);
   --ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
   color-scheme: light;
 }
@@ -57,6 +74,18 @@
     --caption-hover: rgba(255, 255, 255, 0.08);
     --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
     --menu-bg: rgba(44, 44, 48, 0.9);
+    --glass-fill: linear-gradient(180deg, rgba(64, 64, 70, 0.4) 0%, rgba(30, 30, 34, 0.46) 100%);
+    --glass-blur: blur(8px) saturate(1.4) brightness(0.9);
+    --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
+    --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.55);
+    --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
+    --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
+    --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
+    --glass-layer-rim: inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.2);
+    --glass-btn: linear-gradient(180deg, rgba(255, 255, 255, 0.17), rgba(255, 255, 255, 0.08));
+    --glass-btn-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.3);
+    --glass-well: linear-gradient(180deg, rgba(0, 0, 0, 0.26), rgba(0, 0, 0, 0.12));
+    --glass-well-rim: inset 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 1px 0 rgba(255, 255, 255, 0.06);
     color-scheme: dark;
   }
 }
@@ -86,6 +115,18 @@
   --caption-hover: rgba(255, 255, 255, 0.08);
   --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
   --menu-bg: rgba(44, 44, 48, 0.9);
+  --glass-fill: linear-gradient(180deg, rgba(64, 64, 70, 0.4) 0%, rgba(30, 30, 34, 0.46) 100%);
+  --glass-blur: blur(8px) saturate(1.4) brightness(0.9);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
+  --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.55);
+  --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
+  --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
+  --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
+  --glass-layer-rim: inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.2);
+  --glass-btn: linear-gradient(180deg, rgba(255, 255, 255, 0.17), rgba(255, 255, 255, 0.08));
+  --glass-btn-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --glass-well: linear-gradient(180deg, rgba(0, 0, 0, 0.26), rgba(0, 0, 0, 0.12));
+  --glass-well-rim: inset 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 1px 0 rgba(255, 255, 255, 0.06);
   color-scheme: dark;
 }
 
@@ -282,15 +323,15 @@ button:disabled { cursor: default; }
 }
 /* Over the home screen (nothing for the WebGL glass to bend): the CSS glass of the dialogs. */
 .update-banner.plain {
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, calc(0.62 - var(--dark) * 0.52)), rgba(255, 255, 255, calc(0.42 - var(--dark) * 0.37))),
-    rgba(22, 22, 26, calc(var(--dark) * 0.6));
-  -webkit-backdrop-filter: blur(20px) saturate(1.7); backdrop-filter: blur(20px) saturate(1.7);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, calc(0.9 - var(--dark) * 0.62)),
-    inset 0 0 0 0.6px rgba(255, 255, 255, calc(0.35 - var(--dark) * 0.26)),
-    0 0 0 0.5px rgba(0, 0, 0, calc(0.1 + var(--dark) * 0.35)),
-    0 10px 28px rgba(0, 0, 0, calc(0.14 + var(--dark) * 0.2));
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow-sm);
+}
+/* The home screen's buttons: the same glass, raised a little more. */
+.glass-btn-wrap.plain {
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow-sm);
 }
 .update-banner .btn.primary { border-radius: 999px; padding: 0 14px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 3px rgba(0, 0, 0, 0.18); }
 .update-banner .icon-btn { border-radius: 50%; }
@@ -748,10 +789,10 @@ button:disabled { cursor: default; }
 .tr-fields { display: grid; gap: 8px; }
 .tr-fields label, .tr-fields .tr-row { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-65); }
 .tr-fields input {
-  height: 28px; padding: 0 9px; border: 1px solid var(--fg-16); border-radius: 7px; background: var(--fg-08); color: var(--fg);
+  height: 30px; padding: 0 10px; border: 0; border-radius: 9px; background: var(--glass-well); box-shadow: var(--glass-well-rim); color: var(--fg);
   font: inherit; font-size: 12.5px; outline: none;
 }
-.tr-fields input:focus { border-color: var(--accent); }
+.tr-fields input:focus { box-shadow: inset 0 0 0 1.5px var(--accent), var(--glass-well-rim); }
 .switch-row small.ok { color: #34c759; }
 .tr-model { display: flex; gap: 6px; min-width: 0; }
 .tr-model .combo { flex: 1; min-width: 0; }
@@ -759,12 +800,12 @@ button:disabled { cursor: default; }
 /* Drop-down list in the settings' style (Combo.tsx) */
 .combo { position: relative; display: flex; min-width: 0; }
 .combo input, .combo .combo-face {
-  flex: 1; min-width: 0; height: 28px; padding: 0 30px 0 9px; border: 1px solid var(--fg-16); border-radius: 7px;
-  background: var(--fg-08); color: var(--fg); font: inherit; font-size: 12.5px; text-align: left; outline: none; cursor: default;
+  flex: 1; min-width: 0; height: 30px; padding: 0 30px 0 10px; border: 0; border-radius: 9px;
+  background: var(--glass-well); box-shadow: var(--glass-well-rim); color: var(--fg); font: inherit; font-size: 12.5px; text-align: left; outline: none; cursor: default;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.combo .combo-face:hover, .combo input:hover { border-color: var(--fg-30); }
-.combo.open input, .combo.open .combo-face, .combo input:focus, .combo .combo-face:focus-visible { border-color: var(--accent); }
+.combo .combo-face:hover, .combo input:hover { filter: brightness(calc(1.02 + var(--dark) * 0.12)); }
+.combo.open input, .combo.open .combo-face, .combo input:focus, .combo .combo-face:focus-visible { box-shadow: inset 0 0 0 1.5px var(--accent), var(--glass-well-rim); }
 .combo-arrow {
   position: absolute; right: 1px; top: 1px; bottom: 1px; width: 28px; border: 0; border-radius: 0 6px 6px 0; background: transparent;
   color: var(--fg-65); display: grid; place-items: center; cursor: default; transition: transform 0.15s;
@@ -812,18 +853,9 @@ button:disabled { cursor: default; }
    left, a light rim (brightest on top), a thin outline and a deep soft shadow. */
 .dialog.plain {
   border: 0;
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, calc(0.6 - var(--dark) * 0.5)), rgba(255, 255, 255, calc(0.4 - var(--dark) * 0.35)) 55%, rgba(255, 255, 255, calc(0.48 - var(--dark) * 0.42))),
-    rgba(18, 18, 22, calc(var(--dark) * 0.6));
-  -webkit-backdrop-filter: blur(24px) saturate(1.7) brightness(calc(1.06 - var(--dark) * 0.1));
-  backdrop-filter: blur(24px) saturate(1.7) brightness(calc(1.06 - var(--dark) * 0.1));
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, calc(0.9 - var(--dark) * 0.62)),
-    inset 0 -1px 0.5px rgba(255, 255, 255, calc(0.3 - var(--dark) * 0.22)),
-    inset 0 0 0 0.6px rgba(255, 255, 255, calc(0.35 - var(--dark) * 0.26)),
-    0 0 0 0.5px rgba(0, 0, 0, calc(0.1 + var(--dark) * 0.35)),
-    0 30px 70px rgba(0, 0, 0, calc(0.18 + var(--dark) * 0.22)),
-    0 2px 8px rgba(0, 0, 0, 0.1);
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow);
 }
 
 /* Menus, drop-down lists, help bubbles and tooltips: the same liquid glass (what is behind blurred
@@ -831,15 +863,9 @@ button:disabled { cursor: default; }
    bubbles keep their contrasting colour, as glass of the other tint. */
 .ctx-menu, .combo-list {
   border: 0;
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, calc(0.66 - var(--dark) * 0.56)), rgba(255, 255, 255, calc(0.48 - var(--dark) * 0.42))),
-    rgba(24, 24, 28, calc(var(--dark) * 0.74));
-  -webkit-backdrop-filter: blur(24px) saturate(1.7); backdrop-filter: blur(24px) saturate(1.7);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, calc(0.9 - var(--dark) * 0.62)),
-    inset 0 0 0 0.6px rgba(255, 255, 255, calc(0.35 - var(--dark) * 0.26)),
-    0 0 0 0.5px rgba(0, 0, 0, calc(0.1 + var(--dark) * 0.35)),
-    0 12px 32px rgba(0, 0, 0, calc(0.16 + var(--dark) * 0.2));
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow-sm);
 }
 .tooltip, .help-pop {
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.02)), var(--tip-bg);
@@ -851,21 +877,14 @@ button:disabled { cursor: default; }
    layers of glass on the pane — a soft top-lit gradient, a light upper edge and a hairline. */
 .dialog .switch-row, .dialog .tr-choice label, .dialog .compress-summary {
   border-radius: 12px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.52 - var(--dark) * 0.44)), rgba(255, 255, 255, calc(0.3 - var(--dark) * 0.26)));
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, calc(0.85 - var(--dark) * 0.72)),
-    inset 0 0 0 0.5px rgba(255, 255, 255, calc(0.3 - var(--dark) * 0.22)),
-    0 0 0 0.5px rgba(0, 0, 0, calc(0.05 + var(--dark) * 0.2)),
-    0 1px 3px rgba(0, 0, 0, calc(0.04 + var(--dark) * 0.12));
+  background: var(--glass-layer);
+  box-shadow: var(--glass-layer-rim);
 }
-.dialog .tr-choice label.on { box-shadow: inset 0 0 0 1.5px var(--accent), inset 0 1px 0 rgba(255, 255, 255, calc(0.85 - var(--dark) * 0.72)), 0 1px 3px rgba(0, 0, 0, calc(0.04 + var(--dark) * 0.12)); }
+.dialog .tr-choice label.on { box-shadow: inset 0 0 0 1.5px var(--accent), var(--glass-layer-rim); }
 .dialog .btn:not(.primary):not(.danger-fill), .dialog .kbd, .popup .btn:not(.primary) {
   border: 0;
-  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.72 - var(--dark) * 0.6)), rgba(255, 255, 255, calc(0.46 - var(--dark) * 0.4)));
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, calc(0.95 - var(--dark) * 0.78)),
-    0 0 0 0.5px rgba(0, 0, 0, calc(0.12 + var(--dark) * 0.25)),
-    0 1px 2px rgba(0, 0, 0, calc(0.08 + var(--dark) * 0.15));
+  background: var(--glass-btn);
+  box-shadow: var(--glass-btn-rim);
 }
 .dialog .btn:not(.primary):not(.danger-fill):hover:not(:disabled), .dialog .kbd:hover, .popup .btn:not(.primary):hover:not(:disabled) { filter: brightness(calc(1.04 + var(--dark) * 0.2)); }
 .dialog .kbd.recording { box-shadow: inset 0 0 0 1.5px var(--accent), 0 1px 2px rgba(0, 0, 0, 0.1); color: var(--accent); }
@@ -909,6 +928,7 @@ button:disabled { cursor: default; }
 .tl-patch { position: absolute; max-width: none; animation: tl-in 0.22s ease-out; user-select: none; }
 .tl-card.busy { backdrop-filter: blur(8px) saturate(1.2); -webkit-backdrop-filter: blur(8px) saturate(1.2); }
 .tl-text { position: absolute; white-space: pre; animation: tl-in 0.22s ease-out; }
+.tl-shade { position: absolute; inset: 0; pointer-events: none; }
 @keyframes tl-in { from { opacity: 0; } to { opacity: 1; } }
 .inplace-bar { width: auto; min-width: 280px; max-width: 480px; gap: 10px; padding: 12px 14px; }
 .inplace-bar footer .btn, .translate-panel footer .btn { white-space: nowrap; flex: none; }
@@ -919,32 +939,29 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: trans
 /* The window is Acrylic (the screen behind, blurred); the page tints it into the same liquid glass
    as the dialogs: a sheen from the top left, a light rim brightest on top. On the body, so the
    whole window is glass even when the content is shorter than the window's least height. */
-html.popup-page body {
-  min-height: 100vh;
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, calc(0.55 - var(--dark) * 0.46)), rgba(255, 255, 255, calc(0.32 - var(--dark) * 0.28)) 55%, rgba(255, 255, 255, calc(0.42 - var(--dark) * 0.37))),
-    rgba(20, 20, 24, calc(var(--dark) * 0.5));
-  /* The rim: light along the top edge fading down the sides, a faint hairline all round (the
-     window has no system border). */
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, calc(0.85 - var(--dark) * 0.68)),
-    inset 0 0 0 1px rgba(255, 255, 255, calc(0.28 - var(--dark) * 0.2)),
-    inset 0 -1px 0 rgba(0, 0, 0, calc(0.04 + var(--dark) * 0.12));
+/* The window is see-through: a margin for the shadow around a rounded pane of liquid glass (an
+   image made from the screen behind it, as the screenshot toolbar's), over a plain fill until it
+   arrives. */
+html.popup-page body { padding: 14px; }
+.popup {
+  display: flex; flex-direction: column; gap: 9px; padding: 12px 14px 14px; font-size: 13px; color: var(--fg);
+  border-radius: 16px; background: var(--surface) 0 0 / 100% 100% no-repeat;
+  box-shadow: var(--glass-rim), var(--glass-edge), 0 5px 14px rgba(15, 23, 42, calc(0.15 + var(--dark) * 0.2)), 0 1px 4px rgba(15, 23, 42, calc(0.08 + var(--dark) * 0.12));
 }
-.popup { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px 14px; font-size: 13px; color: var(--fg); }
+/* The glass image has its own rim and light; only the outline and shadow on top. */
+.popup.glassy { background-color: transparent; box-shadow: var(--glass-edge), 0 5px 14px rgba(15, 23, 42, calc(0.15 + var(--dark) * 0.2)), 0 1px 4px rgba(15, 23, 42, calc(0.08 + var(--dark) * 0.12)); }
 .popup .icon-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
 .popup header { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--accent); user-select: none; }
 .popup header span { white-space: nowrap; }
 .popup header small { flex: 1; min-width: 0; font-weight: 500; color: var(--fg-65); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .popup header .icon-btn:first-of-type { margin-left: auto; }
 .popup-original {
-  width: 100%; box-sizing: border-box; resize: none; border: 0; border-radius: 10px; padding: 7px 9px;
+  width: 100%; box-sizing: border-box; resize: none; border: 0; border-radius: 12px; padding: 8px 10px;
   color: var(--fg-78); font: inherit; font-size: 12.5px; line-height: 1.5; outline: none;
-  /* A recessed pane of glass. */
-  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.4 - var(--dark) * 0.34)), rgba(255, 255, 255, calc(0.55 - var(--dark) * 0.47)));
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, calc(0.08 + var(--dark) * 0.18)), inset 0 0 0 0.5px rgba(0, 0, 0, calc(0.08 + var(--dark) * 0.2)), 0 1px 0 rgba(255, 255, 255, calc(0.6 - var(--dark) * 0.52));
+  background: var(--glass-well);
+  box-shadow: var(--glass-well-rim);
 }
-.popup-original:focus { box-shadow: inset 0 0 0 1.5px var(--accent), inset 0 1px 2px rgba(0, 0, 0, calc(0.08 + var(--dark) * 0.18)); }
+.popup-original:focus { box-shadow: inset 0 0 0 1.5px var(--accent), var(--glass-well-rim); }
 .popup-text { margin: 0; max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.6; user-select: text; }
 .popup-error { margin: 0; color: var(--danger); line-height: 1.5; font-size: 12.5px; }
 .popup footer { display: flex; justify-content: flex-end; }

@@ -35,6 +35,34 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
   const z = view.zoom;
   const clip = holes(shapes, view.x, view.y, ow * z, oh * z);
   const items = state.fits.flatMap((f, i) => (f ? [{ f, b: state.blocks[i], i }] : []));
+  // The glass bars' shadows fall on the picture (drawn under it on the canvas) and so must fall
+  // on the translations too, or they look brighter right beside a bar: the same shadow (as the
+  // shader's: spread from the bar's height, a little below it), only where translations are.
+  const shade = (() => {
+    const near = shapes.filter((s) => s.shadow > 0);
+    if (!near.length || !items.length) return null;
+    const f2 = (n: number) => n.toFixed(1);
+    const areas = items.map(({ f, b }) => (b.patch ? { x: b.patch.x, y: b.patch.y, w: b.patch.w, h: b.patch.h } : f));
+    const clip = `path(nonzero, "${areas.map((a) => `M${f2(a.x * z)} ${f2(a.y * z)}h${f2(a.w * z)}v${f2(a.h * z)}h${f2(-a.w * z)}Z`).join("")}")`;
+    const panels = near.map((s, k) => {
+      const spread = Math.min(26, Math.max(8, s.hh * 1.3));
+      return (
+        <div
+          key={k}
+          style={{
+            position: "absolute",
+            left: s.cx - s.hw - view.x,
+            top: s.cy - s.hh - view.y,
+            width: s.hw * 2,
+            height: s.hh * 2,
+            borderRadius: s.radius,
+            boxShadow: `0 ${f2(spread * 0.27)}px ${f2(spread)}px ${f2(spread * 0.15)}px rgba(0, 0, 0, calc(${s.shadow} * (0.13 + var(--dark) * 0.19)))`,
+          }}
+        />
+      );
+    });
+    return { clip, panels };
+  })();
   // All the backgrounds (the picture with the text erased, or a card), then all the text (as in
   // the exported picture), so a background never covers a neighbour's words.
   return (
@@ -80,6 +108,7 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
           </div>
         )),
       )}
+      {shade && <div className="tl-shade" style={{ clipPath: shade.clip }}>{shade.panels}</div>}
     </div>
   );
 }

@@ -9,6 +9,9 @@ import { LangPicker } from "./LangPicker";
  * it, unless pinned.
  */
 
+/** The page is in its dark look (the app's setting, or the system's). */
+const isDark = () => getComputedStyle(document.documentElement).getPropertyValue("--dark").trim() === "1";
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
@@ -42,6 +45,8 @@ export function Popup() {
   const [lang, setLang] = useState<TargetLang>("zh");
   /** 识别文字: reading, then the text to look over and edit; translating it switches to "translate". */
   const [ocr, setOcr] = useState<{ busy: boolean; provider: string; codes: string[] } | null>(null);
+  /** The pane's liquid glass, made in Rust from the screen behind the window (a PNG data URL). */
+  const [glass, setGlass] = useState<string | null>(null);
   const job = useRef(0);
   const box = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(pinned);
@@ -88,6 +93,7 @@ export function Popup() {
         }
       };
       off.push(
+        await listen<string>("popup-glass", (e) => setGlass(e.payload)),
         await listen<Show>("popup-show", (e) => take(e.payload)),
         await listen<{ job: number; text: string }>("translate-text-partial", (e) => {
           if (e.payload.job === job.current) setView((v) => (v.kind === "busy" ? { kind: "busy", text: e.payload.text } : v));
@@ -95,6 +101,11 @@ export function Popup() {
       );
       const first = await invoke<Show | null>("popup_text");
       if (first) take(first);
+      // Listening now: ask for the glass (sizing the window makes it).
+      const again = () => box.current && void invoke("popup_resize", { height: Math.ceil(box.current.getBoundingClientRect().height), dark: isDark() });
+      again();
+      // The app's light / dark changed (main.tsx applies it): glass of the new kind.
+      off.push(await listen("ui-theme", () => window.setTimeout(again, 50)));
     })();
     return () => off.forEach((f) => f());
   }, [translate]);
@@ -117,7 +128,7 @@ export function Popup() {
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    const fit = () => void invoke("popup_resize", { height: Math.ceil(el.getBoundingClientRect().height) });
+    const fit = () => void invoke("popup_resize", { height: Math.ceil(el.getBoundingClientRect().height), dark: isDark() });
     fit();
     const ro = new ResizeObserver(fit);
     ro.observe(el);
@@ -132,7 +143,7 @@ export function Popup() {
     });
 
   return (
-    <div className="popup" ref={box}>
+    <div className={glass ? "popup glassy" : "popup"} ref={box} style={glass ? { backgroundImage: `url(${glass})` } : undefined}>
       <header data-tauri-drag-region>
         <Languages size={14} strokeWidth={2} />
         <span data-tauri-drag-region>{ocr ? (ocr.busy ? "正在识别文字…" : "识别出的文字") : view.kind === "done" ? `翻译 → ${view.result.target}` : "翻译"}</span>

@@ -128,12 +128,36 @@ fn sd(px: f32, py: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32) {
 /// A glass panel `w`×`h` (rounded `radius`) made from `back`: the BGRA pixels of a bigger area
 /// (`bw`×`bh`) in which the panel's top-left sits at (`ox`, `oy`). Returns premultiplied BGRA with
 /// the panel's coverage in alpha (0 outside the rounded corners). `scale`: the screen's DPI scale.
-pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool) -> Vec<u8> {
+/// `frost` (0–1): how much text the panel carries. Bars of icons (low) show what is behind sharp and
+/// barely tinted, as the Mac's glass; text panels (high) take a slight blur and may veil a little
+/// more where the screen behind would make the words hard to read.
+#[allow(clippy::too_many_arguments)]
+pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, frost: f32) -> Vec<u8> {
+    let frost = frost.clamp(0.0, 1.0);
     let mut soft = back.to_vec();
-    blur(&mut soft, bw, bh, (3.0 * scale).round().max(1.0) as usize);
+    blur(&mut soft, bw, bh, (frost * 3.0 * scale).round() as usize);
     let tint: [f32; 3] = if dark { [30.0, 30.0, 32.0] } else { [250.0, 250.0, 252.0] };
-    // Light glass stays light over a dark screen (as the app's, which frosts for legibility).
-    let amount = if dark { 0.55 } else { 0.72 };
+    // As clear as reading allows: over a bright screen light glass is nearly clear, over a dark one
+    // it veils just enough for dark icons and text to read; dark glass the other way round. One
+    // amount for the whole panel, from how bright the screen under it is.
+    let mean = {
+        let (mut sum, mut n) = (0f64, 0f64);
+        for y in (oy..oy + h).step_by(3) {
+            for x in (ox..ox + w).step_by(3) {
+                if x < bw && y < bh {
+                    let i = (y * bw + x) * 4;
+                    sum += 0.114 * soft[i] as f64 + 0.587 * soft[i + 1] as f64 + 0.299 * soft[i + 2] as f64;
+                    n += 1.0;
+                }
+            }
+        }
+        if n > 0.0 { (sum / n) as f32 } else { 128.0 }
+    };
+    let amount = if dark {
+        ((mean - 75.0) / (mean - 30.0).max(1.0)).clamp(0.14 + 0.24 * frost, 0.5 + 0.22 * frost)
+    } else {
+        ((195.0 - mean) / (251.0 - mean).max(1.0)).clamp(0.08 + 0.2 * frost, 0.48 + 0.24 * frost)
+    };
     let bevel = (14.0 * scale).min(radius.max(1.0));
     let refract = 20.0 * scale;
     let (lx, ly) = (-0.5f32, -0.86f32);
@@ -160,7 +184,7 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
             // A little more colour, then the tint.
             let l = 0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2];
             for k in 0..3 {
-                c[k] = (l + (c[k] - l) * 1.4).clamp(0.0, 255.0);
+                c[k] = (l + (c[k] - l) * 1.25).clamp(0.0, 255.0);
                 c[k] = c[k] * (1.0 - amount) + tint[k] * amount;
             }
             // Light: a soft glow along the bend, a hairline rim strongest toward the top-left.
@@ -169,6 +193,15 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
             let rim = (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.06 + 0.55 * ln.max(0.0).powi(2) + 0.15 * (-ln).max(0.0).powi(3)) * if dark { 150.0 } else { 230.0 };
             for v in &mut c {
                 *v = (*v + glow + rim).min(255.0);
+            }
+            if !dark {
+                // A faint shade inside the lower rim, and a hairline at the very edge: the curve
+                // and the outline that keep light glass visible over a white screen.
+                let shade = 1.0 - 0.07 * prof.powi(2) * (-ln).max(0.0);
+                let edge = 1.0 - 0.1 * (1.0 - (-d / (0.9 * scale)).clamp(0.0, 1.0));
+                for v in &mut c {
+                    *v *= shade * edge;
+                }
             }
             let o = (y * w + x) * 4;
             out[o] = (c[0] * cover) as u8;
@@ -304,7 +337,7 @@ mod tests {
         for dark in [false, true] {
             let (w, h) = (700usize, 76usize);
             let (ox, oy) = (100usize, 72usize);
-            let g = super::panel(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark);
+            let g = super::panel(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark, 0.15);
             let mut out = back.clone();
             for y in 0..h {
                 for x in 0..w {

@@ -111,20 +111,23 @@ void main(){
     float x = clamp(-d / max(uBezel * uDpr, 1.0), 0.0, 1.0);
     float prof = (1.0 - x) * (1.0 - x);
     vec2 off = -n * prof * uRefract * uDpr;
-    vec3 g = vec3(S(uBlur, p + off * (1.0 + uCA)).r, S(uBlur, p + off).g, S(uBlur, p + off * (1.0 - uCA)).b);
+    // Clear glass, as on the Mac: the content behind stays sharp and is only bent at the rim. Only
+    // panels full of text (high frost) take a slight blur, so a busy picture doesn't fight the words.
+    float haze = smoothstep(0.3, 0.85, fr);
+    vec3 g = vec3(S(uSharp, p + off * (1.0 + uCA)).r, S(uSharp, p + off).g, S(uSharp, p + off * (1.0 - uCA)).b);
+    if (haze > 0.001) g = mix(g, vec3(S(uBlur, p + off * (1.0 + uCA)).r, S(uBlur, p + off).g, S(uBlur, p + off * (1.0 - uCA)).b), haze);
     float l = dot(g, vec3(0.299, 0.587, 0.114));
     g = clamp(mix(vec3(l), g, uSat), 0.0, 1.0);
-    // Look approved in the web prototype: white frost (charcoal in dark), bright rim, soft inner glow.
-    float tint = clamp((uTint + fr) * mix(1.0, 1.5, uDark), 0.0, 0.92);
+    // A trace of white (charcoal in dark) so the glass reads as a surface, a little more on text panels.
+    float tint = clamp((uTint + fr * 0.12) * mix(1.0, 1.4, uDark), 0.0, 0.5);
     // Legibility, like the system glass: where the backdrop is too dark for dark text (light
-    // theme) or too bright for light text (dark theme), panels with text frost more, just enough
-    // to bring the backdrop to a readable brightness. Over suitable content nothing changes.
+    // theme) or too bright for light text (dark theme), the glass veils it just enough to read.
+    // Over suitable content nothing changes, so it stays clear wherever reading is already easy.
     if (fr > 0.001) {
       float tl = dot(uTintColor, vec3(0.299, 0.587, 0.114));
-      // Only as much as reading needs, and never a solid sheet: the glass stays glass.
-      float needLight = (0.62 - l) / max(tl - l, 1e-3);
-      float needDark = (l - 0.36) / max(l - tl, 1e-3);
-      tint = max(tint, clamp(mix(needLight, needDark, uDark), 0.0, 0.58) * smoothstep(0.0, 0.08, fr));
+      float needLight = (0.6 - l) / max(tl - l, 1e-3);
+      float needDark = (l - 0.38) / max(l - tl, 1e-3);
+      tint = max(tint, clamp(mix(needLight, needDark, uDark), 0.0, 0.48 + 0.2 * min(fr, 0.8)));
     }
     g = mix(g, uTintColor, tint);
     // Light at the edge, as Apple's glass: a soft glow along the bend, and a hairline rim that is
@@ -136,8 +139,13 @@ void main(){
     float rim = 1.0 - smoothstep(0.0, 1.1 * uDpr, -d);
     g += rim * (0.02 + 0.5 * pow(max(ln, 0.0), 2.0) + 0.16 * pow(max(-ln, 0.0), 3.0)) * uSpec * mix(1.0, 0.55, uDark);
     g += pow(1.0 - x, 8.0) * max(ln, 0.0) * uSpec * 0.18;
+    // Light glass: a faint shade inside the lower rim (the bend gathers the darker world below),
+    // so the edge reads as a curved surface even over a white page.
+    g *= 1.0 - (1.0 - uDark) * 0.06 * pow(1.0 - x, 5.0) * max(-ln, 0.0);
     float cover = clamp(0.5 - d, 0.0, 1.0);
     col = mix(col, g, cover);
+    // …and a hairline just around it, the outline Apple's glass keeps on light backgrounds.
+    col = mix(col, vec3(0.0), (1.0 - uDark) * 0.07 * clamp(1.4 - d / uDpr, 0.0, 1.0) * clamp(d / uDpr + 0.6, 0.0, 1.0));
     alpha = mix(alpha, 1.0, cover); // glass panels stay opaque
   }
   o = vec4(col, alpha);

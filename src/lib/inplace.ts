@@ -285,7 +285,8 @@ function evenSizes(blocks: Block[], fits: (Fit | null)[], rights: number[]): (Fi
       c.font = fontOf(b, median);
       const limit = b.align === "center" ? b.x + b.w : Math.max(b.x + b.w, rights[i]);
       const fitsThere = f.lines.every((l, k) => (b.align === "center" ? c.measureText(l).width <= b.w : f.lineX[k] + c.measureText(l).width <= limit));
-      if (fitsThere && median <= b.rowH * 1.05) return place(b, { ...f, size: median, lineH: median * LINE });
+      // A one-row item may grow more (a short word's box is tight); a paragraph's rows stay within theirs.
+      if (fitsThere && median <= b.rowH * (b.rows === 1 ? 1.3 : 1.05)) return place(b, { ...f, size: median, lineH: median * LINE });
     }
     return f;
   });

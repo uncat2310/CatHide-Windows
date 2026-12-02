@@ -41,15 +41,16 @@ export const DEFAULT_GLASS: GlassParams = {
   // Liquid rather than frosted: a wide bending rim, little blur, bright specular edges.
   refract: 38,
   bezel: 28,
-  blur: 4,
+  // Only text-heavy panels (high frost) use the blurred copy; bars and menus show the sharp backdrop.
+  blur: 5,
   // Just a trace of colour at the edge.
   ca: 0.07,
   spec: 1,
   // 0 = every glass panel keeps its own clean outline. Above 0, nearby panels flow into each other
   // (the "liquid" merge from the prototype), which stretches capsule ends into droplets in a toolbar.
   merge: 0,
-  tint: 0.07,
-  sat: 1.6,
+  tint: 0.04,
+  sat: 1.3,
 };
 
 /** Image placement: screen position of the image's top-left corner and its scale, in CSS px. */

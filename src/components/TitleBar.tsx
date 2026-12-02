@@ -466,7 +466,7 @@ export function Menu({ children, onClose, align, up }: { children: React.ReactNo
   const ref = useRef<HTMLDivElement>(null);
   useDismiss(ref, onClose, { includeParent: true });
   return (
-    <Glass ref={ref} radius={12} frost={0.34} className={`menu ${align} ${up ? "up" : "down"}`} role="menu">
+    <Glass ref={ref} radius={12} frost={0.45} className={`menu ${align} ${up ? "up" : "down"}`} role="menu">
       {children}
     </Glass>
   );

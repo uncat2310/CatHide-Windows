@@ -260,7 +260,8 @@ pub fn fit_all(blocks: &[Block], translated: &[Option<String>], width: f32, meas
             if median < f.size - 0.25 {
                 return Some(place(b, Fit { size: median, line_h: median * LINE, ..f }, measure));
             }
-            if median > f.size + 0.25 && f.rows && median <= b.row_h * 1.05 {
+            // A one-row item may grow more (a short word's box is tight); a paragraph's rows stay within theirs.
+            if median > f.size + 0.25 && f.rows && median <= b.row_h * if b.rows == 1 { 1.3 } else { 1.05 } {
                 let limit = if b.center { b.x + b.w } else { (b.x + b.w).max(rights[i]) };
                 let fits_there = f.lines.iter().enumerate().all(|(k, l)| {
                     let w = measure(l, median, b.bold);

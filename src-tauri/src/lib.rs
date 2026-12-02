@@ -1601,24 +1601,31 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
             if let Some(args) = browser_args(app) {
                 builder = builder.additional_browser_args(&args);
             }
-            // Liquid glass like the other windows: Acrylic behind a see-through page (the page
-            // draws the pane's tint, sheen and rim).
+            // A see-through window: the page draws a rounded pane of the same liquid glass as the
+            // screenshot toolbar (made from the screen behind it, see popup_glass), its shadow in
+            // the margin around it. Windows' own corners are too small (8 px) and can't be changed.
             let built = builder
                 .title("划词翻译")
-                .inner_size(400.0, 220.0)
+                .inner_size(400.0 + 2.0 * POPUP_MARGIN, 220.0 + 2.0 * POPUP_MARGIN)
                 .decorations(false)
                 .resizable(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .visible(false)
                 .focused(true)
-                .shadow(true)
+                .shadow(false)
                 .transparent(true)
-                .effects(tauri::utils::config::WindowEffectsConfig { effects: vec![tauri::window::Effect::Acrylic], ..Default::default() })
                 .build();
             match built {
                 Ok(w) => {
-                    round_corners(&w);
+                    square_frame(&w);
+                    // Moved (dragged by its header): the glass is made again from what is behind.
+                    let win = w.clone();
+                    w.on_window_event(move |e| {
+                        if let tauri::WindowEvent::Moved(_) = e {
+                            popup_glass_soon(&win, true);
+                        }
+                    });
                     w
                 }
                 Err(_) => return,
@@ -1630,10 +1637,110 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
         let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new((400.0 * scale) as u32, (220.0 * scale) as u32));
         let (x, y) = place(at.x, at.y + (14.0 * scale) as i32, size.width as i32, size.height as i32);
         let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        // The glass from the screen behind it, before it shows (nothing of it in the picture).
+        popup_snapshot(&w);
+        popup_glass(&w);
         let _ = w.show();
         let _ = w.set_focus();
     }
     let _ = w.emit_to("popup", "popup-show", show);
+}
+
+/// Logical pixels around the popup's pane: room for its shadow.
+const POPUP_MARGIN: f64 = 14.0;
+/// The popup pane's corner radius (logical pixels).
+const POPUP_RADIUS: f32 = 16.0;
+
+/// The screen behind the popup's area (as far down as it can grow): (area, BGRA).
+#[cfg(windows)]
+static POPUP_BACK: std::sync::Mutex<Option<(windows::Win32::Foundation::RECT, Vec<u8>)>> = std::sync::Mutex::new(None);
+/// The popup page's light (1) / dark (2) as it last said (0: not yet; the app's setting then).
+static POPUP_DARK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Bumped by each request for new glass; a waiting refresh that is no longer the latest gives up.
+static POPUP_GLASS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Takes the screen behind the popup (the popup itself left out of the picture while it is
+/// visible, then put back as it was: other screenshots still show it).
+#[cfg(windows)]
+fn popup_snapshot(w: &tauri::WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+    let (Ok(pos), Ok(size), Ok(hwnd)) = (w.outer_position(), w.outer_size(), w.hwnd()) else { return };
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let ctx = (30.0 * scale) as i32;
+    let tallest = ((560.0 + 2.0 * POPUP_MARGIN) * scale) as i32;
+    let area = windows::Win32::Foundation::RECT { left: pos.x - ctx, top: pos.y - ctx, right: pos.x + size.width as i32 + ctx, bottom: pos.y + tallest + ctx };
+    let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+    let visible = w.is_visible().unwrap_or(false);
+    unsafe {
+        if visible {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            std::thread::sleep(std::time::Duration::from_millis(45));
+        }
+        let px = long::grab(area);
+        if visible {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+        let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
+        *POPUP_BACK.lock().unwrap() = Some((area, bytes));
+    }
+}
+
+/// Makes the popup pane's glass for its current place and size from the snapshot, and hands it
+/// to the page ("popup-glass": a PNG data URL).
+#[cfg(windows)]
+fn popup_glass(w: &tauri::WebviewWindow) {
+    let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
+    let scale = w.scale_factor().unwrap_or(1.0) as f32;
+    let m = (POPUP_MARGIN as f32 * scale).round() as i32;
+    let (pw, ph) = (size.width as i32 - 2 * m, size.height as i32 - 2 * m);
+    if pw < 8 || ph < 8 {
+        return;
+    }
+    let url = {
+        let back = POPUP_BACK.lock().unwrap();
+        let Some((area, px)) = back.as_ref() else { return };
+        let (bw, bh) = ((area.right - area.left) as usize, (area.bottom - area.top) as usize);
+        let (ox, oy) = (pos.x + m - area.left, pos.y + m - area.top);
+        if ox < 0 || oy < 0 || ox + pw > bw as i32 || oy + ph > bh as i32 || px.len() != bw * bh * 4 {
+            return;
+        }
+        let dark = match POPUP_DARK.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => glass::dark(),
+        };
+        let glass = glass::panel(px, bw, bh, ox as usize, oy as usize, pw as usize, ph as usize, POPUP_RADIUS * scale, scale, dark, 0.8);
+        // Premultiplied BGRA → RGBA.
+        let rgba: Vec<u8> = glass
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let a = p[3] as u32;
+                let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+                [un(p[2]), un(p[1]), un(p[0]), p[3]]
+            })
+            .collect();
+        let Ok(png) = encode_png(pw as u32, ph as u32, &rgba) else { return };
+        format!("data:image/png;base64,{}", translate::base64(&png))
+    };
+    let _ = w.emit_to("popup", "popup-glass", url);
+}
+
+/// New glass in a moment (after a drag or a change of size settles); `moved`: take the screen
+/// behind it again first.
+#[cfg(windows)]
+fn popup_glass_soon(w: &tauri::WebviewWindow, moved: bool) {
+    let gen = POPUP_GLASS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let w = w.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(if moved { 220 } else { 90 }));
+        if POPUP_GLASS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen || !w.is_visible().unwrap_or(false) {
+            return;
+        }
+        if moved {
+            popup_snapshot(&w);
+        }
+        popup_glass(&w);
+    });
 }
 
 /// 贴到屏幕 from the main window: the picture (raw RGBA; headers x-width, x-height) pinned near
@@ -1741,8 +1848,11 @@ fn set_ui_theme(app: AppHandle, theme: String) {
     {
         let theme = if theme == "light" || theme == "dark" { theme.as_str() } else { "system" };
         glass::set_theme(theme);
-        // The 划词 popup and the 长截图 window follow at once.
+        // The 划词 popup and the 长截图 window follow at once (the popup's glass made again).
         let _ = app.emit("ui-theme", theme);
+        if let Some(p) = app.get_webview_window("popup") {
+            popup_glass_soon(&p, false);
+        }
         // Remembered for starts in the tray, before any page has said (written only when it changes).
         save_data(app.path().app_local_data_dir().ok().map(|d| d.join("theme.txt")), theme.as_bytes());
     }
@@ -1763,14 +1873,14 @@ fn open_link(url: String) -> Result<(), String> {
     Err("这个平台暂不支持".into())
 }
 
-/// Win 11's rounded corners for the frameless popup, without the system's 1 px border (the page
-/// draws the glass's own light rim instead).
+/// The popup's window: no corners of Windows' own (its page draws a larger rounded pane) and no
+/// system border.
 #[cfg(windows)]
-fn round_corners(w: &tauri::WebviewWindow) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+fn square_frame(w: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
     if let Ok(hwnd) = w.hwnd() {
         let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-        let pref = DWMWCP_ROUND;
+        let pref = DWMWCP_DONOTROUND;
         // DWMWA_COLOR_NONE: no border.
         let none: u32 = 0xFFFF_FFFE;
         unsafe {
@@ -1809,19 +1919,27 @@ fn popup_text() -> Option<PopupShow> {
 
 /// The popup fits its content: `height` in CSS pixels; kept on screen.
 #[tauri::command]
-fn popup_resize(window: tauri::WebviewWindow, height: f64) {
+fn popup_resize(window: tauri::WebviewWindow, height: f64, dark: Option<bool>) {
     #[cfg(windows)]
     {
-        let _ = window.set_size(tauri::LogicalSize::new(400.0, height.clamp(120.0, 560.0)));
+        // The page's own light / dark, for its glass.
+        if let Some(d) = dark {
+            POPUP_DARK.store(if d { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        }
+        // `height`: the pane's; the window has the shadow's margin around it.
+        let _ = window.set_size(tauri::LogicalSize::new(400.0 + 2.0 * POPUP_MARGIN, height.clamp(120.0, 560.0) + 2.0 * POPUP_MARGIN));
+        let mut moved = false;
         if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
             let (x, y) = place(pos.x + size.width as i32 / 5, pos.y, size.width as i32, size.height as i32);
             if (x, y) != (pos.x, pos.y) {
                 let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+                moved = true;
             }
         }
+        popup_glass_soon(&window, moved);
     }
     #[cfg(not(windows))]
-    let _ = (window, height);
+    let _ = (window, height, dark);
 }
 
 /// Counts the popup's showings: a hide only frees it if it was not shown again meanwhile.
