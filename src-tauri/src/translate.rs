@@ -196,7 +196,9 @@ fn rows_of(lines: &[crate::detect::Line]) -> Vec<Row<'_>> {
     segs.sort_by(|a, b| (a.0.y + a.0.h / 2.0).total_cmp(&(b.0.y + b.0.h / 2.0)));
     // A piece joins a band when its middle lies within the band's first piece and that piece's
     // middle within it: bands don't creep down a page of closely spaced lines.
-    let mut bands: Vec<(Rect, Vec<(Rect, &[Word])>)> = Vec::new();
+    // Each band: its extent, and its pieces with their words.
+    type Pieces<'a> = Vec<(Rect, &'a [Word])>;
+    let mut bands: Vec<(Rect, Pieces<'_>)> = Vec::new();
     for (r, words) in segs {
         let inside = |m: f32, o: &Rect| m > o.y && m < o.y + o.h;
         match bands.iter_mut().find(|(seed, _)| inside(r.y + r.h / 2.0, seed) && inside(seed.y + seed.h / 2.0, &r)) {
@@ -967,7 +969,7 @@ fn load_saved_key() -> Option<String> {
         CredReadW(&HSTRING::from(KEY_TARGET), CRED_TYPE_GENERIC, None, &mut p).ok()?;
         let c = &*p;
         let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-        let wide: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
         CredFree(p as *const _);
         String::from_utf16(&wide).ok()
     }

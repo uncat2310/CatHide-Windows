@@ -73,7 +73,10 @@ export function Popup() {
 
   // The text arrives with each hotkey press; on first load, ask for it.
   useEffect(() => {
-    let off: (() => void)[] = [];
+    const off: (() => void)[] = [];
+    // Unmounted before a listener was in place: it stops at once instead of staying behind.
+    let gone = false;
+    const keep = (...fs: (() => void)[]) => fs.forEach((f) => (gone ? f() : off.push(f)));
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
       // A new frame of glass: fetched as raw pixels (width, height, RGBA) and drawn on the pane's
@@ -118,7 +121,7 @@ export function Popup() {
           void translate(m.text);
         }
       };
-      off.push(
+      keep(
         await listen("popup-glass", () => fetchGlass()),
         await listen<Show>("popup-show", (e) => take(e.payload)),
         await listen<{ job: number; text: string }>("translate-text-partial", (e) => {
@@ -131,9 +134,12 @@ export function Popup() {
       const again = () => box.current && void invoke("popup_resize", { height: Math.ceil(box.current.getBoundingClientRect().height), dark: isDark() });
       again();
       // The app's light / dark changed (main.tsx applies it): glass of the new kind.
-      off.push(await listen("ui-theme", () => window.setTimeout(again, 50)));
+      keep(await listen("ui-theme", () => window.setTimeout(again, 50)));
     })();
-    return () => off.forEach((f) => f());
+    return () => {
+      gone = true;
+      off.forEach((f) => f());
+    };
   }, [translate]);
 
   // Hidden when it loses focus (unless pinned), and on Esc.

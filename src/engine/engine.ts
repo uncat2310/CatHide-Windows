@@ -254,8 +254,6 @@ export class GlassEngine {
     return Math.min(availW / Math.max(1, iw), MAX_FIT);
   }
 
-
-
   /** One frame of fitSmoothly: ease-out cubic over GLIDE_S, toward the fit for the current layout. */
   private stepGlide(dt: number) {
     const g = this.glide!;
@@ -295,8 +293,18 @@ export class GlassEngine {
       this.view.mode = "custom";
     }
     this.glide = null;
-    this.view.x += dx;
-    this.view.y += dy;
+    // Not past the window: a picture larger than the open area keeps covering it (to within a
+    // small margin), a smaller one stays inside it. One already further out (zoomed about the
+    // pointer) can still be brought back, never pushed further away.
+    const [iw, ih] = visibleSize(this.image);
+    const v = this.view;
+    const pad = 14;
+    const along = (pos: number, d: number, size: number, start: number, len: number) => {
+      const [lo, hi] = size > len - 2 * pad ? [start + len - pad - size, start + pad] : [start, start + len - size];
+      return d > 0 ? Math.min(pos + d, Math.max(pos, hi)) : Math.max(pos + d, Math.min(pos, lo));
+    };
+    v.x = along(v.x, dx, iw * v.zoom, 0, this.canvas.clientWidth);
+    v.y = along(v.y, dy, ih * v.zoom, TOP_INSET, this.viewportHeight());
     this.emitView();
   }
 

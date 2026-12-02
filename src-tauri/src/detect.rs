@@ -95,7 +95,9 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
     // reader's (Japanese mixes kana with kanji, so less of it is kana).
     // (Korean is read by PaddleOCR's own Korean model when that is installed: much better.)
     let paddle_korean = paddle && enhanced.is_some_and(crate::paddle::reads_korean);
-    let mut extra: Vec<(&str, fn(char) -> bool, usize)> = Vec::new();
+    // (language, its letters, the percentage of them that makes a line that language)
+    type Script = (&'static str, fn(char) -> bool, usize);
+    let mut extra: Vec<Script> = Vec::new();
     if !paddle_korean {
         extra.push(("ko", |c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F), 60));
     }

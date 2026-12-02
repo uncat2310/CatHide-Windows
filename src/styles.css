@@ -943,9 +943,6 @@ button:disabled { cursor: default; }
 
 /* 划词翻译 popup (its own small window) */
 html.popup-page, html.popup-page body, html.popup-page #root { background: transparent; height: auto; min-height: 0; overflow: hidden; }
-/* The window is Acrylic (the screen behind, blurred); the page tints it into the same liquid glass
-   as the dialogs: a sheen from the top left, a light rim brightest on top. On the body, so the
-   whole window is glass even when the content is shorter than the window's least height. */
 /* The window is see-through: a margin for the shadow around a rounded pane of liquid glass (made
    live from the screen behind it and drawn on .popup-glass), over a plain fill until it arrives. */
 html.popup-page body { padding: 14px; }
