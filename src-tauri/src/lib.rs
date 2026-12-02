@@ -1727,7 +1727,9 @@ fn popup_glass(w: &tauri::WebviewWindow) {
         let glass = glass::panel(px, bw, bh, ox as usize, oy as usize, pw as usize, ph as usize, POPUP_RADIUS * scale, scale, dark, 0.8);
         // Premultiplied BGRA → premultiplied RGBA → straight RGBA (what ImageData takes).
         glass
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 let a = p[3] as u32;
                 let un = |c: u8| ((c as u32 * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
@@ -1791,6 +1793,10 @@ fn popup_live(w: &tauri::WebviewWindow) {
                 if w.is_visible().unwrap_or(false) && !POPUP_LIVE.swap(true, SeqCst) {
                     continue;
                 }
+                // Hidden: the screen it took and its glass (a few MB) are not kept (the next
+                // showing takes them again first).
+                *POPUP_BACK.lock().unwrap() = None;
+                *POPUP_FRAME.lock().unwrap() = None;
                 return;
             }
             if w.is_minimized().unwrap_or(false) {

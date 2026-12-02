@@ -801,7 +801,7 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
     for (_, b) in &items {
         if let Some(p) = &b.patch {
             // RGBA → the DIB's BGRA, top row first.
-            let bgra: Vec<u8> = p.rgba.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+            let bgra: Vec<u8> = p.rgba.as_chunks::<4>().0.iter().flat_map(|c| [c[2], c[1], c[0], 255]).collect();
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: p.w, biHeight: -p.h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
                 ..Default::default()
@@ -927,7 +927,7 @@ pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Res
         let shot = InPlaceShot { sel: RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, status: InPlaceStatus::Done { target: name }, blocks, translated, fits };
         draw_inplace(surface.dc, 0, 0, &shot, face, None, (0, 0));
         let _ = GdiFlush();
-        let out: Vec<u8> = surface.pixels().chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let out: Vec<u8> = surface.pixels().as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         crate::encode_png(w, h, &out)
     }
 }

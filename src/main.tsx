@@ -45,8 +45,8 @@ const popup = location.hash === "#popup" || label === "popup";
 const long = location.hash === "#long" || label === "long";
 if (popup) document.documentElement.classList.add("popup-page");
 if (long) document.documentElement.classList.add("long-page");
-// The small windows follow the app's own light / dark choice, as the main window does (their
-// Acrylic too): at start from what the app saved, then whenever it changes ("ui-theme").
+// The small windows follow the app's own light / dark choice, as the main window does (the
+// 长截图 window's Acrylic too): at start from what the app saved, then whenever it changes ("ui-theme").
 if (popup || long) {
   const apply = (theme: string | null) => {
     const fixed = theme === "light" || theme === "dark" ? theme : null;
