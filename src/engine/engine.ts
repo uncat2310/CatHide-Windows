@@ -300,6 +300,29 @@ export class GlassEngine {
     this.emitView();
   }
 
+  /** Arrow keys held: the view glides that way (dx, dy each -1, 0 or 1; both 0 stops), faster
+   * with Shift. A tap moves a little; a hold speeds up over the first moment and travels. */
+  setKeyPan(dx: number, dy: number, fast: boolean) {
+    const was = this.keyPan.dx || this.keyPan.dy;
+    this.keyPan = { dx, dy, fast, t: was ? this.keyPan.t : 0 };
+    if (!dx && !dy) return;
+    // A tap moves at once (a short press may end before the next frame).
+    if (!was) {
+      const step = (fast ? 120 : 40) / (Math.hypot(dx, dy) || 1);
+      this.panBy(-dx * step, -dy * step);
+    }
+    this.wake();
+  }
+  private keyPan = { dx: 0, dy: 0, fast: false, t: 0 };
+
+  private stepKeyPan(dt: number) {
+    const k = this.keyPan;
+    k.t += dt;
+    const speed = (k.fast ? 2600 : 1100) * Math.min(1, 0.35 + k.t * 2.6);
+    const len = Math.hypot(k.dx, k.dy) || 1;
+    this.panBy((-k.dx / len) * speed * dt, (-k.dy / len) * speed * dt);
+  }
+
   private viewportHeight() {
     return Math.max(80, this.canvas.clientHeight - TOP_INSET - this.bottomInset);
   }
@@ -432,8 +455,10 @@ export class GlassEngine {
   private frame(now: number) {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
-    const moving = stepSprings(dt) || this.glide != null;
+    const panning = this.keyPan.dx !== 0 || this.keyPan.dy !== 0;
+    const moving = stepSprings(dt) || this.glide != null || panning;
     if (this.glide) this.stepGlide(dt);
+    if (panning) this.stepKeyPan(dt);
     for (const t of this.tickers) t(dt);
 
     const lenses: Lens[] = [];

@@ -172,6 +172,14 @@ export function LongShot() {
       else if (ctrl && e.key.toLowerCase() === "s") (e.preventDefault(), void act("save"));
       else if (e.key === "Escape" && cutting) setCutting(false);
       else if (!ctrl && e.key.toLowerCase() === "x") setCutting((c) => !c);
+      else if (!ctrl && !e.altKey && scroller.current) {
+        // Moving along the picture from the keyboard (Shift: further per press).
+        const s = scroller.current;
+        const step = e.shiftKey ? 260 : 80;
+        const by: Record<string, number> = { ArrowDown: step, ArrowUp: -step, PageDown: s.clientHeight * 0.9, PageUp: -s.clientHeight * 0.9 };
+        if (e.key in by) (e.preventDefault(), s.scrollBy({ top: by[e.key], behavior: e.repeat ? "auto" : "smooth" }));
+        else if (e.key === "Home" || e.key === "End") (e.preventDefault(), s.scrollTo({ top: e.key === "Home" ? 0 : s.scrollHeight, behavior: "smooth" }));
+      }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
