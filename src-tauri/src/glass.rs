@@ -107,6 +107,23 @@ fn blur(px: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
+/// A BGRA picture at half size, each pixel the mean of a 2×2 block.
+fn halve(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = vec![0u8; hw * hh * 4];
+    for y in 0..hh {
+        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+        for x in 0..hw {
+            let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
+            for c in 0..4 {
+                let sum = px[(y0 * w + x0) * 4 + c] as u32 + px[(y0 * w + x1) * 4 + c] as u32 + px[(y1 * w + x0) * 4 + c] as u32 + px[(y1 * w + x1) * 4 + c] as u32;
+                out[(y * hw + x) * 4 + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Signed distance to a rounded rectangle (negative inside) and its outward normal.
 fn sd(px: f32, py: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32) {
     let (cx, cy) = (w / 2.0, h / 2.0);
@@ -134,20 +151,45 @@ fn sd(px: f32, py: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32) {
 #[allow(clippy::too_many_arguments)]
 pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, frost: f32) -> Vec<u8> {
     let frost = frost.clamp(0.0, 1.0);
-    let mut soft = back.to_vec();
     // Bars of icons barely at all; text panels (the 划词 / OCR popup) frosted, as the home screen.
-    blur(&mut soft, bw, bh, (frost * frost * 12.0 * scale).round() as usize);
+    let r = (frost * frost * 12.0 * scale).round() as usize;
+    // A heavy blur is made at half size (a quarter of the work, and the popup's live glass remakes
+    // it whenever the screen behind changes); what the blur leaves can't tell the difference.
+    let half = r >= 6;
+    let (mut soft, sw, sh) = if half { (halve(back, bw, bh), bw.div_ceil(2), bh.div_ceil(2)) } else { (back.to_vec(), bw, bh) };
+    blur(&mut soft, sw, sh, if half { r / 2 } else { r });
     let tint: [f32; 3] = if dark { [30.0, 30.0, 32.0] } else { [250.0, 250.0, 252.0] };
     // As clear as reading allows: over a bright screen light glass is nearly clear, over a dark one
     // it veils just enough for dark icons and text to read; dark glass the other way round. One
     // amount for the whole panel, from how bright the screen under it is.
+    // The blurred screen at a point of `back` (bilinear from the half-size one).
+    let sample = |x: f32, y: f32| -> [f32; 3] {
+        if !half {
+            let xi = (x.round() as isize).clamp(0, bw as isize - 1) as usize;
+            let yi = (y.round() as isize).clamp(0, bh as isize - 1) as usize;
+            let i = (yi * bw + xi) * 4;
+            return [soft[i] as f32, soft[i + 1] as f32, soft[i + 2] as f32];
+        }
+        let (hx, hy) = ((x * 0.5 - 0.25).clamp(0.0, (sw - 1) as f32), (y * 0.5 - 0.25).clamp(0.0, (sh - 1) as f32));
+        let (x0, y0) = (hx as usize, hy as usize);
+        let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+        let (fx, fy) = (hx - x0 as f32, hy - y0 as f32);
+        let at = |xx: usize, yy: usize, c: usize| soft[(yy * sw + xx) * 4 + c] as f32;
+        let mut out = [0.0; 3];
+        for (c, o) in out.iter_mut().enumerate() {
+            let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * fx;
+            let bottom = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * fx;
+            *o = top + (bottom - top) * fy;
+        }
+        out
+    };
     let mean = {
         let (mut sum, mut n) = (0f64, 0f64);
         for y in (oy..oy + h).step_by(3) {
             for x in (ox..ox + w).step_by(3) {
                 if x < bw && y < bh {
-                    let i = (y * bw + x) * 4;
-                    sum += 0.114 * soft[i] as f64 + 0.587 * soft[i + 1] as f64 + 0.299 * soft[i + 2] as f64;
+                    let c = sample(x as f32, y as f32);
+                    sum += (0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2]) as f64;
                     n += 1.0;
                 }
             }
@@ -163,12 +205,6 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
     let refract = 20.0 * scale;
     let (lx, ly) = (-0.5f32, -0.86f32);
     let mut out = vec![0u8; w * h * 4];
-    let sample = |x: f32, y: f32| -> [f32; 3] {
-        let xi = (x.round() as isize).clamp(0, bw as isize - 1) as usize;
-        let yi = (y.round() as isize).clamp(0, bh as isize - 1) as usize;
-        let i = (yi * bw + xi) * 4;
-        [soft[i] as f32, soft[i + 1] as f32, soft[i + 2] as f32]
-    };
     for y in 0..h {
         for x in 0..w {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);

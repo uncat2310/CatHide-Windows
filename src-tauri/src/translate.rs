@@ -717,11 +717,7 @@ pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Opt
     };
     let cfg = config();
     let image = picture.filter(|_| cfg.ai_ocr && cfg.provider == "custom").and_then(|(b, w, h)| ai_image(b, w, h).ok());
-    let r = match image {
-        // A model that turns the picture down still gets the text alone.
-        Some(image) => run_with(&numbered, chosen, true, Some(image), &show).or_else(|_| run(&numbered, chosen, true, &show))?,
-        None => run(&numbered, chosen, true, &show)?,
-    };
+    let r = run_with(&numbered, chosen, true, image, &show)?;
     fill(&r.text, &mut out);
     let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
     // One answer for everything (the model dropped the numbers) only fits a single paragraph.
@@ -780,6 +776,7 @@ fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Resu
 
 /// `run`, with the picture the text was read from (custom service only).
 fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::Value>, partial: &dyn Fn(&str)) -> Result<Translated, String> {
+    let had_image = image.is_some();
     let text = text.trim();
     if text.is_empty() {
         return Err("没有识别到文字".into());
@@ -855,8 +852,12 @@ fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::
         // A service that doesn't know the thinking switch: once more without it.
         Err(Failure::Status(400, _)) if thinking.is_some() => request("POST", &url, Some(&body), key.as_deref(), timeout, Some(&show)),
         r => r,
-    }
-    .map_err(|f| f.message(timeout))?;
+    };
+    let json = match json {
+        // A model that takes no pictures: the text alone.
+        Err(Failure::Status(400, _)) if had_image => return run_with(text, target, numbered, None, partial),
+        r => r.map_err(|f| f.message(timeout))?,
+    };
     let out = answer_of(&json).trim().to_string();
     if out.is_empty() {
         return Err("翻译服务没有返回译文（可能是模型只输出了思考过程，可以关掉思考模式再试）".into());
