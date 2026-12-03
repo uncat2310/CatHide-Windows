@@ -13,8 +13,6 @@ interface Props {
   ariaLabel: string;
   /** Shown in the open list while there are no options at all. */
   emptyHint?: string;
-  /** Bumped to open the list from outside (e.g. after the options were fetched). */
-  openSignal?: number;
   /** The list is being opened (e.g. to load the options when there are none yet). */
   onOpen?: () => void;
 }
@@ -23,7 +21,7 @@ interface Props {
  * Drop-down in the settings' own style. Opening it shows every option; typing (editable only)
  * narrows the list. Arrow keys move, Enter picks, Esc closes.
  */
-export function Combo({ value, options, onChange, editable, placeholder, emptyLabel, ariaLabel, emptyHint, openSignal, onOpen }: Props) {
+export function Combo({ value, options, onChange, editable, placeholder, emptyLabel, ariaLabel, emptyHint, onOpen }: Props) {
   const [open, setOpen] = useState(false);
   /** What the user typed since opening: only then is the list filtered. */
   const [query, setQuery] = useState<string | null>(null);
@@ -46,10 +44,6 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
     window.addEventListener("pointerdown", close, true);
     return () => window.removeEventListener("pointerdown", close, true);
   }, [open]);
-  useEffect(() => {
-    if (openSignal) show();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openSignal]);
   useEffect(() => {
     if (open) list.current?.querySelector<HTMLElement>(`[data-i="${active}"]`)?.scrollIntoView({ block: "nearest" });
   }, [active, open]);

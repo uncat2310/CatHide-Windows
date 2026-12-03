@@ -1836,12 +1836,17 @@ fn popup_live(w: &tauri::WebviewWindow) {
     let w = w.clone();
     std::thread::spawn(move || {
         let mut still = 0u32;
+        // Looks in a row that found the screen behind changed by itself (a video, an animated
+        // wallpaper): the frosted glass needn't follow that at full speed, so it slows down.
+        let mut busy = 0u32;
         loop {
             let mut nudged = false;
-            let pause = match still {
-                0..=15 => 70,
-                16..=60 => 160,
-                61..=200 => 320,
+            let pause = match (busy, still) {
+                (41.., _) => 400,
+                (9.., _) => 200,
+                (_, 0..=15) => 70,
+                (_, 16..=60) => 160,
+                (_, 61..=200) => 320,
                 _ => 500,
             };
             // In short slices, so a move cuts a long pause short.
@@ -1869,11 +1874,17 @@ fn popup_live(w: &tauri::WebviewWindow) {
             if w.is_minimized().unwrap_or(false) {
                 continue;
             }
-            if popup_snapshot(&w, false) || nudged {
+            let changed = popup_snapshot(&w, false);
+            if changed || nudged {
+                // Moved, resized or restyled: full speed again.
+                busy = if nudged { 0 } else { busy + 1 };
                 still = 0;
                 popup_glass(&w);
             } else {
                 still += 1;
+                // A screen that changes on and off (an animated wallpaper) stays slowed down; one
+                // that has stopped is back at full speed within a few looks.
+                busy /= 2;
             }
         }
     });

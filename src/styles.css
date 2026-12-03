@@ -256,6 +256,9 @@ button:disabled { cursor: default; }
 }
 .caption svg { filter: drop-shadow(0 0 3px var(--canvas)); }
 .caption button:hover { background: var(--caption-hover); }
+/* Keyboard focus: the hover fill, as Windows 11's own caption buttons (an outline box would run
+   off the top edge of the window). */
+.caption button:focus-visible { outline: none; background: var(--caption-hover); }
 .caption button.close:hover { background: #c42b1c; color: #fff; }
 
 /* ================= menus ================= */
