@@ -192,6 +192,10 @@ fn load(dir: &Path) -> Result<Engine, String> {
         let b = ort::session::Session::builder(&env)?;
         let b = b.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?;
         let mut b = b.with_memory_pattern(false)?;
+        // A few threads, not one per core: on CPUs with slow efficiency cores (Intel Core Ultra and
+        // other hybrids) a run spread over every core waits for the slowest; measured on a Core
+        // Ultra 5 338H, 4–6 threads read twice as fast as the default.
+        b = b.with_intra_threads(threads())?;
         b.commit_from_file(path)
     };
     let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
@@ -207,6 +211,11 @@ fn load(dir: &Path) -> Result<Engine, String> {
     // A broken Korean file only costs Korean: the rest still works.
     let ko = korean_installed(dir).then(|| session(dir.join(KOREAN.0)).ok()).flatten().and_then(|s| classes(&s).ok().map(|c| (s, c)));
     Ok(Engine { det, rec, chars, ko })
+}
+
+/// Threads for one model run: half the logical processors, 2 to 6.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 6)
 }
 
 /// Drop the loaded models (before deleting the add-on, or when unused for a while).
@@ -398,6 +407,7 @@ struct TextBox {
 }
 
 const LIMIT_MIN_SIDE: f32 = 736.0;
+const MAX_UPSCALE: f32 = 2.0;
 const MAX_SIDE: f32 = 2000.0;
 const THRESH: f32 = 0.3;
 const BOX_THRESH: f32 = 0.5;
@@ -405,10 +415,12 @@ const UNCLIP: f32 = 1.6;
 
 fn detect(det: &mut ort::session::Session, img: &Image) -> ort::Result<Vec<TextBox>> {
     let (w, h) = (img.w as f32, img.h as f32);
-    // RapidOCR: shrink to at most 2000 px, then grow the short side to 736, rounded to 32.
+    // RapidOCR: shrink to at most 2000 px, then grow the short side towards 736 — but at most
+    // twice and not past 2000 px: a 150 px high strip grown to 736 is 5× as wide too, 24× the
+    // pixels to look at, for text already big enough to find.
     let mut ratio = (MAX_SIDE / w.max(h)).min(1.0);
     if w.min(h) * ratio < LIMIT_MIN_SIDE {
-        ratio = LIMIT_MIN_SIDE / w.min(h);
+        ratio = (LIMIT_MIN_SIDE / w.min(h)).min(MAX_UPSCALE).min(MAX_SIDE / w.max(h)).max(ratio);
     }
     let dw = (((w * ratio) / 32.0).round() as usize).max(1) * 32;
     let dh = (((h * ratio) / 32.0).round() as usize).max(1) * 32;

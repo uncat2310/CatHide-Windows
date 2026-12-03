@@ -8,6 +8,8 @@ mod erase;
 mod paddle;
 mod pdf;
 #[cfg(windows)]
+mod elevate;
+#[cfg(windows)]
 mod glass;
 #[cfg(windows)]
 mod inplace;
@@ -627,8 +629,6 @@ fn load_translate_config(app: &AppHandle) -> translate::Config {
 struct TranslateState {
     #[serde(rename = "aiOcr")]
     ai_ocr: bool,
-    #[serde(rename = "visionModel")]
-    vision_model: String,
     provider: String,
     #[serde(rename = "baseUrl")]
     base_url: String,
@@ -643,7 +643,7 @@ struct TranslateState {
 #[cfg(windows)]
 fn translate_state() -> TranslateState {
     let c = translate::config();
-    TranslateState { ai_ocr: c.ai_ocr, vision_model: c.vision_model, provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
+    TranslateState { ai_ocr: c.ai_ocr, provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
 }
 
 #[tauri::command]
@@ -662,7 +662,7 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
     {
         let target = if ["zh", "en", "ja", "ko"].contains(&target.as_str()) { target } else { "zh".into() };
         let now = translate::config();
-        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking, ai_ocr: now.ai_ocr, vision_model: now.vision_model };
+        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking, ai_ocr: now.ai_ocr };
         if let Some(key) = key {
             translate::save_key(key.trim())?;
         }
@@ -677,19 +677,19 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
     }
 }
 
-/// AI 识别 on or off, and its vision model ("" = the translation model).
+/// AI 识别 on or off.
 #[tauri::command]
-fn set_ai_ocr(app: AppHandle, on: bool, vision_model: String) -> Result<TranslateState, String> {
+fn set_ai_ocr(app: AppHandle, on: bool) -> Result<TranslateState, String> {
     #[cfg(windows)]
     {
-        let c = translate::Config { ai_ocr: on, vision_model: vision_model.trim().into(), ..translate::config() };
+        let c = translate::Config { ai_ocr: on, ..translate::config() };
         save_data(translate_file(&app), &serde_json::to_vec(&c).unwrap_or_default());
         translate::set_config(c);
         Ok(translate_state())
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, on, vision_model);
+        let _ = (app, on);
         Err("这个平台暂不支持翻译".into())
     }
 }
@@ -734,6 +734,13 @@ async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> 
         let mut bgra = rgba.clone();
         bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
         let r = on_own_thread(move || {
+            if !only_text {
+                // AI 识别 with one model: read and translated in one request, the text showing as it is read.
+                let progress = |original: &str, so_far: Option<&str>| drop(window.emit("translate-partial", serde_json::json!({ "original": original, "text": so_far.unwrap_or("") })));
+                if let Some(r) = translate::read_and_translate(&bgra, w, h, &progress) {
+                    return r;
+                }
+            }
             let (text, who) = translate::read_picture(&bgra, w, h)?;
             if text.trim().is_empty() {
                 return Err("图里没有识别到文字".to_string());
@@ -776,7 +783,6 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
             let mut bgra = rgba.clone();
             bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
             let lines = detect::read_lines(&bgra, w, h, translate::addon().as_deref());
-            drop(bgra);
             let paras = translate::paragraphs_of(&lines);
             if paras.is_empty() {
                 return Err("图里没有识别到文字".to_string());
@@ -794,7 +800,7 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
                 })
                 .collect();
             let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
-            let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), &|so_far| drop(window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far }))))?;
+            let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), Some((&bgra, w, h)), &|so_far| drop(window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far }))))?;
             Ok(serde_json::json!({ "blocks": blocks, "translated": done, "target": target, "provider": provider }))
         })
         .await
@@ -1301,11 +1307,23 @@ struct Prefs {
     auto_update: bool,
     /// When updates were last checked (Unix seconds).
     last_check: u64,
+    /// 在管理员窗口里也能用快捷键: the elevated helper (elevate.rs) holds the hotkeys.
+    admin_hotkeys: bool,
+    /// The exe the helper's scheduled task starts (it must be this one).
+    admin_exe: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tray: true, auto_update: false, last_check: 0 }
+        Prefs { tray: true, auto_update: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new() }
+    }
+}
+
+impl Prefs {
+    /// The helper is turned on and its task starts this exe (moved elsewhere: ask again).
+    #[cfg(windows)]
+    fn admin_ready(&self) -> bool {
+        self.admin_hotkeys && elevate::own_exe().is_some_and(|e| e == self.admin_exe)
     }
 }
 
@@ -1365,6 +1383,9 @@ struct PrefsState {
     autostart: bool,
     #[serde(rename = "autoUpdate")]
     auto_update: bool,
+    /// 在管理员窗口里也能用快捷键.
+    #[serde(rename = "adminHotkeys")]
+    admin_hotkeys: bool,
     version: String,
 }
 
@@ -1377,7 +1398,53 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     let version = update::current();
     #[cfg(not(windows))]
     let version = env!("CARGO_PKG_VERSION").to_string();
-    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, version }
+    #[cfg(windows)]
+    let admin_hotkeys = p.admin_ready();
+    #[cfg(not(windows))]
+    let admin_hotkeys = false;
+    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, admin_hotkeys, version }
+}
+
+/// Turns 在管理员窗口里也能用快捷键 on (asks for administrator rights once, to create the
+/// helper's scheduled task) or off.
+#[tauri::command]
+async fn set_admin_hotkeys(app: AppHandle, on: bool) -> Result<PrefsState, String> {
+    #[cfg(windows)]
+    {
+        let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+        let handle = app.clone();
+        return on_own_thread(move || {
+            let mut p = Prefs::load(&handle);
+            if on {
+                elevate::install(owner.map(|h| windows::Win32::Foundation::HWND(h as *mut _)))?;
+                p.admin_hotkeys = true;
+                p.admin_exe = elevate::own_exe().unwrap_or_default();
+                p.save(&handle);
+                elevate::launch();
+                // The helper says it is ready within a second or two.
+                for _ in 0..50 {
+                    if snip::helper_active() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if !snip::helper_active() {
+                    return Err("已开启，但快捷键助手没有启动，重新打开猫猫藏藏后再试。".into());
+                }
+            } else {
+                p.admin_hotkeys = false;
+                p.save(&handle);
+                snip::helper_off();
+            }
+            Ok(prefs_state(&p))
+        })
+        .await;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, on);
+        Err("仅 Windows 版可用".into())
+    }
 }
 
 #[tauri::command]
@@ -2065,6 +2132,11 @@ static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == elevate::ARG) {
+        elevate::helper_main();
+        return;
+    }
     // Restarted by an update: let the old process finish exiting before claiming the instance.
     #[cfg(windows)]
     update::finish_update();
@@ -2091,7 +2163,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -2115,6 +2187,10 @@ pub fn run() {
                 snip::on_selection_hotkey(move || selection_popup(&handle));
                 let sel = Hotkey::load_selection(app.handle());
                 snip::set_selection_hotkey(sel.mods, sel.vk);
+                if Prefs::load(app.handle()).admin_ready() {
+                    // It takes the hotkeys over when it is up.
+                    std::thread::spawn(elevate::launch);
+                }
             }
             Prefs::load(app.handle()).apply(app.handle());
             #[cfg(windows)]

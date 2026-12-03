@@ -35,7 +35,9 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
             : view.kind === "busy"
               ? view.title
               : view.kind === "partial"
-                ? "正在翻译…"
+                ? view.text
+                  ? "正在翻译…"
+                  : "正在识别文字…"
                 : view.ocr
                   ? "识别没有完成"
                   : "翻译没有完成"}
@@ -49,8 +51,13 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
       {view.kind === "partial" && (
         <div className="tp-scroll soft-scroll">
           <p className="tp-original">{view.original}</p>
-          <hr />
-          <p className="tp-text">{view.text}</p>
+          {/* Read and translated in one request: the text shows while it is still being read. */}
+          {view.text && (
+            <>
+              <hr />
+              <p className="tp-text">{view.text}</p>
+            </>
+          )}
         </div>
       )}
       {view.kind === "error" && <p className="tp-error">{view.message}</p>}

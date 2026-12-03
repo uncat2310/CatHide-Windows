@@ -123,6 +123,19 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               划词翻译快捷键
               <Help>在网页、文档、聊天里选中文字后按下，鼠标旁边弹出译文。能选中的文字用它比截图翻译更准、更快。</Help>
             </SnipKey>
+            {prefs.available && (
+              <div className="switch-row stacked">
+                <label className="switch-line">
+                  <span>
+                    在管理员窗口里也能用快捷键
+                    <Help>任务管理器这类以管理员身份运行的窗口在最前面时，Windows 会拦下 F1 这种不带 Ctrl、Alt、Win 的快捷键，按了没反应。打开后需要授权一次管理员权限，之后由一个小的后台助手代收快捷键，开机自启也不会再询问；猫猫藏藏本身仍以普通权限运行。用 Ctrl 或 Alt 组合键时不需要打开。</Help>
+                  </span>
+                  <input type="checkbox" role="switch" checked={prefs.adminHotkeys} disabled={prefs.adminBusy} onChange={(e) => prefs.setAdminHotkeys(e.target.checked)} />
+                </label>
+                {prefs.adminBusy && <small>{prefs.adminHotkeys ? "正在关闭…" : "请在弹出的窗口里允许…"}</small>}
+                {!prefs.adminBusy && prefs.adminMessage && <small className="warn">{prefs.adminMessage}</small>}
+              </div>
+            )}
           </section>
         )}
 
