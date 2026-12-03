@@ -4,7 +4,9 @@
 //! up instantly and costs nothing while idle — no WebView is involved.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
+use crate::elevate::{WM_HELPER_HOTKEY, WM_HELPER_QUIT, WM_HELPER_READY, WM_HELPER_REG, WM_HELPER_SET};
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -61,7 +63,15 @@ const WM_APP_TRANS: u32 = WM_APP + 3;
 const WM_APP_INPLACE: u32 = WM_APP + 5;
 /// Register / change the 划词翻译 hotkey (id 2) on the hotkey thread.
 const WM_APP_HOTKEY2: u32 = WM_APP + 4;
+/// Stop using the administrator hotkey helper (see elevate.rs) and hold the hotkeys here again.
+const WM_APP_HELPER_OFF: u32 = WM_APP + 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
+/// The administrator hotkey helper's window while it holds the hotkeys (0: they are held here).
+static HELPER: AtomicIsize = AtomicIsize::new(0);
+/// The hotkeys as last set (`elevate::pack`), for handing them to the helper and back.
+static KEYS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Checks now and then that the helper is still there.
+const HELPER_TIMER: usize = 99;
 static HOTKEY: AtomicBool = AtomicBool::new(false);
 static HOTKEY2: AtomicBool = AtomicBool::new(false);
 /// What the 划词翻译 hotkey does (set once at start); run on a thread of its own.
@@ -103,10 +113,104 @@ pub fn hotkey_registered() -> bool {
     HOTKEY.load(Ordering::Relaxed)
 }
 
-/// Modifier bits as RegisterHotKey takes them: 1 Alt, 2 Ctrl, 4 Shift, 8 Win.
-unsafe fn register(mods: u32, vk: u32) -> bool {
-    let _ = UnregisterHotKey(None, 1);
-    vk != 0 && RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok()
+/// Hotkey `id` (1 screenshot, 2 划词翻译) as `KEYS` has it, here or by the helper. Modifier
+/// bits as RegisterHotKey takes them: 1 Alt, 2 Ctrl, 4 Shift, 8 Win. Returns whether it is
+/// registered (false while the helper is still answering).
+unsafe fn register(id: i32) -> Option<bool> {
+    let packed = KEYS[id as usize - 1].load(Ordering::Relaxed);
+    let helper = HELPER.load(Ordering::Relaxed);
+    if helper != 0 {
+        let h = HWND(helper as *mut _);
+        if IsWindow(Some(h)).as_bool() && PostMessageW(Some(h), WM_HELPER_SET, WPARAM(id as usize), LPARAM(packed as isize)).is_ok() {
+            return None; // it answers with WM_HELPER_REG
+        }
+        HELPER.store(0, Ordering::Relaxed);
+        return Some(take_back());
+    }
+    let _ = UnregisterHotKey(None, id);
+    let (mods, vk) = (packed >> 16, packed & 0xffff);
+    let ok = vk != 0 && RegisterHotKey(None, id, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok();
+    status(id).store(ok, Ordering::Relaxed);
+    Some(ok)
+}
+
+fn status(id: i32) -> &'static AtomicBool {
+    if id == 2 { &HOTKEY2 } else { &HOTKEY }
+}
+
+/// The helper is gone or turned off: both hotkeys are held here again. Returns the screenshot one.
+unsafe fn take_back() -> bool {
+    let _ = register(2);
+    register(1).unwrap_or(false)
+}
+
+/// Messages from the administrator hotkey helper, on the hotkey thread (also while the overlay
+/// is up). True when `msg` was one.
+unsafe fn helper_message(msg: &MSG) -> bool {
+    match msg.message {
+        WM_HELPER_READY => {
+            let h = HWND(msg.lParam.0 as *mut _);
+            if crate::elevate::same_exe(h) {
+                // Let go of the hotkeys so the helper can take them.
+                let _ = UnregisterHotKey(None, 1);
+                let _ = UnregisterHotKey(None, 2);
+                HELPER.store(h.0 as isize, Ordering::Relaxed);
+                let _ = register(1);
+                let _ = register(2);
+            }
+            true
+        }
+        WM_HELPER_REG => {
+            if matches!(msg.wParam.0, 1 | 2) && HELPER.load(Ordering::Relaxed) != 0 {
+                status(msg.wParam.0 as i32).store(msg.lParam.0 != 0, Ordering::Relaxed);
+                DONE.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+        WM_APP_HELPER_OFF => {
+            let helper = HELPER.swap(0, Ordering::Relaxed);
+            if helper != 0 {
+                let _ = PostMessageW(Some(HWND(helper as *mut _)), WM_HELPER_QUIT, WPARAM(0), LPARAM(0));
+                // Give it a moment to let go of the keys.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            take_back();
+            DONE.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        WM_TIMER if msg.wParam.0 == HELPER_TIMER => {
+            let helper = HELPER.load(Ordering::Relaxed);
+            if helper != 0 && !IsWindow(Some(HWND(helper as *mut _))).as_bool() {
+                HELPER.store(0, Ordering::Relaxed);
+                take_back();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the administrator hotkey helper holds the hotkeys now.
+pub fn helper_active() -> bool {
+    HELPER.load(Ordering::Relaxed) != 0
+}
+
+/// Stops using the administrator hotkey helper.
+pub fn helper_off() {
+    let t = THREAD.load(Ordering::Relaxed);
+    if t == 0 {
+        return;
+    }
+    let before = DONE.load(Ordering::Relaxed);
+    unsafe {
+        let _ = PostThreadMessageW(t, WM_APP_HELPER_OFF, WPARAM(0), LPARAM(0));
+    }
+    for _ in 0..100 {
+        if DONE.load(Ordering::Relaxed) != before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Starts the screenshot thread with the hotkey (`vk` 0 = none). `handler` runs on that thread
@@ -121,10 +225,28 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
         let mut token = 0usize;
         let input = gp::GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
         let _ = gp::GdiplusStartup(&mut token, &input, std::ptr::null_mut());
-        let ok = register(mods, vk);
-        HOTKEY.store(ok, Ordering::Relaxed);
+        // Where the administrator hotkey helper finds this thread (see elevate.rs).
+        if let Ok(instance) = GetModuleHandleW(None) {
+            let class = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(crate::elevate::plain_proc), hInstance: instance.into(), lpszClassName: crate::elevate::SINK_CLASS, ..Default::default() };
+            RegisterClassExW(&class);
+            if let Ok(sink) = CreateWindowExW(WINDOW_EX_STYLE(0), crate::elevate::SINK_CLASS, PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance.into()), None) {
+                // The helper runs as administrator; these come from it.
+                for m in [WM_HELPER_READY, WM_HELPER_HOTKEY, WM_HELPER_REG] {
+                    let _ = ChangeWindowMessageFilterEx(sink, m, MSGFLT_ALLOW, None);
+                }
+                SetTimer(Some(sink), HELPER_TIMER, 3000, None);
+            }
+        }
+        KEYS[0].store(crate::elevate::pack(mods, vk), Ordering::Relaxed);
+        let ok = register(1).unwrap_or(false);
         let _ = tx.send(ok);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_HELPER_HOTKEY {
+                msg.message = WM_HOTKEY; // pressed while the helper holds the keys
+            }
+            if helper_message(&msg) {
+                continue;
+            }
             match msg.message {
                 WM_HOTKEY if msg.wParam.0 == 2 => {
                     if SELECTION.get().is_some() {
@@ -132,10 +254,10 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
                     }
                 }
                 WM_APP_HOTKEY2 => {
-                    let _ = UnregisterHotKey(None, 2);
-                    let (mods, vk) = (msg.wParam.0 as u32, msg.lParam.0 as u32);
-                    HOTKEY2.store(vk != 0 && RegisterHotKey(None, 2, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok(), Ordering::Relaxed);
-                    DONE.fetch_add(1, Ordering::Relaxed);
+                    KEYS[1].store(crate::elevate::pack(msg.wParam.0 as u32, msg.lParam.0 as u32), Ordering::Relaxed);
+                    if register(2).is_some() {
+                        DONE.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 WM_HOTKEY | WM_APP_SNIP => {
                     let previous = GetForegroundWindow();
@@ -145,8 +267,10 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
                     }
                 }
                 WM_APP_HOTKEY => {
-                    HOTKEY.store(register(msg.wParam.0 as u32, msg.lParam.0 as u32), Ordering::Relaxed);
-                    DONE.fetch_add(1, Ordering::Relaxed);
+                    KEYS[0].store(crate::elevate::pack(msg.wParam.0 as u32, msg.lParam.0 as u32), Ordering::Relaxed);
+                    if register(1).is_some() {
+                        DONE.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 _ => {}
             }
@@ -723,6 +847,9 @@ struct Trans {
 
 enum TransMsg {
     Recognized(String),
+    /// Read and translated in one request: the text so far and its translation so far ("" while
+    /// the text is still being read).
+    Streaming(String, String),
     Partial(String),
     Done(Result<crate::translate::Translated, String>),
 }
@@ -918,7 +1045,7 @@ pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Res
     }
     let blocks = blocks_of(rgba, w, h, &paras);
     let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-    let (translated, name, _) = crate::translate::translate_paragraphs(&texts, target, &|_| {})?;
+    let (translated, name, _) = crate::translate::translate_paragraphs(&texts, target, None, &|_| {})?;
     unsafe {
         let mut surface = Surface::new(w as i32, h as i32).ok_or("内存不足")?;
         surface.pixels_mut().copy_from_slice(&bgra);
@@ -1193,6 +1320,12 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         }
         let mut msg = MSG::default();
         while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_HELPER_HOTKEY {
+                msg.message = WM_HOTKEY;
+            }
+            if helper_message(&msg) {
+                continue;
+            }
             if (msg.message == WM_HOTKEY && msg.wParam.0 != 2) || msg.message == WM_APP_SNIP {
                 // The shortcut again while selecting cancels, as on the Mac.
                 with(|o| o.finish(None));
@@ -1711,6 +1844,12 @@ impl Overlay {
             };
             let mut bgra = shot.rgba;
             bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            if translate {
+                let progress = |original: &str, so_far: Option<&str>| post(TransMsg::Streaming(original.to_string(), so_far.unwrap_or("").to_string()));
+                if let Some(r) = crate::translate::read_and_translate(&bgra, shot.width, shot.height, &progress) {
+                    return post(TransMsg::Done(r));
+                }
+            }
             let read = crate::translate::read_picture(&bgra, shot.width, shot.height);
             drop(bgra);
             let (text, who) = match read {
@@ -1774,14 +1913,13 @@ impl Overlay {
             let mut bgra = shot.rgba.clone();
             bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
             let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
-            drop(bgra);
             let paras = crate::translate::paragraphs_of(&lines);
             if paras.is_empty() {
                 return post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
             }
             post(InPlaceMsg::Blocks(blocks_of(&shot.rgba, w, h, &paras)));
             let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-            let r = crate::translate::translate_paragraphs(&texts, target, &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
+            let r = crate::translate::translate_paragraphs(&texts, target, Some((&bgra, w, h)), &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
             post(InPlaceMsg::Done(r.map(|(done, target, _)| (done, target))));
         });
     }
@@ -2077,6 +2215,10 @@ impl Overlay {
                 }
                 // Keep the reader's place while more text arrives.
                 TransMsg::Partial(so_far) => t.state = TransState::Partial(so_far),
+                TransMsg::Streaming(original, so_far) => {
+                    t.original = original;
+                    t.state = TransState::Partial(so_far);
+                }
                 TransMsg::Done(r) => {
                     t.state = match r {
                         Ok(r) => TransState::Done(r),
@@ -2146,6 +2288,8 @@ impl Overlay {
         // Text blocks: (font, colour, text).
         let (head, blocks): (String, Vec<(HFONT, COLORREF, String)>) = match &t.state {
             TransState::Working(msg) => (msg.to_string(), Vec::new()),
+            // Nothing translated yet: the text is still being read (one-request AI 翻译).
+            TransState::Partial(so_far) if so_far.is_empty() => ("正在识别文字…".into(), vec![(self.small_font, rgb(178, 178, 182), t.original.clone())]),
             TransState::Partial(so_far) => ("正在翻译…".into(), vec![(self.small_font, rgb(178, 178, 182), t.original.clone()), (self.body_font, rgb(248, 248, 250), so_far.clone())]),
             TransState::Failed(e) => (if t.ocr { "识别没有完成" } else { "翻译没有完成" }.into(), vec![(self.body_font, rgb(255, 150, 140), e.clone())]),
             // 识别文字: just the text.

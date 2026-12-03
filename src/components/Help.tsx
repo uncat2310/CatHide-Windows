@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 /**
  * A small "?" beside a setting: click (or hover) shows a short explanation in a bubble; a click
@@ -56,11 +57,16 @@ export function Help({ children }: { children: React.ReactNode }) {
       >
         ?
       </button>
-      {open && at && (
-        <span className={at.below ? "help-pop below" : "help-pop"} role="tooltip" style={{ left: at.x, top: at.y }}>
-          {children}
-        </span>
-      )}
+      {open &&
+        at &&
+        // On the page itself: a dialog's glass (backdrop-filter) would otherwise become what the
+        // fixed position is measured from, and clip the bubble.
+        createPortal(
+          <span className={at.below ? "help-pop below" : "help-pop"} role="tooltip" style={{ left: at.x, top: at.y }}>
+            {children}
+          </span>,
+          document.body,
+        )}
     </>
   );
 }

@@ -4,7 +4,7 @@ import { Combo } from "./Combo";
 import { Help } from "./Help";
 
 
-type Draft = Omit<TranslateConfig, "hasKey" | "aiOcr" | "visionModel">;
+type Draft = Omit<TranslateConfig, "hasKey" | "aiOcr">;
 
 /** Settings → 翻译: target language, bilibili's free Index-Translate or any OpenAI-compatible service. */
 export function TranslateSettings() {
@@ -14,15 +14,55 @@ export function TranslateSettings() {
   const [dirty, setDirty] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [openModels, setOpenModels] = useState(0);
-  const [visionModel, setVisionModel] = useState("");
-  useEffect(() => setVisionModel(t.cfg?.visionModel ?? ""), [t.cfg?.visionModel]);
+  /** Why the model list could not be read (shown in the open list). */
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  /** 「已保存」 on 保存, for a moment. */
+  const [flash, setFlash] = useState(false);
+  useEffect(() => {
+    if (!flash) return;
+    const id = setTimeout(() => setFlash(false), 1800);
+    return () => clearTimeout(id);
+  }, [flash]);
+  /** 删除 asks once more on the button itself before the key goes. */
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const id = setTimeout(() => setConfirmDelete(false), 3000);
+    return () => clearTimeout(id);
+  }, [confirmDelete]);
+  // The saved service's models, read as soon as the settings open (and again after its address
+  // or key changed), so both model lists can be opened straight away.
+  const savedUrl = t.cfg?.provider === "custom" ? t.cfg.baseUrl.trim() : "";
+  const { models: listModels } = t;
+  useEffect(() => {
+    if (!savedUrl) return;
+    let gone = false;
+    setLoadingModels(true);
+    setModelsError(null);
+    listModels(savedUrl)
+      .then(
+        (list) => !gone && setModels(list),
+        (e) => !gone && (setModels([]), setModelsError(String(e))),
+      )
+      .finally(() => !gone && setLoadingModels(false));
+    return () => {
+      gone = true;
+    };
+  }, [savedUrl, t.cfg?.hasKey, listModels]);
   useEffect(() => {
     if (t.cfg && !dirty) setDraft({ provider: t.cfg.provider, baseUrl: t.cfg.baseUrl, model: t.cfg.model, target: t.cfg.target, thinking: t.cfg.thinking });
   }, [t.cfg, dirty]);
   if (!t.cfg || !draft) return null;
   const saved = t.cfg;
   const customReady = !!draft.baseUrl.trim() && !!draft.model.trim();
+  const changed = dirty;
+  const modelsHint = loadingModels
+    ? "正在读取服务商的模型列表…"
+    : modelsError
+      ? `读取模型列表失败：${modelsError.split("：")[0]}。也可以直接输入模型名`
+      : !draft.baseUrl.trim()
+        ? "先填好接口地址"
+        : "这个服务没有列出模型，可以直接输入模型名";
 
   const savedDraft: Draft = { provider: saved.provider, baseUrl: saved.baseUrl, model: saved.model, target: saved.target, thinking: saved.thinking };
   /** Changes that take effect at once (language, thinking, which service): only that field changes
@@ -34,16 +74,24 @@ export function TranslateSettings() {
   const edit = (patch: Partial<Draft>) => {
     setDraft({ ...draft, ...patch });
     setDirty(true);
+    setFlash(false);
     t.setNote(null);
   };
   const saveCustom = async () => {
     if (!customReady) return false;
     const ok = await t.save({ ...draft, provider: "custom" }, key ? key : undefined);
     if (ok) {
+      t.setNote({ ok: true, text: key ? "已保存，API Key 已存入系统凭据。" : "已保存。" });
+      setFlash(true);
       setKey("");
       setDirty(false);
     }
     return ok;
+  };
+  const deleteKey = async () => {
+    if (!confirmDelete) return setConfirmDelete(true);
+    setConfirmDelete(false);
+    if (await t.save(savedDraft, "")) t.setNote({ ok: true, text: "已删除 API Key。" });
   };
   const pickProvider = (p: "bilibili" | "custom") => {
     if (p === "bilibili") {
@@ -52,24 +100,23 @@ export function TranslateSettings() {
     } else if (saved.baseUrl && saved.model) apply({ provider: "custom" });
     else edit({ provider: "custom" });
   };
-  const fetchModels = async () => {
+  /** A model list opened while empty: read it now (an address not saved yet, or a retry). */
+  const loadModels = async () => {
+    if (models.length || loadingModels || !draft.baseUrl.trim()) return;
     setLoadingModels(true);
-    t.setNote(null);
+    setModelsError(null);
     try {
       // A key typed but not saved yet is saved first, so the list request can use it.
       if (key) await t.save(savedDraft, key).then((ok) => ok && setKey(""));
-      const list = await t.models(draft.baseUrl);
-      setModels(list);
-      setOpenModels((n) => n + 1);
-      t.setNote({ ok: true, text: `找到 ${list.length} 个模型。` });
+      setModels(await t.models(draft.baseUrl));
     } catch (e) {
-      t.setNote({ ok: false, text: String(e) });
+      setModelsError(String(e));
     } finally {
       setLoadingModels(false);
     }
   };
   const test = async () => {
-    if (draft.provider === "custom" && (dirty || key)) {
+    if (draft.provider === "custom" && (changed || key)) {
       if (!(await saveCustom())) return;
     }
     await t.test();
@@ -117,36 +164,33 @@ export function TranslateSettings() {
               <span>接口地址</span>
               <input type="text" spellCheck={false} value={draft.baseUrl} onChange={(e) => edit({ baseUrl: e.target.value })} placeholder="https://api.deepseek.com" />
             </label>
-            <label>
+            <div className="tr-row">
               <span>API Key</span>
-              <input
-                type="password"
-                spellCheck={false}
-                autoComplete="off"
-                value={key}
-                onChange={(e) => {
-                  setKey(e.target.value);
-                  setDirty(true);
-                }}
-                placeholder={saved.hasKey ? "已保存（留空则不变）" : "本机服务可留空"}
-              />
-            </label>
+              <span className="tr-model">
+                <input
+                  type="password"
+                  aria-label="API Key"
+                  spellCheck={false}
+                  autoComplete="off"
+                  value={key}
+                  onChange={(e) => {
+                    setKey(e.target.value);
+                    setDirty(true);
+                    setFlash(false);
+                  }}
+                  placeholder={saved.hasKey ? "已存入系统凭据，留空则不变" : "存入系统凭据；本机服务可留空"}
+                />
+                {saved.hasKey && (
+                  <button className={confirmDelete ? "btn small danger" : "btn small"} onClick={() => void deleteKey()}>
+                    {confirmDelete ? "确认删除" : "删除"}
+                  </button>
+                )}
+              </span>
+            </div>
             <div className="tr-row">
               <span>模型</span>
               <span className="tr-model">
-                <Combo
-                  editable
-                  ariaLabel="模型"
-                  value={draft.model}
-                  options={models}
-                  onChange={(m) => edit({ model: m })}
-                  placeholder="deepseek-flash"
-                  emptyHint="先点右边的「获取模型」，从服务商读取可用的模型"
-                  openSignal={openModels}
-                />
-                <button className="btn small" disabled={!draft.baseUrl.trim() || loadingModels} onClick={() => void fetchModels()}>
-                  {loadingModels ? "获取中…" : "获取模型"}
-                </button>
+                <Combo editable ariaLabel="模型" value={draft.model} options={models} onChange={(m) => edit({ model: m })} placeholder="点开选择，或直接输入模型名" emptyHint={modelsHint} onOpen={() => void loadModels()} />
               </span>
             </div>
             <label className="tr-switch">
@@ -158,56 +202,26 @@ export function TranslateSettings() {
             </label>
             <label className="tr-switch">
               <span>
-                用 AI 识别图片里的文字
-                <Help>
-                  识别文字和截图翻译时，把图片本身发给上面的服务，让能看图的模型来读，手写、艺术字、韩文等更准，但图片会离开电脑。需要支持看图的模型，例如 qwen-vl-max、glm-4v、doubao-vision；DeepSeek 不能看图。原位翻译仍在本机找文字位置。
-                </Help>
+                AI 识图
+                <Help>开启：截图直接发给 AI，由它识图并翻译，更准也更快。关闭：在本机识别文字，只把文字发给 AI。</Help>
               </span>
-              <input type="checkbox" role="switch" checked={!!saved.aiOcr} onChange={(e) => void t.setAiOcr(e.target.checked, visionModel)} />
+              <input type="checkbox" role="switch" checked={!!saved.aiOcr} onChange={(e) => void t.setAiOcr(e.target.checked)} />
             </label>
-            {saved.aiOcr && (
-              <div className="tr-row">
-                <span>看图模型</span>
-                <span className="tr-model">
-                  <Combo
-                    editable
-                    ariaLabel="看图模型"
-                    value={visionModel}
-                    options={models}
-                    onChange={(m) => setVisionModel(m)}
-                    placeholder={draft.model ? `留空用 ${draft.model}` : "例如 qwen-vl-max"}
-                    emptyHint="先点上面的「获取模型」"
-                  />
-                  <button className="btn small" disabled={visionModel.trim() === (saved.visionModel ?? "")} onClick={() => void t.setAiOcr(true, visionModel)}>
-                    保存
-                  </button>
-                </span>
-              </div>
-            )}
-            {saved.aiOcr && <small className="warn">开启后，识别文字和截图翻译会把图片上传到 {draft.baseUrl || "你填的接口"}。</small>}
-            <div className="addon">
-              <small>
-                API Key 存在系统凭据里
-                <Help>保存在 Windows 凭据管理器，不写入任何文件。</Help>
-              </small>
-              <span className="snip-key">
-                {saved.hasKey && (
-                  <button className="btn small" onClick={() => void t.save(savedDraft, "")}>
-                    删除 Key
-                  </button>
-                )}
-                <button className="btn small primary" disabled={!dirty || !customReady} onClick={() => void saveCustom()}>
-                  保存
-                </button>
-              </span>
-            </div>
+            {saved.aiOcr && <small className="warn">截图会上传到 {draft.baseUrl || "你填的接口"}。</small>}
           </div>
         )}
-        <div className="addon">
-          <small className={t.note ? (t.note.ok ? "ok" : "warn") : ""}>{t.note ? t.note.text : dirty ? "有未保存的修改，测试时会先保存" : ""}</small>
-          <button className="btn small" disabled={t.testing || (draft.provider === "custom" && !customReady)} onClick={() => void test()}>
-            {t.testing ? "测试中…" : "测试"}
-          </button>
+        <div className="tr-actions">
+          <small className={t.note ? (t.note.ok ? "ok" : "warn") : ""}>{t.note ? t.note.text : changed ? "有未保存的修改" : ""}</small>
+          <span className="snip-key">
+            <button className="btn small" disabled={t.testing || (draft.provider === "custom" && !customReady)} onClick={() => void test()} data-tip={changed ? "先保存，再试着翻译一句" : "试着翻译一句，检查能否连上"}>
+              {t.testing ? "测试中…" : "测试"}
+            </button>
+            {draft.provider === "custom" && (
+              <button className="btn small primary" disabled={!changed || !customReady} onClick={() => void saveCustom()}>
+                {flash ? "已保存 ✓" : "保存"}
+              </button>
+            )}
+          </span>
         </div>
       </div>
     </section>

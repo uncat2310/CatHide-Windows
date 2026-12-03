@@ -26,16 +26,14 @@ pub struct Config {
     pub target: String,
     /// Let a reasoning model think first (slower; off unless the user turns it on).
     pub thinking: bool,
-    /// AI 识别: send the picture itself to the custom service's vision model to read its text
-    /// (off unless the user turns it on: the picture leaves the computer).
+    /// AI 识别: the custom service's model gets the picture itself and reads it (off unless the
+    /// user turns it on: the picture leaves the computer).
     pub ai_ocr: bool,
-    /// The vision model for AI 识别 ("" = the translation model).
-    pub vision_model: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false, ai_ocr: false, vision_model: String::new() }
+        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false, ai_ocr: false }
     }
 }
 
@@ -490,8 +488,8 @@ fn first_word_width(text: &str, row_w: f32) -> f32 {
 pub fn read_picture(bgra: &[u8], width: u32, height: u32) -> Result<(String, String), String> {
     let cfg = config();
     if cfg.ai_ocr && cfg.provider == "custom" {
-        let model = if cfg.vision_model.trim().is_empty() { cfg.model.trim().to_string() } else { cfg.vision_model.trim().to_string() };
-        let text = read_by_ai(bgra, width, height, &cfg.base_url, &model)?;
+        let model = cfg.model.trim().to_string();
+        let text = read_by_ai(bgra, width, height, &model)?;
         return Ok((text, format!("AI 识别（{model}）")));
     }
     let dir = addon();
@@ -501,14 +499,9 @@ pub fn read_picture(bgra: &[u8], width: u32, height: u32) -> Result<(String, Str
 
 const AI_PROMPT: &str = "请识别图片中的所有文字，按阅读顺序原样输出：同一段落的文字接在一起，不同段落、列表项、对话气泡之间换行。只输出图片里的文字，不要翻译，不要解释，不要使用 Markdown。图片里没有文字时什么也不输出。";
 
-/// The picture's text read by a vision model of the custom service (OpenAI image_url format).
-fn read_by_ai(bgra: &[u8], width: u32, height: u32, base_url: &str, model: &str) -> Result<String, String> {
-    if model.is_empty() {
-        return Err("AI 识别需要先在设置 →「翻译」里填好能看图的模型".into());
-    }
-    let url = endpoint(base_url, "chat/completions")?;
-    // At most about 2048 px on the long side (averaging blocks of pixels): enough to read, and
-    // fewer tokens.
+/// The picture as an OpenAI `image_url` part: at most about 2048 px on the long side (averaging
+/// blocks of pixels), enough to read and fewer tokens.
+fn ai_image(bgra: &[u8], width: u32, height: u32) -> Result<serde_json::Value, String> {
     let k = width.max(height).div_ceil(2048).max(1) as usize;
     let (w, h) = (width as usize, height as usize);
     let (ow, oh) = (w.div_ceil(k), h.div_ceil(k));
@@ -535,27 +528,41 @@ fn read_by_ai(bgra: &[u8], width: u32, height: u32, base_url: &str, model: &str)
         }
     }
     let png = crate::encode_png(ow as u32, oh as u32, &rgba)?;
-    let body = serde_json::json!({
+    Ok(serde_json::json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png)) } }))
+}
+
+/// One request to the custom service's vision model with the picture and `prompt`; `partial`
+/// gets the answer so far (without a reasoning model's <think> preamble).
+fn ask_vision(image: serde_json::Value, prompt: &str, model: &str, thinking: bool, partial: &dyn Fn(&str)) -> Result<String, String> {
+    let cfg = config();
+    let url = endpoint(&cfg.base_url, "chat/completions")?;
+    let mut body = serde_json::json!({
         "model": model,
-        "temperature": 0,
         "stream": true,
-        "messages": [{ "role": "user", "content": [
-            { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png)) } },
-            { "type": "text", "text": AI_PROMPT },
-        ] }],
+        "messages": [{ "role": "user", "content": [image, { "type": "text", "text": prompt }] }],
     });
+    if !thinking {
+        body["temperature"] = 0.into();
+    }
     let mut with = body.clone();
-    let off = thinking_fields(&url, false);
-    let has_off = off.as_object().is_some_and(|o| !o.is_empty());
-    if let Some(o) = off.as_object() {
+    let fields = thinking_fields(&url, thinking);
+    let has_fields = fields.as_object().is_some_and(|o| !o.is_empty());
+    if let Some(o) = fields.as_object() {
         for (k, v) in o {
             with[k] = v.clone();
         }
     }
+    let show = |so_far: &str| {
+        let t = so_far.trim_start();
+        let visible = if t.starts_with("<think>") { t.find("</think>").map(|e| &t[e + "</think>".len()..]) } else { Some(t) };
+        if let Some(v) = visible.map(str::trim_start).filter(|v| !v.is_empty()) {
+            partial(v);
+        }
+    };
     let key = load_key().filter(|k| !k.is_empty());
-    let timeout = Duration::from_secs(90);
-    let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, None) {
-        Err(Failure::Status(400, _)) if has_off => request("POST", &url, Some(&body), key.as_deref(), timeout, None),
+    let timeout = if thinking { Duration::from_secs(120) } else { Duration::from_secs(90) };
+    let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)) {
+        Err(Failure::Status(400, _)) if has_fields => request("POST", &url, Some(&body), key.as_deref(), timeout, Some(&show)),
         r => r,
     }
     .map_err(|f| match f {
@@ -569,6 +576,61 @@ fn read_by_ai(bgra: &[u8], width: u32, height: u32, base_url: &str, model: &str)
     let t = t.strip_prefix("```").map(|r| r.split_once('\n').map(|x| x.1).unwrap_or("")).unwrap_or(t);
     let t = t.strip_suffix("```").unwrap_or(t);
     Ok(t.trim().to_string())
+}
+
+/// The picture's text read by a vision model of the custom service.
+fn read_by_ai(bgra: &[u8], width: u32, height: u32, model: &str) -> Result<String, String> {
+    if model.is_empty() {
+        return Err("AI 识别需要先在设置 →「翻译」里填好能看图的模型".into());
+    }
+    ask_vision(ai_image(bgra, width, height)?, AI_PROMPT, model, false, &|_| {})
+}
+
+/// Between the original and the translation in a one-request answer.
+const MARK: &str = "=====";
+
+/// 翻译 of a picture in a single request when AI 识别 is on: the model writes out the text, a
+/// line of =====, then the translation — about a third faster than reading and translating one after the other, just as
+/// accurate (measured with deepseek-flash), and the text shows while it is being read.
+/// `progress` gets (original so far, translation so far once it has begun). None: not in that
+/// mode, read and translate the usual way.
+pub fn read_and_translate(bgra: &[u8], width: u32, height: u32, progress: &dyn Fn(&str, Option<&str>)) -> Option<Result<Translated, String>> {
+    let cfg = config();
+    let model = cfg.model.trim();
+    if !cfg.ai_ocr || cfg.provider != "custom" || model.is_empty() {
+        return None;
+    }
+    let split = |t: &str| -> (String, Option<String>) {
+        match t.find(MARK) {
+            Some(i) => (t[..i].trim().to_string(), Some(t[i..].trim_start_matches('=').trim().to_string())),
+            // A mark still arriving ("==") is not part of the text.
+            None => (t.trim_end_matches('=').trim().to_string(), None),
+        }
+    };
+    let prompt = format!(
+        "先按阅读顺序原样输出图片中的所有文字：同一段落的文字接在一起，不同段落、列表项、对话气泡之间换行。然后单独一行输出 {MARK}，再输出这些文字的简体中文译文（原文主要是中文时译成英语），保留同样的换行。只输出这两部分，不要解释，不要使用 Markdown。图片里没有文字时什么也不输出。"
+    );
+    let image = match ai_image(bgra, width, height) {
+        Ok(i) => i,
+        Err(e) => return Some(Err(e)),
+    };
+    let answer = match ask_vision(image, &prompt, model, cfg.thinking, &|so_far| {
+        let (original, translation) = split(so_far);
+        progress(&original, translation.as_deref().filter(|t| !t.is_empty()));
+    }) {
+        Ok(a) => a,
+        Err(e) => return Some(Err(e)),
+    };
+    let (original, translation) = split(&answer);
+    if original.is_empty() {
+        return Some(Err("图里没有识别到文字".into()));
+    }
+    let target = target_for(&original, "zh");
+    Some(match translation.filter(|t| !t.is_empty()) {
+        Some(text) => Ok(Translated { original, text, target: language_name(target), provider: model.to_string() }),
+        // It only wrote the text out: translate it as usual.
+        None => run(&original, target, false, &|so_far| progress(&original, Some(so_far))),
+    })
 }
 
 pub(crate) fn base64(bytes: &[u8]) -> String {
@@ -615,7 +677,9 @@ pub fn translate_streaming_to(text: &str, target: Option<&str>, partial: &dyn Fn
 /// A page's paragraphs translated in place: one request, each paragraph numbered "[n]", the
 /// numbers read back out of the answer. Paragraphs already in the target language stay `None`;
 /// any the answer lost are asked for again one by one. `partial` gets those done so far.
-pub fn translate_paragraphs(texts: &[String], target: Option<&str>, partial: &dyn Fn(&[Option<String>])) -> Result<(Vec<Option<String>>, &'static str, String), String> {
+/// `picture` (BGRA, width, height): with AI 识别 on it goes along, so the model can put right
+/// what was misread here before translating.
+pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Option<(&[u8], u32, u32)>, partial: &dyn Fn(&[Option<String>])) -> Result<(Vec<Option<String>>, &'static str, String), String> {
     let picked = code(target);
     // Only paragraphs not already in the chosen language (and with letters to translate: times
     // and numbers stay). A page all in that language goes into English (or, from English, Chinese).
@@ -646,11 +710,18 @@ pub fn translate_paragraphs(texts: &[String], target: Option<&str>, partial: &dy
             }
         }
     };
-    let r = run(&numbered, chosen, true, &|so_far| {
+    let show = |so_far: &str| {
         let mut now = vec![None; texts.len()];
         fill(so_far, &mut now);
         partial(&now);
-    })?;
+    };
+    let cfg = config();
+    let image = picture.filter(|_| cfg.ai_ocr && cfg.provider == "custom").and_then(|(b, w, h)| ai_image(b, w, h).ok());
+    let r = match image {
+        // A model that turns the picture down still gets the text alone.
+        Some(image) => run_with(&numbered, chosen, true, Some(image), &show).or_else(|_| run(&numbered, chosen, true, &show))?,
+        None => run(&numbered, chosen, true, &show)?,
+    };
     fill(&r.text, &mut out);
     let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
     // One answer for everything (the model dropped the numbers) only fits a single paragraph.
@@ -704,6 +775,11 @@ fn parse_numbered(answer: &str) -> Vec<(usize, String)> {
 /// One request to the configured service: `text` into `target` ("zh", "en", "ja", "ko");
 /// `numbered`: text is "[n] …" paragraphs whose numbers the answer must keep.
 fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Result<Translated, String> {
+    run_with(text, target, numbered, None, partial)
+}
+
+/// `run`, with the picture the text was read from (custom service only).
+fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::Value>, partial: &dyn Fn(&str)) -> Result<Translated, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("没有识别到文字".into());
@@ -720,16 +796,24 @@ fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Resu
         (format!("{BILIBILI_URL}/chat/completions"), BILIBILI_MODEL.to_string(), "哔哩哔哩 Index-Translate".to_string())
     };
     let mut body = if custom {
+        let mut system = if numbered {
+            format!("你是专业翻译。用户发来的每一行是一段文本，以 [编号] 开头。把每段翻译成{target}，每段输出一行，行首保留同样的 [编号]，不要合并或拆分段落，只输出译文，不要解释。")
+        } else {
+            format!("你是专业翻译。把用户发来的文本翻译成{target}，保留原有换行，只输出译文，不要解释，不要加引号。")
+        };
+        let user = match image {
+            Some(image) => {
+                system.push_str("用户还附上了这些文字所在的截图：文本是从截图里自动识别出来的，可能有错字、漏字，请对照截图纠正后再翻译。");
+                serde_json::json!([image, { "type": "text", "text": text }])
+            }
+            None => text.into(),
+        };
         serde_json::json!({
             "model": model,
             "stream": true,
             "messages": [
-                { "role": "system", "content": if numbered {
-                    format!("你是专业翻译。用户发来的每一行是一段文本，以 [编号] 开头。把每段翻译成{target}，每段输出一行，行首保留同样的 [编号]，不要合并或拆分段落，只输出译文，不要解释。")
-                } else {
-                    format!("你是专业翻译。把用户发来的文本翻译成{target}，保留原有换行，只输出译文，不要解释，不要加引号。")
-                } },
-                { "role": "user", "content": text },
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
             ],
         })
     } else {

@@ -15,13 +15,15 @@ interface Props {
   emptyHint?: string;
   /** Bumped to open the list from outside (e.g. after the options were fetched). */
   openSignal?: number;
+  /** The list is being opened (e.g. to load the options when there are none yet). */
+  onOpen?: () => void;
 }
 
 /**
  * Drop-down in the settings' own style. Opening it shows every option; typing (editable only)
  * narrows the list. Arrow keys move, Enter picks, Esc closes.
  */
-export function Combo({ value, options, onChange, editable, placeholder, emptyLabel, ariaLabel, emptyHint, openSignal }: Props) {
+export function Combo({ value, options, onChange, editable, placeholder, emptyLabel, ariaLabel, emptyHint, openSignal, onOpen }: Props) {
   const [open, setOpen] = useState(false);
   /** What the user typed since opening: only then is the list filtered. */
   const [query, setQuery] = useState<string | null>(null);
@@ -56,6 +58,7 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
     setQuery(null);
     setActive(Math.max(0, (emptyLabel !== undefined ? ["", ...options] : options).indexOf(value)));
     setOpen(true);
+    onOpen?.();
   };
   const pick = (v: string) => {
     onChange(v);

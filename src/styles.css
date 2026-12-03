@@ -536,9 +536,11 @@ button:disabled { cursor: default; }
   height: 30px; border-radius: 8px; border: 0; font-size: 13px; font-weight: 500; cursor: default;
   background: var(--fg-08); color: var(--fg);
 }
-.btn:hover { background: var(--fg-16); }
+.btn:hover:not(:disabled) { background: var(--fg-16); }
 .btn.primary { background: var(--accent); color: #fff; }
-.btn.primary:hover { filter: brightness(1.08); }
+.btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+/* Nothing to do yet (e.g. 保存 with no changes): clearly not clickable. */
+.btn:disabled { opacity: 0.4; }
 .btn.danger { color: var(--danger); }
 .btn.danger-fill { background: var(--danger); color: #fff; }
 .btn.danger-fill:hover { filter: brightness(1.08); }
@@ -802,6 +804,10 @@ button:disabled { cursor: default; }
 .tr-fields input:focus { box-shadow: inset 0 0 0 1.5px var(--accent), var(--glass-well-rim); }
 .switch-row small.ok { color: #34c759; }
 .tr-model { display: flex; gap: 6px; min-width: 0; }
+.tr-model > input { flex: 1; min-width: 0; }
+.tr-actions { display: flex; align-items: center; gap: 12px; }
+.tr-actions small { flex: 1; min-width: 0; margin: 0; }
+.tr-actions .snip-key { gap: 6px; }
 .tr-model .combo { flex: 1; min-width: 0; }
 
 /* Drop-down list in the settings' style (Combo.tsx) */
