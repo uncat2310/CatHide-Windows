@@ -172,10 +172,13 @@ export default function App() {
     void import("@tauri-apps/api/core").then(({ invoke }) =>
       invoke<{ release: { version: string } | null }>("update_pending").then((c) => !gone && c.release && setNewVersion(c.release.version), () => undefined),
     );
+    // 设置 from the tray menu, picked while this window did not exist yet.
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<boolean>("take_open_settings").then((open) => !gone && open && openSettings(), () => undefined));
     void import("@tauri-apps/api/event").then(({ listen }) =>
       Promise.all([
         listen<{ version: string }>("update-available", (e) => setNewVersion(e.payload.version)),
         listen("show-update", () => openSettings("update")),
+        listen("show-settings", () => openSettings()),
       ]).then((us) => (gone ? us.forEach((u) => u()) : offs.push(...us))),
     );
     return () => {

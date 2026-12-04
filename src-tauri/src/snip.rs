@@ -796,6 +796,48 @@ enum Item {
     Record,
 }
 
+/// The overlay's own keys, one letter or digit each (设置 → 截图与划词): 识别文字, 翻译, 贴图,
+/// 长截图, 录屏, 精修 — virtual-key codes, which for A–Z and 0–9 are the upper-case characters.
+pub const KEY_DEFAULTS: [u16; 6] = [b'O' as u16, b'T' as u16, b'P' as u16, b'L' as u16, b'R' as u16, b'E' as u16];
+const K_OCR: usize = 0;
+const K_TRANSLATE: usize = 1;
+const K_PIN: usize = 2;
+const K_LONG: usize = 3;
+const K_RECORD: usize = 4;
+const K_EDIT: usize = 5;
+static OVERLAY_KEYS: std::sync::Mutex<[u16; 6]> = std::sync::Mutex::new(KEY_DEFAULTS);
+
+pub fn set_keys(keys: [u16; 6]) {
+    *OVERLAY_KEYS.lock().unwrap() = keys;
+}
+
+fn keys() -> [u16; 6] {
+    *OVERLAY_KEYS.lock().unwrap()
+}
+
+/// Which of the overlay's own keys a toolbar button has.
+fn key_of(item: Item) -> Option<usize> {
+    match item {
+        Item::Ocr => Some(K_OCR),
+        Item::Translate => Some(K_TRANSLATE),
+        Item::Pin => Some(K_PIN),
+        Item::Long => Some(K_LONG),
+        Item::Record => Some(K_RECORD),
+        Item::Edit => Some(K_EDIT),
+        _ => None,
+    }
+}
+
+/// A button's tooltip with the key chosen in 设置 in place of the default one.
+fn tip_text(item: Item, tip: &str) -> String {
+    let Some(k) = key_of(item) else { return tip.to_string() };
+    let now = keys()[k] as u8 as char;
+    if item == Item::Record && crate::record::active() {
+        return format!("结束录屏 ({now})");
+    }
+    tip.replacen(&format!("({})", KEY_DEFAULTS[k] as u8 as char), &format!("({now})"), 1)
+}
+
 /// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
 const SLOTS: [Option<(Item, u16, &str)>; 17] = [
@@ -1696,8 +1738,8 @@ impl Overlay {
         });
 
         // Tooltip box under the hovered button (above it near the screen's bottom).
-        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| (i, if s.0 == Item::Record && crate::record::active() { "结束录屏 (R)" } else { s.2 }))).zip(self.toolbar_rect).map(|((i, text), bar)| {
-            let size = self.text_size(dc, self.font, text);
+        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| (i, tip_text(s.0, s.2)))).zip(self.toolbar_rect).map(|((i, text), bar)| {
+            let size = self.text_size(dc, self.font, &text);
             let (tw, th) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
             let slot = self.toolbar.iter().find(|t| t.2 == i).map(|t| t.0).unwrap_or(bar);
             let screen = self.monitor_of(POINT { x: bar.left, y: bar.top });
@@ -1712,7 +1754,7 @@ impl Overlay {
         let sc = self.scale;
         // Capsules, as the app's bars.
         let capsule = |r: RECT| (r, (r.bottom - r.top) as f32 / 2.0);
-        let panels: Vec<(RECT, f32)> = label_rect.map(capsule).into_iter().chain(self.toolbar_rect.map(capsule)).chain(tip.map(|t| capsule(t.1))).collect();
+        let panels: Vec<(RECT, f32)> = label_rect.map(capsule).into_iter().chain(self.toolbar_rect.map(capsule)).chain(tip.as_ref().map(|t| capsule(t.1))).collect();
         if !panels.is_empty() {
             {
                 let g = Gfx::new(dc);
@@ -1819,7 +1861,7 @@ impl Overlay {
         if let Some((text, mut tr)) = tip {
             let old = SelectObject(dc, self.font.into());
             SetTextColor(dc, if self.dark { rgb(240, 240, 240) } else { rgb(28, 28, 30) });
-            DrawTextW(dc, &mut wide(text), &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(dc, &mut wide(&text), &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, old);
         }
         self.paint_translation(dc);
@@ -2726,14 +2768,16 @@ impl Overlay {
             _ => {}
         }
         let letter = (vk as u8).to_ascii_lowercase() as char;
-        // While recording (the overlay opened to show a screenshot in the video), R ends it.
-        if !ctrl && letter == 'r' && crate::record::active() {
+        let k = keys();
+        let record = !ctrl && vk == k[K_RECORD];
+        // While recording (the overlay opened to show a screenshot in the video), 录屏's key ends it.
+        if record && crate::record::active() {
             crate::record::stop();
             self.finish(None);
             return;
         }
         // 录屏 with nothing selected: the whole screen under the mouse.
-        if !ctrl && letter == 'r' && self.sel.is_none() {
+        if record && self.sel.is_none() {
             self.sel = Some(self.monitor_of(self.mouse));
             self.finish(Some(Action::Record));
             return;
@@ -2746,13 +2790,13 @@ impl Overlay {
                 _ => {}
             }
         } else if self.sel.is_some() {
-            match letter {
-                'e' => self.perform(Action::Edit),
-                'o' => self.perform(Action::Text),
-                't' => self.start_inplace(),
-                'p' => self.perform(Action::Pin),
-                'l' => self.perform(Action::Long),
-                'r' => self.perform(Action::Record),
+            match k.iter().position(|&x| x == vk) {
+                Some(K_EDIT) => self.perform(Action::Edit),
+                Some(K_OCR) => self.perform(Action::Text),
+                Some(K_TRANSLATE) => self.start_inplace(),
+                Some(K_PIN) => self.perform(Action::Pin),
+                Some(K_LONG) => self.perform(Action::Long),
+                Some(K_RECORD) => self.perform(Action::Record),
                 _ => {}
             }
         }
