@@ -2,7 +2,7 @@ import { RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { actionTitle, comboFromEvent, EDITABLE, formatCombo, type Action, type ShortcutStore } from "../lib/shortcuts";
-import { useAppPrefs } from "../lib/appPrefs";
+import { SNIP_KEY_DEFAULTS, SNIP_KEY_TITLES, useAppPrefs } from "../lib/appPrefs";
 import { TranslateSettings } from "./TranslateSettings";
 import { Help } from "./Help";
 import { SnipKey } from "./SnipKey";
@@ -60,6 +60,38 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               : null;
   const [recording, setRecording] = useState<Action | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // The screenshot overlay's keys: which one is waiting for a key, and what happened.
+  const [snipRec, setSnipRec] = useState<number | null>(null);
+  const [snipNote, setSnipNote] = useState<string | null>(null);
+  const keyName = (code: number) => String.fromCharCode(code);
+  useEffect(() => {
+    if (snipRec === null) return;
+    const key = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.key === "Escape") return setSnipRec(null);
+      if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+      const m = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(e.code);
+      if (!m || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
+        setSnipNote("截图界面里的按键只能是一个字母或数字（Ctrl+C、Ctrl+S、Ctrl+Z 已经有用处）");
+        return;
+      }
+      const code = (m[1] ?? m[2]).charCodeAt(0);
+      const keys = [...prefs.snipKeys];
+      const other = keys.indexOf(code);
+      // Taken by another function: the two swap.
+      if (other >= 0 && other !== snipRec) {
+        keys[other] = keys[snipRec];
+        setSnipNote(`${keyName(code)} 原来是「${SNIP_KEY_TITLES[other]}」的按键，两个已经互换，「${SNIP_KEY_TITLES[other]}」现在是 ${keyName(keys[other])}`);
+      } else setSnipNote(null);
+      keys[snipRec] = code;
+      prefs.setSnipKeys(keys);
+      setSnipRec(null);
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [snipRec, prefs]);
+  const snipKey = (i: number) => keyName(prefs.snipKeys[i] ?? SNIP_KEY_DEFAULTS[i]);
   const snip = useSnipHotkey();
 
   // While recording, the next key press becomes the shortcut (Esc cancels).
@@ -121,10 +153,10 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
 
         {snip.available && (
           <section className="settings-sec">
-            <h3>截图与划词</h3>
+            <h3>截图、录屏与划词</h3>
             <SnipKey>
-              截图快捷键
-              <Help>在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 O 识别文字、按 T 把译文直接替换到截图里，按 R 录屏，按 E 送进这里精修。</Help>
+              截图 / 录屏快捷键
+              <Help>{`在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 ${snipKey(0)} 识别文字、按 ${snipKey(1)} 把译文直接替换到截图里，按 ${snipKey(4)} 录屏，按 ${snipKey(5)} 送进这里精修（这些按键可以在下面的「截图界面按键」里改）。`}</Help>
             </SnipKey>
             <SnipKey kind="select">
               划词翻译快捷键
@@ -148,11 +180,56 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
 
         {snip.available && prefs.available && (
           <section className="settings-sec">
+            <div className="sec-head">
+              <h3>
+                截图界面按键
+                <Help>按截图 / 录屏快捷键后，在截图界面里直接按这些键就能用对应的功能，不用点工具栏。点按键后按下一个字母或数字键，Esc 取消；和别的功能撞了会自动互换。</Help>
+              </h3>
+              <button className="btn small" disabled={prefs.snipKeys.every((k, i) => k === SNIP_KEY_DEFAULTS[i])} onClick={() => (prefs.setSnipKeys(SNIP_KEY_DEFAULTS), setSnipNote("已恢复默认按键"))}>
+                恢复默认
+              </button>
+            </div>
+            {snipNote && <p className="note">{snipNote}</p>}
+            <div className="sc-list single">
+              {SNIP_KEY_TITLES.map((title, i) => {
+                const custom = prefs.snipKeys[i] !== SNIP_KEY_DEFAULTS[i];
+                return (
+                  <div key={title} className="sc-row">
+                    <span>{title}</span>
+                    <button className={snipRec === i ? "kbd recording" : "kbd"} onClick={() => (setSnipNote(null), setSnipRec(snipRec === i ? null : i))} aria-label={`${title}：${snipKey(i)}，点击修改`}>
+                      {snipRec === i ? "按下一个字母或数字…" : snipKey(i)}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      disabled={!custom}
+                      onClick={() => {
+                        const keys = [...prefs.snipKeys];
+                        const def = SNIP_KEY_DEFAULTS[i];
+                        const other = keys.indexOf(def);
+                        if (other >= 0 && other !== i) keys[other] = keys[i];
+                        keys[i] = def;
+                        prefs.setSnipKeys(keys);
+                        setSnipNote(other >= 0 && other !== i ? `「${SNIP_KEY_TITLES[other]}」改用 ${keyName(keys[other])}，把 ${keyName(def)} 让了出来` : null);
+                      }}
+                      aria-label={`恢复「${title}」的默认按键`}
+                      data-tip={`恢复默认（${keyName(SNIP_KEY_DEFAULTS[i])}）`}
+                    >
+                      <RotateCcw size={13} strokeWidth={2} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {snip.available && prefs.available && (
+          <section className="settings-sec">
             <h3>录屏</h3>
             <div className="switch-row">
               <span>
                 画质
-                <Help>按截图快捷键后：框选区域再按 R 录这块区域；点一下某个窗口再按 R 只录这个窗口（被别的窗口挡住也照样录，窗口关掉就自动结束）；什么都不选直接按 R 录整个屏幕。点「完成」结束，录制中照样能截图演示，截图界面里再按 R 也能结束。视频自动复制，可以直接粘贴发到微信。小文件最大 720p，标准和清晰最大 1080p，2K 最大 1440p；帧率不会超过屏幕的刷新率（60Hz 屏幕选 120 帧也按 60 帧录）。画面不怎么动时，文件比这里写的小得多。发微信用「标准」就够清楚。</Help>
+                <Help>{`按截图 / 录屏快捷键后：框选区域再按 ${snipKey(4)} 录这块区域；点一下某个窗口再按 ${snipKey(4)} 只录这个窗口（被别的窗口挡住也照样录，窗口关掉就自动结束）；什么都不选直接按 ${snipKey(4)} 录整个屏幕。点「完成」结束，录制中照样能截图演示，截图界面里再按 ${snipKey(4)} 也能结束。视频自动复制，可以直接粘贴发到微信。小文件最大 720p，标准和清晰最大 1080p，2K 最大 1440p；帧率不会超过屏幕的刷新率（60Hz 屏幕选 120 帧也按 60 帧录）。画面不怎么动时，文件比这里写的小得多。发微信用「标准」就够清楚。`}</Help>
               </span>
               <span className="rec-pick">
                 <Combo ariaLabel="录屏画质" value={REC_QUALITY[prefs.recQuality] ?? REC_QUALITY[1]} options={REC_QUALITY} onChange={(v) => prefs.setRecord({ recQuality: Math.max(0, REC_QUALITY.indexOf(v)) })} />

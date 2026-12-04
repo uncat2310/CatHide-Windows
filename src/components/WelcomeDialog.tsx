@@ -60,7 +60,7 @@ export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: ()
           ))}
         </ul>
         <div className="settings-sec">
-          <SnipKey compact>截图快捷键</SnipKey>
+          <SnipKey compact>截图 / 录屏快捷键</SnipKey>
           {prefs.available && (
             <>
               <label className="switch-row">

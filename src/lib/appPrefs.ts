@@ -28,6 +28,9 @@ export interface AppPrefs {
   /** The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none. */
   recCursor: number;
   setRecord: (change: Partial<RecordPrefs>) => void;
+  /** The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修), as key codes (A–Z / 0–9). */
+  snipKeys: number[];
+  setSnipKeys: (keys: number[]) => void;
   /** Where recordings are saved, and whether the user chose it. */
   recDir: string;
   recDirCustom: boolean;
@@ -45,9 +48,13 @@ export interface AppPrefs {
 
 export type PrefName = "tray" | "autostart" | "autoUpdate";
 
+/** O T P L R E: 识别文字, 翻译, 贴图, 长截图, 录屏, 精修. */
+export const SNIP_KEY_DEFAULTS = [..."OTPLRE"].map((c) => c.charCodeAt(0));
+export const SNIP_KEY_TITLES = ["识别文字", "翻译（译文替换原文）", "贴图", "长截图", "录屏", "送进猫猫藏藏精修"];
+
 export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
 
-type State = Omit<AppPrefs, "available" | "message" | "set" | "adminBusy" | "adminMessage" | "setAdminHotkeys" | "setRecord" | "pickRecordDir" | "resetRecordDir" | "openRecordDir" | "recMessage">;
+type State = Omit<AppPrefs, "available" | "message" | "set" | "adminBusy" | "adminMessage" | "setAdminHotkeys" | "setRecord" | "setSnipKeys" | "pickRecordDir" | "resetRecordDir" | "openRecordDir" | "recMessage">;
 
 export function useAppPrefs(): AppPrefs {
   const [state, setState] = useState<State | null>(null);
@@ -90,6 +97,10 @@ export function useAppPrefs(): AppPrefs {
       return n;
     });
   }, []);
+  const setSnipKeys = useCallback((keys: number[]) => {
+    setState((s) => (s ? { ...s, snipKeys: keys } : s));
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<State>("set_snip_keys", { keys }).then(setState, () => undefined));
+  }, []);
   const [recMessage, setRecMessage] = useState<string | null>(null);
   const recDirCall = useCallback((cmd: string) => {
     setRecMessage(null);
@@ -111,6 +122,8 @@ export function useAppPrefs(): AppPrefs {
     recQuality: state?.recQuality ?? 1,
     recSystem: state?.recSystem ?? true,
     recMic: state?.recMic ?? false,
+    snipKeys: state?.snipKeys ?? SNIP_KEY_DEFAULTS,
+    setSnipKeys,
     recCountdown: state?.recCountdown ?? 0,
     recCursor: state?.recCursor ?? 0,
     setRecord,

@@ -33,7 +33,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentThreadId, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
@@ -68,6 +68,10 @@ pub struct Finished {
     /// Sound that was asked for but could not be recorded ("麦克风" when Windows' privacy
     /// settings keep desktop apps from it, for instance).
     pub missing: Option<&'static str>,
+    /// No graphics-card H.264 encoder: the picture was capped at 1080p 30 (the processor encodes).
+    pub lowered: bool,
+    /// Frames left out because the computer fell behind.
+    pub dropped: u64,
 }
 
 /// The largest picture (long side × short side), frames per second and the bitrate at that size;
@@ -169,15 +173,19 @@ pub fn record(source: Source, path: &Path, opts: Options) -> Result<Finished, St
     COUNTDOWN.store(0, Ordering::Relaxed);
     let result = unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Frames on time even when the computer is busy (the work itself is small).
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+        let r = match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
             Ok(()) => {
                 let r = capture(source, path, opts);
                 let _ = MFShutdown();
                 r
             }
             Err(_) => Err("这台电脑缺少 Windows 的媒体功能，没法录屏（N 版 Windows 需要先安装「媒体功能包」）。".into()),
-        }
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        r
     };
     if result.is_err() {
         let _ = std::fs::remove_file(path);
@@ -253,7 +261,14 @@ unsafe fn media_type(major: &windows::core::GUID, sub: &windows::core::GUID) -> 
 }
 
 unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
-    let preset = &PRESETS[(opts.quality as usize).min(PRESETS.len() - 1)];
+    let mut preset = &PRESETS[(opts.quality as usize).min(PRESETS.len() - 1)];
+    // Without a graphics-card encoder the processor does it all: 1080p 30 at most, which most
+    // processors keep up with (60 frames or 2K would drop frames on a slower one).
+    let soft = !hardware_h264() || std::env::var_os("CATHIDE_TEST_SOFT_ENCODER").is_some();
+    let lowered = soft && opts.quality > 1;
+    if lowered {
+        preset = &PRESETS[1];
+    }
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|_| "这个版本的 Windows 不支持录屏（需要 Windows 10 1903 或更新）。".to_string())?;
     // What to record and which part of it.
     let window = match source {
@@ -340,7 +355,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 3).map_err(fail("编码器"))?;
     let attrs = attrs.ok_or("录屏失败：编码器")?;
-    attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(fail("编码器"))?;
+    attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, (!soft) as u32).map_err(fail("编码器"))?;
     attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager).map_err(fail("编码器"))?;
     attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(fail("编码器"))?;
     let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFByteStream>, &attrs).map_err(fail("创建文件"))?;
@@ -365,6 +380,10 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let _ = params.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
     let _ = params.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bps);
     let _ = params.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps * 2);
+    if soft {
+        // Faster over smaller for the processor's encoder (0 fastest … 100 best).
+        let _ = params.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 33);
+    }
     if writer.SetInputMediaType(video, &input_type, &params).is_err() {
         writer.SetInputMediaType(video, &input_type, None::<&IMFAttributes>).map_err(fail("视频编码器"))?;
     }
@@ -455,6 +474,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let frame_ticks = |i: u64| (i * 10_000_000 / fps as u64) as i64;
     let mut index = 0u64;
     let mut written = 0u64; // sound frames
+    let mut dropped = 0u64;
     let mut error = None;
     loop {
         // The recorded window was closed: the recording ends with it.
@@ -499,6 +519,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         let behind = ((now - due).as_secs_f64() * fps as f64) as u64;
         if behind > 3 {
             index += behind;
+            dropped += behind;
         }
         take_newest(&mut current);
         let sample = (|| -> windows::core::Result<()> {
@@ -544,7 +565,25 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         return Err(e);
     }
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing })
+    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing, lowered, dropped })
+}
+
+/// Whether the graphics card has an H.264 encoder Media Foundation can use.
+unsafe fn hardware_h264() -> bool {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(&input), Some(&output), &mut list, &mut count).is_err() {
+        return false;
+    }
+    if !list.is_null() {
+        for i in 0..count as usize {
+            drop(std::ptr::read(list.add(i)));
+        }
+        CoTaskMemFree(Some(list as *const _));
+    }
+    count > 0
 }
 
 /// The GPU steps for one input size: the area copied out of the captured texture, then scaled
@@ -822,6 +861,8 @@ impl Resampler {
 // recording. Glass like the 长截图 bar.
 
 static BAR: AtomicIsize = AtomicIsize::new(0);
+/// What the bar showed last (seconds, paused, countdown), so the timer redraws only on a change.
+static BAR_SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
 const WM_APP_DONE: u32 = WM_APP + 1;
 const WM_APP_CLICK: u32 = WM_APP + 2;
 
@@ -1325,7 +1366,13 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = DestroyWindow(hwnd);
                 }
                 3 => follow_window(hwnd),
-                _ => render(hwnd),
+                // Only when what it says changed (the glass costs a screen grab and a blur).
+                _ => {
+                    let shown = (ELAPSED_MS.load(Ordering::Relaxed) / 1000) << 8 | (PAUSED.load(Ordering::Relaxed) as u64) << 7 | COUNTDOWN.load(Ordering::Relaxed) as u64;
+                    if BAR_SHOWN.swap(shown, Ordering::Relaxed) != shown || TEST_DUMP.lock().unwrap().is_some() {
+                        render(hwnd);
+                    }
+                }
             }
             return LRESULT(0);
         }

@@ -486,54 +486,122 @@ fn claim_single_instance(app_for_signal: impl Fn(Vec<String>) + Send + 'static) 
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let open = MenuItem::with_id(app, "open", "打开猫猫藏藏", true, None::<&str>)?;
-    let shot = MenuItem::with_id(app, "shot", "截图", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出猫猫藏藏", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &shot, &quit])?;
-    let _ = SHOT_ITEM.set(shot);
-    let _ = TRAY_ITEMS.set((open, quit));
-    let mut tray = TrayIconBuilder::with_id("main").tooltip("猫猫藏藏").menu(&menu).show_menu_on_left_click(false);
+    let mut tray = TrayIconBuilder::with_id("main").tooltip("猫猫藏藏").show_menu_on_left_click(false);
+    // Elsewhere the system's own menu; on Windows the glass one (tray_menu), on a right click.
+    #[cfg(not(windows))]
+    {
+        use tauri::menu::{Menu, MenuItem};
+        let open = MenuItem::with_id(app, "open", "打开猫猫藏藏", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "退出猫猫藏藏", true, None::<&str>)?;
+        tray = tray.menu(&Menu::with_items(app, &[&open, &quit])?);
+    }
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
     tray.on_menu_event(|app, e| match e.id.as_ref() {
         "open" => open_main(app),
-        #[cfg(windows)]
-        "shot" => snip::trigger(),
         "quit" => request_quit(app),
-        "update" => {
-            open_main(app);
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.emit("show-update", ());
-            }
-        }
         _ => {}
     })
-    .on_tray_icon_event(|tray, e| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            open_main(tray.app_handle());
-        }
+    .on_tray_icon_event(|tray, e| match e {
+        TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => open_main(tray.app_handle()),
+        #[cfg(windows)]
+        TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. } => tray_menu(tray.app_handle()),
+        _ => {}
     })
     .build(app)?;
     Ok(())
 }
 
-/// The tray menu's fixed items (打开 / 退出; 截图 is SHOT_ITEM), to rebuild it with an update entry.
-static TRAY_ITEMS: std::sync::OnceLock<(tauri::menu::MenuItem<tauri::Wry>, tauri::menu::MenuItem<tauri::Wry>)> = std::sync::OnceLock::new();
+const TRAY_UPDATE: usize = 1;
+const TRAY_OPEN: usize = 2;
+const TRAY_SHOT: usize = 3;
+const TRAY_RECORDS: usize = 4;
+const TRAY_QUIT: usize = 5;
+const TRAY_SETTINGS: usize = 6;
 
-/// Adds 「更新到 vX…」 to the tray menu (and the tooltip) once a newer release is known.
+/// 设置 was picked in the tray menu before the main window's page could hear it: the page asks
+/// once it is up (take_open_settings).
+static OPEN_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn take_open_settings() -> bool {
+    OPEN_SETTINGS.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn tray_entries() -> Vec<menu::Entry> {
+    use menu::Entry::{Item, Separator};
+    let mut entries = Vec::new();
+    if let Some(r) = UPDATE.lock().unwrap().as_ref() {
+        entries.push(Item { id: TRAY_UPDATE, label: format!("更新到 {}…", r.version).into(), key: "".into() });
+        entries.push(Separator);
+    }
+    entries.push(Item { id: TRAY_OPEN, label: "打开猫猫藏藏".into(), key: "".into() });
+    entries.push(Item { id: TRAY_SHOT, label: "截图 / 录屏".into(), key: SHOT_KEY.lock().unwrap().clone().into() });
+    entries.push(Item { id: TRAY_RECORDS, label: "打开录屏文件夹".into(), key: "".into() });
+    entries.push(Item { id: TRAY_SETTINGS, label: "设置".into(), key: "".into() });
+    entries.push(Separator);
+    entries.push(Item { id: TRAY_QUIT, label: "退出猫猫藏藏".into(), key: "".into() });
+    entries
+}
+
+/// The tray's right-click menu, in the same glass as the pins' menu and the screenshot toolbar:
+/// 更新到 vX… (when there is one), 打开猫猫藏藏, 截图 (with its hotkey), 打开录屏文件夹, 设置, 退出.
+#[cfg(windows)]
+fn tray_menu(app: &AppHandle) {
+    static OPEN_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if OPEN_NOW.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let entries = tray_entries();
+    let app = app.clone();
+    // Its own thread: the menu runs a message loop of its own until something is picked.
+    std::thread::spawn(move || {
+        let picked = unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut at = windows::Win32::Foundation::POINT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at);
+            menu::pick(None, at, entries)
+        };
+        OPEN_NOW.store(false, std::sync::atomic::Ordering::Relaxed);
+        let Some(id) = picked else { return };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || match id {
+            TRAY_UPDATE => {
+                open_main(&handle);
+                if let Some(w) = handle.get_webview_window("main") {
+                    let _ = w.emit("show-update", ());
+                }
+            }
+            TRAY_OPEN => open_main(&handle),
+            TRAY_SHOT => snip::trigger(),
+            TRAY_RECORDS => {
+                let _ = open_record_dir(handle.clone());
+            }
+            TRAY_QUIT => request_quit(&handle),
+            TRAY_SETTINGS => {
+                let ready = handle.get_webview_window("main").is_some();
+                if !ready {
+                    OPEN_SETTINGS.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                open_main(&handle);
+                if let Some(w) = handle.get_webview_window("main").filter(|_| ready) {
+                    let _ = w.emit("show-settings", ());
+                }
+            }
+            _ => {}
+        });
+    });
+}
+
+/// The tooltip says when a newer release is known (the menu offers it, tray_menu).
 #[cfg(windows)]
 fn show_update_in_tray(app: &AppHandle, version: &str) {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    let (Some((open, quit)), Some(shot), Some(tray)) = (TRAY_ITEMS.get(), SHOT_ITEM.get(), app.tray_by_id("main")) else { return };
-    let Ok(update) = MenuItem::with_id(app, "update", format!("更新到 {version}…"), true, None::<&str>) else { return };
-    let Ok(sep) = PredefinedMenuItem::separator(app) else { return };
-    if let Ok(menu) = Menu::with_items(app, &[&update, &sep, open, shot, quit]) {
-        let _ = tray.set_menu(Some(menu));
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(format!("猫猫藏藏 · 有新版本 {version}")));
     }
-    let _ = tray.set_tooltip(Some(format!("猫猫藏藏 · 有新版本 {version}")));
 }
 
 /// A newer release found by a check, until it is installed.
@@ -1015,7 +1083,10 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
                 let copied = clipboard_file(&done.path, None).is_ok();
                 let mb = done.bytes as f64 / 1_048_576.0;
                 let what = if copied { "已保存并复制，可直接粘贴发送" } else { "已保存" };
-                let note = done.missing.map(|m| format!("，{m}没录上")).unwrap_or_default();
+                let mut note = done.missing.map(|m| format!("，{m}没录上")).unwrap_or_default();
+                if done.lowered {
+                    note.push_str("，这台电脑没有显卡编码，按 1080p 30 帧录的");
+                }
                 record::bar_done(format!("{what}（{mb:.1} MB{note}）· 点这里查看"), Some(done.path));
             }
             Err(e) => record::bar_done(e, None),
@@ -1077,7 +1148,7 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
             let opts = record::Options { quality, system_audio: sound, mic: false, countdown: 0, cursor: true };
             let done = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts)?;
             let used = cpu() - before;
-            Ok(serde_json::json!({ "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path }))
+            Ok(serde_json::json!({ "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
         })
         .await;
     }
@@ -1441,11 +1512,14 @@ struct Prefs {
     rec_countdown: u32,
     /// The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none.
     rec_cursor: u8,
+    /// The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修) as virtual-key
+    /// codes; empty = the defaults O T P L R E.
+    snip_keys: Vec<u16>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tray: true, auto_update: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0 }
+        Prefs { tray: true, auto_update: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0, snip_keys: Vec::new() }
     }
 }
 
@@ -1473,6 +1547,17 @@ impl Prefs {
     fn apply(&self, app: &AppHandle) {
         if let Some(tray) = app.tray_by_id("main") {
             let _ = tray.set_visible(self.tray);
+        }
+        #[cfg(windows)]
+        snip::set_keys(self.snip_keys());
+    }
+
+    /// The overlay's keys: the saved ones when they make sense, else the defaults.
+    #[cfg(windows)]
+    fn snip_keys(&self) -> [u16; 6] {
+        match <[u16; 6]>::try_from(self.snip_keys.as_slice()) {
+            Ok(k) if valid_snip_keys(&k) => k,
+            _ => snip::KEY_DEFAULTS,
         }
     }
 }
@@ -1532,6 +1617,9 @@ struct PrefsState {
     rec_countdown: u32,
     #[serde(rename = "recCursor")]
     rec_cursor: u8,
+    /// The screenshot overlay's keys (always six, A–Z / 0–9 codes).
+    #[serde(rename = "snipKeys")]
+    snip_keys: Vec<u16>,
     version: String,
 }
 
@@ -1549,7 +1637,7 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     #[cfg(not(windows))]
     let admin_hotkeys = false;
     let rec_dir = APP.get().and_then(|app| record_dir(app, p)).map(|d| d.display().to_string()).unwrap_or_default();
-    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, version }
+    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, snip_keys: snip_keys_of(p), version }
 }
 
 /// Turns 在管理员窗口里也能用快捷键 on (asks for administrator rights once, to create the
@@ -1627,6 +1715,35 @@ fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countd
     p.rec_cursor = cursor.min(2);
     p.save(&app);
     prefs_state(&p)
+}
+
+/// Six different keys, each a letter or a digit.
+fn valid_snip_keys(k: &[u16]) -> bool {
+    k.len() == 6 && k.iter().all(|&v| (b'A' as u16..=b'Z' as u16).contains(&v) || (b'0' as u16..=b'9' as u16).contains(&v)) && k.iter().enumerate().all(|(i, v)| !k[..i].contains(v))
+}
+
+fn snip_keys_of(p: &Prefs) -> Vec<u16> {
+    #[cfg(windows)]
+    return p.snip_keys().to_vec();
+    #[allow(unreachable_code)]
+    {
+        let _ = p;
+        b"OTPLRE".iter().map(|&c| c as u16).collect()
+    }
+}
+
+/// The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修): six different
+/// letters or digits; the defaults are not stored.
+#[tauri::command]
+fn set_snip_keys(app: AppHandle, keys: Vec<u16>) -> Result<PrefsState, String> {
+    if !valid_snip_keys(&keys) {
+        return Err("每个功能要用不同的一个字母或数字键".into());
+    }
+    let mut p = Prefs::load(&app);
+    p.snip_keys = if keys == b"OTPLRE".iter().map(|&c| c as u16).collect::<Vec<_>>() { Vec::new() } else { keys };
+    p.save(&app);
+    p.apply(&app);
+    Ok(prefs_state(&p))
 }
 
 /// Videos\猫猫藏藏 (the desktop when there is no Videos folder).
@@ -1733,16 +1850,15 @@ struct HotkeyState {
     ok: bool,
 }
 
-static SHOT_ITEM: std::sync::OnceLock<tauri::menu::MenuItem<tauri::Wry>> = std::sync::OnceLock::new();
+/// The screenshot hotkey as the tray menu shows it beside 截图 (empty when there is none).
+static SHOT_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Tray menu label and tooltip for the current hotkey.
 #[cfg(windows)]
 fn show_hotkey(app: &AppHandle, key: &Hotkey, ok: bool) {
-    if let Some(item) = SHOT_ITEM.get() {
-        let _ = item.set_text(if key.vk != 0 && ok { format!("截图\t{}", key.label) } else { "截图".into() });
-    }
+    *SHOT_KEY.lock().unwrap() = if key.vk != 0 && ok { key.label.clone() } else { String::new() };
     if let Some(tray) = app.tray_by_id("main") {
-        let tip = if key.vk != 0 && !ok { format!("猫猫藏藏（截图快捷键 {} 已被其他程序占用）", key.label) } else { "猫猫藏藏".into() };
+        let tip = if key.vk != 0 && !ok { format!("猫猫藏藏（截图 / 录屏快捷键 {} 已被其他程序占用）", key.label) } else { "猫猫藏藏".into() };
         let _ = tray.set_tooltip(Some(tip));
     }
 }
@@ -2158,7 +2274,9 @@ fn native_glass_test(what: String) -> Result<(), String> {
             snip::test_auto();
             snip::trigger();
         } else if what == "menu" {
-            menu::test();
+            menu::test(None, menu::TEST_OUT);
+        } else if what == "tray" {
+            menu::test(Some(tray_entries()), "E:/Projects/CatHide-Windows/.tools/shots/r2/tray-menu.png");
         } else if what == "record" {
             use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
             let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -2391,7 +2509,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

@@ -162,11 +162,11 @@ fn with<R>(f: impl FnOnce(&mut Pin) -> R) -> Option<R> {
 pub fn entries() -> Vec<crate::menu::Entry> {
     use crate::menu::Entry::{Item, Separator};
     vec![
-        Item { id: MENU_COPY, label: "复制", key: "Ctrl+C" },
-        Item { id: MENU_SAVE, label: "另存为…", key: "Ctrl+S" },
-        Item { id: MENU_ACTUAL, label: "原始大小", key: "" },
+        Item { id: MENU_COPY, label: "复制".into(), key: "Ctrl+C".into() },
+        Item { id: MENU_SAVE, label: "另存为…".into(), key: "Ctrl+S".into() },
+        Item { id: MENU_ACTUAL, label: "原始大小".into(), key: "".into() },
         Separator,
-        Item { id: MENU_CLOSE, label: "关闭", key: "Esc" },
+        Item { id: MENU_CLOSE, label: "关闭".into(), key: "Esc".into() },
     ]
 }
 

@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub enum Entry {
-    Item { id: usize, label: &'static str, key: &'static str },
+    Item { id: usize, label: std::borrow::Cow<'static, str>, key: std::borrow::Cow<'static, str> },
     Separator,
 }
 
@@ -53,6 +53,7 @@ thread_local! {
 /// closes by itself.
 static TEST_DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/pin-menu.png";
+static TEST_FILE: std::sync::Mutex<&'static str> = std::sync::Mutex::new(TEST_OUT);
 
 /// Shows the menu with its top-left at `at` (screen pixels; moved to stay on the screen) and
 /// waits: the chosen item's id, or None.
@@ -146,7 +147,7 @@ unsafe fn render(hwnd: HWND, dump: bool) {
             draw(m, bits as *mut u8, ww, wh);
             if dump {
                 if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &crate::glass::over_grey(out)) {
-                    let _ = std::fs::write(TEST_OUT, png);
+                    let _ = std::fs::write(*TEST_FILE.lock().unwrap(), png);
                 }
             }
             let mut wr = RECT::default();
@@ -214,9 +215,9 @@ unsafe fn draw(m: &Menu, bits: *mut u8, w: i32, h: i32) {
                     let layout = gp::RectF { X: left + 12.0 * s, Y: t, Width: right - left - 24.0 * s, Height: b - t };
                     gp::GdipDrawString(g, windows::core::PCWSTR(t16.as_ptr()), t16.len() as i32, f, &layout, fmt, brush as *mut gp::GpBrush);
                 };
-                text(label, font, near, ink);
+                text(label.as_ref(), font, near, ink);
                 if !key.is_empty() {
-                    text(key, small, far, dim);
+                    text(key.as_ref(), small, far, dim);
                 }
             }
         }
@@ -339,12 +340,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-/// Test builds: a menu like the pin's in the middle of the screen, saved and closed by itself.
-pub fn test() {
+/// Test builds: `entries` (the pin's menu when None) in the middle of the screen, saved to `out`
+/// and closed by itself.
+pub fn test(entries: Option<Vec<Entry>>, out: &'static str) {
+    *TEST_FILE.lock().unwrap() = out;
     TEST_DUMP.store(true, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(|| unsafe {
         let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        pick(None, POINT { x: w / 2, y: h / 2 - 100 }, crate::pin::entries());
+        pick(None, POINT { x: w / 2, y: h / 2 - 100 }, entries.unwrap_or_else(crate::pin::entries));
     });
 }

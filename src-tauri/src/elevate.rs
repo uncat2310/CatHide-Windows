@@ -99,7 +99,7 @@ fn task_xml(exe: &str, user: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>猫猫藏藏：在以管理员身份运行的窗口里也能用截图快捷键。猫猫藏藏打开时由它启动，退出后自动结束。</Description></RegistrationInfo>
+  <RegistrationInfo><Description>猫猫藏藏：在以管理员身份运行的窗口里也能用截图 / 录屏快捷键。猫猫藏藏打开时由它启动，退出后自动结束。</Description></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>{}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
