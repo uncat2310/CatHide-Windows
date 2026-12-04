@@ -52,7 +52,7 @@ if (popup || long) {
     const fixed = theme === "light" || theme === "dark" ? theme : null;
     if (fixed) document.documentElement.setAttribute("data-theme", fixed);
     else document.documentElement.removeAttribute("data-theme");
-    void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(fixed)).catch(() => undefined);
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke("set_window_theme", { theme: fixed })).catch(() => undefined);
   };
   try {
     apply(localStorage.getItem("catHide.appearance"));

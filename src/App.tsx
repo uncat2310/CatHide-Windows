@@ -327,7 +327,8 @@ export default function App() {
     // The screenshot toolbar and other native windows follow it too.
     if (inTauri) void import("@tauri-apps/api/core").then(({ invoke }) => invoke("set_ui_theme", { theme }).catch(() => undefined));
     // Acrylic follows the window theme, so keep the window on the app's own light/dark choice.
-    if (translucentWindow) void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme === "system" ? null : theme));
+    // Set on the Rust side, which keeps the frosted look afterwards (set_window_theme).
+    if (translucentWindow) void import("@tauri-apps/api/core").then(({ invoke }) => invoke("set_window_theme", { theme: theme === "system" ? null : theme }).catch(() => undefined));
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch {
