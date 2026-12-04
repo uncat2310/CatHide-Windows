@@ -1,7 +1,7 @@
 import { RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatMB, type EnhancedOcr } from "../lib/enhanced";
-import { actionTitle, comboFromEvent, EDITABLE, formatCombo, type Action, type ShortcutStore } from "../lib/shortcuts";
+import { actionTitle, comboFromEvent, formatCombo, snipCombo, type Action, type ShortcutStore } from "../lib/shortcuts";
 import { SNIP_KEY_DEFAULTS, SNIP_KEY_TITLES, useAppPrefs } from "../lib/appPrefs";
 import { TranslateSettings } from "./TranslateSettings";
 import { Help } from "./Help";
@@ -94,12 +94,21 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
         setSnipNote(`${keyName(code)} 原来是「${SNIP_KEY_TITLES[other]}」的按键，两个已经互换，「${SNIP_KEY_TITLES[other]}」现在是 ${keyName(keys[other])}`);
       } else setSnipNote(null);
       keys[snipRec] = code;
+      // 识别文字 / 翻译 are the same keys when editing a picture: not one the editor already uses.
+      for (const i of [0, 1]) {
+        const taken = shortcuts.owner(snipCombo(keys[i]), ["ocrText", "translate"]);
+        if (taken) {
+          setSnipNote(`「${SNIP_KEY_TITLES[i]}」编辑图片时也用这个键，${keyName(keys[i])} 在那里是「${actionTitle(taken)}」，换一个吧`);
+          setSnipRec(null);
+          return;
+        }
+      }
       prefs.setSnipKeys(keys);
       setSnipRec(null);
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [snipRec, prefs]);
+  }, [snipRec, prefs, shortcuts]);
   const snipKey = (i: number) => keyName(prefs.snipKeys[i] ?? SNIP_KEY_DEFAULTS[i]);
   const snip = useSnipHotkey();
 
@@ -120,14 +129,8 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
       }
       const c = comboFromEvent(e);
       if (!c) return; // wait for a real key after the modifiers
-      const moved = shortcuts.set(recording, c);
-      setNote(
-        !moved
-          ? null
-          : moved.cleared
-            ? `${formatCombo(c)} 原来属于「${actionTitle(moved.action)}」，它现在没有快捷键了`
-            : `${formatCombo(c)} 原来属于「${actionTitle(moved.action)}」，它已改回默认的 ${shortcuts.label(moved.action)}`,
-      );
+      const taken = shortcuts.set(recording, c);
+      setNote(taken ? `${formatCombo(c)} 已经是「${actionTitle(taken)}」的按键，换一个吧` : null);
       setRecording(null);
     };
     window.addEventListener("keydown", key, true);
@@ -159,78 +162,6 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             <input type="checkbox" role="switch" checked={stripExif} onChange={(e) => onStripExif(e.target.checked)} />
           </label>
         </section>
-
-        {snip.available && (
-          <section className="settings-sec">
-            <h3>截图、录屏与划词</h3>
-            <SnipKey>
-              截图 / 录屏快捷键
-              <Help>{`在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 ${snipKey(0)} 识别文字、按 ${snipKey(1)} 把译文直接替换到截图里，按 ${snipKey(4)} 录屏，按 ${snipKey(5)} 送进这里精修（这些按键可以在下面的「截图界面按键」里改）。`}</Help>
-            </SnipKey>
-            <SnipKey kind="select">
-              划词翻译快捷键
-              <Help>在网页、文档、聊天里选中文字后按下，鼠标旁边弹出译文。能选中的文字用它比截图翻译更准、更快。</Help>
-            </SnipKey>
-            {prefs.available && (
-              <div className="switch-row stacked">
-                <label className="switch-line">
-                  <span>
-                    在管理员窗口里也能用快捷键
-                    <Help>任务管理器这类以管理员身份运行的窗口在最前面时，Windows 会拦下 F1 这种不带 Ctrl、Alt、Win 的快捷键，按了没反应。打开后需要授权一次管理员权限，之后由一个小的后台助手代收快捷键，开机自启也不会再询问；猫猫藏藏本身仍以普通权限运行。用 Ctrl 或 Alt 组合键时不需要打开。</Help>
-                  </span>
-                  <input type="checkbox" role="switch" checked={prefs.adminHotkeys} disabled={prefs.adminBusy} onChange={(e) => prefs.setAdminHotkeys(e.target.checked)} />
-                </label>
-                {prefs.adminBusy && <small>{prefs.adminHotkeys ? "正在关闭…" : "请在弹出的窗口里允许…"}</small>}
-                {!prefs.adminBusy && prefs.adminMessage && <small className="warn">{prefs.adminMessage}</small>}
-              </div>
-            )}
-          </section>
-        )}
-
-        {snip.available && prefs.available && (
-          <section className="settings-sec">
-            <div className="sec-head">
-              <h3>
-                截图界面按键
-                <Help>按截图 / 录屏快捷键后，在截图界面里直接按这些键就能用对应的功能，不用点工具栏。点按键后按下一个字母或数字键，Esc 取消；和别的功能撞了会自动互换。</Help>
-              </h3>
-              <button className="btn small" disabled={prefs.snipKeys.every((k, i) => k === SNIP_KEY_DEFAULTS[i])} onClick={() => (prefs.setSnipKeys(SNIP_KEY_DEFAULTS), setSnipNote("已恢复默认按键"))}>
-                恢复默认
-              </button>
-            </div>
-            {snipNote && <p className="note">{snipNote}</p>}
-            <div className="sc-list single">
-              {SNIP_KEY_TITLES.map((title, i) => {
-                const custom = prefs.snipKeys[i] !== SNIP_KEY_DEFAULTS[i];
-                return (
-                  <div key={title} className="sc-row">
-                    <span>{title}</span>
-                    <button className={snipRec === i ? "kbd recording" : "kbd"} onClick={() => (setSnipNote(null), setSnipRec(snipRec === i ? null : i))} aria-label={`${title}：${snipKey(i)}，点击修改`}>
-                      {snipRec === i ? "按下一个字母或数字…" : snipKey(i)}
-                    </button>
-                    <button
-                      className="icon-btn"
-                      disabled={!custom}
-                      onClick={() => {
-                        const keys = [...prefs.snipKeys];
-                        const def = SNIP_KEY_DEFAULTS[i];
-                        const other = keys.indexOf(def);
-                        if (other >= 0 && other !== i) keys[other] = keys[i];
-                        keys[i] = def;
-                        prefs.setSnipKeys(keys);
-                        setSnipNote(other >= 0 && other !== i ? `「${SNIP_KEY_TITLES[other]}」改用 ${keyName(keys[other])}，把 ${keyName(def)} 让了出来` : null);
-                      }}
-                      aria-label={`恢复「${title}」的默认按键`}
-                      data-tip={`恢复默认（${keyName(SNIP_KEY_DEFAULTS[i])}）`}
-                    >
-                      <RotateCcw size={13} strokeWidth={2} />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
 
         {snip.available && prefs.available && (
           <section className="settings-sec">
@@ -434,29 +365,93 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
           <div className="sec-head">
             <h3>
               快捷键
-              <Help>点按键后按下新的组合键，Esc 取消；只在猫猫藏藏里生效。其他操作（撤销 Ctrl+Z、上一张 Ctrl+← 等）用常规按键，不用设置。</Help>
+              <Help>只有主要功能可以改。「功能按键」是按截图快捷键后在截图界面里直接按的键；其中识别文字、翻译、自动识别打码在猫猫藏藏里编辑图片时也能用，识别文字和翻译两处共用同一个键。点按键后按下新的键，Esc 取消。其他操作（涂抹 B、框选 R、橡皮擦 E、导出 Ctrl+S、复制 Ctrl+C、撤销 Ctrl+Z 等）用固定按键。</Help>
             </h3>
-            <button className="btn small" onClick={() => (shortcuts.resetAll(), setNote("已恢复默认快捷键"))}>
+            <button
+              className="btn small"
+              onClick={() => {
+                shortcuts.resetAll();
+                if (prefs.available) prefs.setSnipKeys(SNIP_KEY_DEFAULTS);
+                setSnipNote(null);
+                setNote("功能按键已恢复默认");
+              }}
+            >
               恢复默认
             </button>
           </div>
-          {note && <p className="note">{note}</p>}
-          <div className="sc-list single">
-            {EDITABLE.map((a) => (
-              <div key={a.id} className="sc-row">
-                <span>{a.title}</span>
-                <button
-                  className={recording === a.id ? "kbd recording" : "kbd"}
-                  onClick={() => setRecording(recording === a.id ? null : a.id)}
-                  aria-label={`${a.title}：${shortcuts.label(a.id)}，点击修改`}
-                >
-                  {recording === a.id ? "按下新的快捷键…" : shortcuts.label(a.id)}
-                </button>
-                <button className="icon-btn" disabled={!shortcuts.isCustom(a.id)} onClick={() => shortcuts.reset(a.id)} aria-label={`恢复「${a.title}」的默认快捷键`} data-tip="恢复默认">
-                  <RotateCcw size={13} strokeWidth={2} />
-                </button>
+          {snip.available && (
+            <>
+              <p className="sc-group">全局</p>
+              <div className="sc-card">
+                <SnipKey>
+                  截图 / 录屏
+                  <Help>{`在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 ${snipKey(0)} 识别文字、按 ${snipKey(1)} 把译文直接替换到截图里，按 ${snipKey(4)} 录屏，按 ${snipKey(5)} 送进这里精修（这些按键可以在下面「功能按键」里改）。`}</Help>
+                </SnipKey>
+                <SnipKey kind="select">
+                  划词翻译
+                  <Help>在网页、文档、聊天里选中文字后按下，鼠标旁边弹出译文。能选中的文字用它比截图翻译更准、更快。</Help>
+                </SnipKey>
+                {prefs.available && (
+                  <div className="switch-row stacked">
+                    <label className="switch-line">
+                      <span>
+                        在管理员窗口里也能用快捷键
+                        <Help>任务管理器这类以管理员身份运行的窗口在最前面时，Windows 会拦下 F1 这种不带 Ctrl、Alt、Win 的快捷键，按了没反应。打开后需要授权一次管理员权限，之后由一个小的后台助手代收快捷键，开机自启也不会再询问；猫猫藏藏本身仍以普通权限运行。用 Ctrl 或 Alt 组合键时不需要打开。</Help>
+                      </span>
+                      <input type="checkbox" role="switch" checked={prefs.adminHotkeys} disabled={prefs.adminBusy} onChange={(e) => prefs.setAdminHotkeys(e.target.checked)} />
+                    </label>
+                    {prefs.adminBusy && <small>{prefs.adminHotkeys ? "正在关闭…" : "请在弹出的窗口里允许…"}</small>}
+                    {!prefs.adminBusy && prefs.adminMessage && <small className="warn">{prefs.adminMessage}</small>}
+                  </div>
+                )}
               </div>
-            ))}
+            </>
+          )}
+          <p className="sc-group">功能按键</p>
+          {note && <p className="note">{note}</p>}
+          {snipNote && <p className="note">{snipNote}</p>}
+          <div className="sc-list single">
+            {snip.available && prefs.available && (
+              <>
+                {SNIP_KEY_TITLES.map((title, i) => {
+                  const custom = prefs.snipKeys[i] !== SNIP_KEY_DEFAULTS[i];
+                  return (
+                    <div key={title} className="sc-row">
+                      <span>{title}</span>
+                      <button className={snipRec === i ? "kbd recording" : "kbd"} onClick={() => (setSnipNote(null), setNote(null), setRecording(null), setSnipRec(snipRec === i ? null : i))} aria-label={`${title}：${snipKey(i)}，点击修改`}>
+                        {snipRec === i ? "按下一个字母或数字…" : snipKey(i)}
+                      </button>
+                      <button
+                        className="icon-btn"
+                        disabled={!custom}
+                        onClick={() => {
+                          const keys = [...prefs.snipKeys];
+                          const def = SNIP_KEY_DEFAULTS[i];
+                          const other = keys.indexOf(def);
+                          if (other >= 0 && other !== i) keys[other] = keys[i];
+                          keys[i] = def;
+                          prefs.setSnipKeys(keys);
+                          setSnipNote(other >= 0 && other !== i ? `「${SNIP_KEY_TITLES[other]}」改用 ${keyName(keys[other])}，把 ${keyName(def)} 让了出来` : null);
+                        }}
+                        aria-label={`恢复「${title}」的默认按键`}
+                        data-tip={`恢复默认（${keyName(SNIP_KEY_DEFAULTS[i])}）`}
+                      >
+                        <RotateCcw size={13} strokeWidth={2} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </>
+            )}
+            <div className="sc-row">
+              <span>{actionTitle("autoDetect")}</span>
+              <button className={recording === "autoDetect" ? "kbd recording" : "kbd"} onClick={() => (setNote(null), setSnipNote(null), setSnipRec(null), setRecording(recording === "autoDetect" ? null : "autoDetect"))} aria-label={`自动识别打码：${shortcuts.label("autoDetect")}，点击修改`}>
+                {recording === "autoDetect" ? "按下新的快捷键…" : shortcuts.label("autoDetect")}
+              </button>
+              <button className="icon-btn" disabled={!shortcuts.isCustom("autoDetect")} onClick={() => shortcuts.reset("autoDetect")} aria-label="恢复「自动识别打码」的默认快捷键" data-tip="恢复默认（A）">
+                <RotateCcw size={13} strokeWidth={2} />
+              </button>
+            </div>
           </div>
         </section>
       </Glass>
