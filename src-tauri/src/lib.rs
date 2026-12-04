@@ -1100,7 +1100,7 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
 /// `seconds` at `quality`, with the system sound when `sound`, into .tools\shots\r2, and says
 /// how it went: seconds, bytes, picture size and the CPU time the process used meanwhile.
 #[tauri::command]
-async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, resize: Option<bool>, inactive: Option<bool>) -> Result<serde_json::Value, String> {
+async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, resize: Option<bool>, inactive: Option<bool>, desktop: Option<bool>) -> Result<serde_json::Value, String> {
     if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
         return Err("只在测试时可用".into());
     }
@@ -1147,6 +1147,28 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
                 });
                 std::thread::sleep(std::time::Duration::from_millis(600));
             }
+            // "desktop": like the user clicking the desktop after using the window: the main
+            // window is brought to the front, then the desktop (another process) takes the focus.
+            let mut steps = Vec::new();
+            if desktop.unwrap_or(false) {
+                unsafe {
+                    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                    use windows::Win32::UI::WindowsAndMessaging::*;
+                    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                    let fg = GetForegroundWindow();
+                    let them = GetWindowThreadProcessId(fg, None);
+                    let me = GetCurrentThreadId();
+                    let _ = AttachThreadInput(me, them, true);
+                    let _ = SetForegroundWindow(h);
+                    let _ = AttachThreadInput(me, them, false);
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    steps.push(format!("front={}", GetForegroundWindow() == h));
+                    let shell = GetShellWindow();
+                    let _ = SetForegroundWindow(shell);
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                    steps.push(format!("desktop={}", GetForegroundWindow() == shell));
+                }
+            }
             let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize == hwnd };
             let before = cpu();
             let resize = resize.unwrap_or(false);
@@ -1174,13 +1196,13 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
             let done = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts)?;
             let used = cpu() - before;
             decoy.store(false, std::sync::atomic::Ordering::SeqCst);
-            Ok(serde_json::json!({ "active": active, "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
+            Ok(serde_json::json!({ "active": active, "steps": steps.join(" "), "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
         })
         .await;
     }
     #[allow(unreachable_code)]
     {
-        let _ = (app, quality, seconds, sound, resize, inactive);
+        let _ = (app, quality, seconds, sound, resize, inactive, desktop);
         Err("仅 Windows 版可用".into())
     }
 }
@@ -2408,10 +2430,16 @@ fn keep_frosted(w: &tauri::WebviewWindow) {
     if std::env::var_os("CATHIDE_TEST_NO_KEEP_FROST").is_some() {
         return;
     }
+    // SetWindowSubclass only works on the thread that owns the window (the event loop): a window
+    // rebuilt from the tray is set up from another thread, so this goes through the main thread.
     if let Ok(hwnd) = w.hwnd() {
-        unsafe {
-            let _ = SetWindowSubclass(HWND(hwnd.0), Some(proc), 0x4B46_524F, 0);
-        }
+        let hwnd = hwnd.0 as isize;
+        let _ = w.run_on_main_thread(move || unsafe {
+            let h = HWND(hwnd as *mut _);
+            let _ = SetWindowSubclass(h, Some(proc), 0x4B46_524F, 0);
+            // A window shown without ever being activated would stay in the inactive look.
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(h, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+        });
     }
 }
 

@@ -50,7 +50,7 @@ export type PrefName = "tray" | "autostart" | "autoUpdate";
 
 /** O T P L R E: 识别文字, 翻译, 贴图, 长截图, 录屏, 精修. */
 export const SNIP_KEY_DEFAULTS = [..."OTPLRE"].map((c) => c.charCodeAt(0));
-export const SNIP_KEY_TITLES = ["识别文字", "翻译（译文替换原文）", "贴图", "长截图", "录屏", "送进猫猫藏藏精修"];
+export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "送进猫猫藏藏精修"];
 
 export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
 
@@ -99,6 +99,7 @@ export function useAppPrefs(): AppPrefs {
   }, []);
   const setSnipKeys = useCallback((keys: number[]) => {
     setState((s) => (s ? { ...s, snipKeys: keys } : s));
+    window.dispatchEvent(new CustomEvent("cathide-snip-keys", { detail: keys }));
     void import("@tauri-apps/api/core").then(({ invoke }) => invoke<State>("set_snip_keys", { keys }).then(setState, () => undefined));
   }, []);
   const [recMessage, setRecMessage] = useState<string | null>(null);
