@@ -387,6 +387,8 @@ fn open_main(app: &AppHandle) {
 /// the window (and its WebView) is gone.
 fn watch_main(w: &tauri::WebviewWindow) {
     #[cfg(windows)]
+    keep_frosted(w);
+    #[cfg(windows)]
     {
         let low = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let win = w.clone();
@@ -1098,7 +1100,7 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
 /// `seconds` at `quality`, with the system sound when `sound`, into .tools\shots\r2, and says
 /// how it went: seconds, bytes, picture size and the CPU time the process used meanwhile.
 #[tauri::command]
-async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, resize: Option<bool>) -> Result<serde_json::Value, String> {
+async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, resize: Option<bool>, inactive: Option<bool>) -> Result<serde_json::Value, String> {
     if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
         return Err("只在测试时可用".into());
     }
@@ -1123,6 +1125,29 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
             }
+            // "inactive": a 1x1 window of ours, off screen, takes the foreground so the main
+            // window is really deactivated while it is recorded (the frosted look when unfocused).
+            let decoy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(inactive.unwrap_or(false)));
+            if decoy.load(std::sync::atomic::Ordering::SeqCst) {
+                let live = decoy.clone();
+                std::thread::spawn(move || unsafe {
+                    use windows::core::w;
+                    use windows::Win32::UI::WindowsAndMessaging::*;
+                    let Ok(d) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, -300, -300, 1, 1, None, None, None, None) else { return };
+                    let _ = SetForegroundWindow(d);
+                    let mut msg = MSG::default();
+                    while live.load(std::sync::atomic::Ordering::SeqCst) {
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let _ = DestroyWindow(d);
+                });
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize == hwnd };
             let before = cpu();
             let resize = resize.unwrap_or(false);
             std::thread::spawn(move || unsafe {
@@ -1148,13 +1173,14 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
             let opts = record::Options { quality, system_audio: sound, mic: false, countdown: 0, cursor: true };
             let done = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts)?;
             let used = cpu() - before;
-            Ok(serde_json::json!({ "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
+            decoy.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({ "active": active, "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
         })
         .await;
     }
     #[allow(unreachable_code)]
     {
-        let _ = (app, quality, seconds, sound, resize);
+        let _ = (app, quality, seconds, sound, resize, inactive);
         Err("仅 Windows 版可用".into())
     }
 }
@@ -1200,6 +1226,8 @@ fn long_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         .visible(false)
         .build()
         .ok()?;
+    #[cfg(windows)]
+    keep_frosted(&win);
     // Closed: the picture (often hundreds of MB) is not needed any more.
     win.on_window_event(|e| {
         if let tauri::WindowEvent::Destroyed = e {
@@ -2362,6 +2390,31 @@ fn open_link(url: String) -> Result<(), String> {
 /// The popup's window: no corners of Windows' own (its page draws a larger rounded pane) and no
 /// system border.
 #[cfg(windows)]
+/// Windows turns a window's Acrylic into a flat colour while another window has the focus. Our
+/// windows draw their own title bar, so the frame can always say "active" (WM_NCACTIVATE with
+/// TRUE): the frosted glass stays when the user clicks elsewhere.
+#[cfg(windows)]
+fn keep_frosted(w: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE;
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if msg == WM_NCACTIVATE {
+            return DefSubclassProc(hwnd, msg, WPARAM(1), lp);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+    // Test-only switch for comparing against the plain inactive look.
+    if std::env::var_os("CATHIDE_TEST_NO_KEEP_FROST").is_some() {
+        return;
+    }
+    if let Ok(hwnd) = w.hwnd() {
+        unsafe {
+            let _ = SetWindowSubclass(HWND(hwnd.0), Some(proc), 0x4B46_524F, 0);
+        }
+    }
+}
+
 fn square_frame(w: &tauri::WebviewWindow) {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
     if let Ok(hwnd) = w.hwnd() {

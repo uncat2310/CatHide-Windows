@@ -36,8 +36,8 @@
   --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(255, 255, 255, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.42), inset 0 0 22px rgba(255, 255, 255, 0.32);
   --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.1);
   /* Panels of text (dialogs, settings, welcome): frosted rather than clear, easy to read. */
-  --glass-frost-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.58) 100%);
-  --glass-frost-blur: blur(30px) saturate(1.5) brightness(1.03);
+  --glass-frost-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0.44) 100%);
+  --glass-frost-blur: blur(30px) saturate(1.8) brightness(1.04);
   --glass-shadow: 0 22px 56px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.07);
   --glass-shadow-sm: 0 10px 30px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.07);
   /* A layer of glass on glass (rows, choices), a raised glass button, a recessed well (inputs). */
@@ -81,8 +81,8 @@
     --glass-blur: blur(8px) saturate(1.4) brightness(0.9);
     --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
     --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.55);
-    --glass-frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.74) 0%, rgba(30, 30, 34, 0.8) 100%);
-    --glass-frost-blur: blur(30px) saturate(1.4) brightness(0.9);
+    --glass-frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.6) 0%, rgba(30, 30, 34, 0.68) 100%);
+    --glass-frost-blur: blur(30px) saturate(1.6) brightness(0.92);
     --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
     --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
     --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
@@ -124,8 +124,8 @@
   --glass-blur: blur(8px) saturate(1.4) brightness(0.9);
   --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
   --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.55);
-  --glass-frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.74) 0%, rgba(30, 30, 34, 0.8) 100%);
-  --glass-frost-blur: blur(30px) saturate(1.4) brightness(0.9);
+  --glass-frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.6) 0%, rgba(30, 30, 34, 0.68) 100%);
+  --glass-frost-blur: blur(30px) saturate(1.6) brightness(0.92);
   --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
   --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
   --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
@@ -703,8 +703,6 @@ button:disabled { cursor: default; }
 /* Stacked rows (switch + extra line): the column spans the full row, so every switch and button
    lines up on the same right edge whatever the text length. */
 .rec-pick { flex: none; width: 260px; }
-.rec-dir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rec-dir-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .switch-row.stacked { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 10px; }
 .switch-row > span, .switch-line > span:first-child { flex: 1; min-width: 0; }
 .switch-row input[role="switch"] { flex: none; margin: 0; }
@@ -865,6 +863,10 @@ button:disabled { cursor: default; }
 }
 .help-pop.below { transform: translate(-50%, 0); animation-name: tip-in; }
 .sc-list.single { grid-template-columns: 1fr; max-width: 460px; }
+/* In 设置: a list of keys is one card like the rows around it, a hairline between keys. */
+.dialog .sc-list.single { max-width: none; gap: 0; padding: 4px 12px; border-radius: 12px; background: var(--glass-layer); box-shadow: var(--glass-layer-rim); }
+.dialog .sc-list.single .sc-row { min-height: 40px; font-size: 13px; font-weight: 500; }
+.dialog .sc-list.single .sc-row + .sc-row { border-top: 1px solid var(--fg-08); }
 .settings-sec h3 .help-q { width: 14px; height: 14px; font-size: 9.5px; }
 
 /* Dialogs over the empty home screen (no picture for the WebGL glass to bend): a CSS glass pane
