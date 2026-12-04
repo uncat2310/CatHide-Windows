@@ -2386,9 +2386,6 @@ fn open_link(url: String) -> Result<(), String> {
     Err("这个平台暂不支持".into())
 }
 
-/// The popup's window: no corners of Windows' own (its page draws a larger rounded pane) and no
-/// system border.
-#[cfg(windows)]
 /// Windows turns a window's Acrylic into a flat colour while another window has the focus. Our
 /// windows draw their own title bar, so the frame can always say "active" (WM_NCACTIVATE with
 /// TRUE): the frosted glass stays when the user clicks elsewhere.
@@ -2414,12 +2411,71 @@ fn keep_frosted(w: &tauri::WebviewWindow) {
         let _ = w.run_on_main_thread(move || unsafe {
             let h = HWND(hwnd as *mut _);
             let _ = SetWindowSubclass(h, Some(proc), 0x4B46_524F, 0);
-            // A window shown without ever being activated would stay in the inactive look.
-            windows::Win32::UI::WindowsAndMessaging::SendMessageW(h, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+        });
+        // A window shown without ever being activated would stay in the inactive look.
+        mark_active(w);
+    }
+}
+
+/// The frame said "active" again, through our subclass (keep_frosted). Needed after anything that
+/// calls DefWindowProc with WM_NCACTIVATE directly: Tauri's set_theme does, to redraw the title
+/// bar, and leaves the frame inactive (flat Acrylic) when the window isn't the active one.
+#[cfg(windows)]
+fn mark_active(w: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
+    if let Ok(hwnd) = w.hwnd() {
+        let hwnd = hwnd.0 as isize;
+        let _ = w.run_on_main_thread(move || unsafe {
+            SendMessageW(HWND(hwnd as *mut _), WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
         });
     }
 }
 
+/// After the window's light / dark changed, DWM sometimes drops its Acrylic for a flat colour
+/// (even while the window is the active one) until the backdrop is set again: so it is, when the
+/// window has one, and the frame said "active" (see mark_active).
+#[cfg(windows)]
+fn refrost(w: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE};
+    if let Ok(hwnd) = w.hwnd() {
+        let hwnd = hwnd.0 as isize;
+        let _ = w.run_on_main_thread(move || unsafe {
+            let h = HWND(hwnd as *mut _);
+            let mut kind = 0i32;
+            let size = std::mem::size_of::<i32>() as u32;
+            // Fails where Windows has no backdrop types (before Windows 11 22H2): nothing to do.
+            if DwmGetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, &mut kind as *mut i32 as *mut _, size).is_ok() && kind == DWMSBT_TRANSIENTWINDOW.0 {
+                // Off and on again: setting the same kind alone doesn't always bring it back.
+                let none = DWMSBT_NONE.0;
+                let _ = DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, &none as *const i32 as *const _, size);
+                let _ = DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const i32 as *const _, size);
+            }
+        });
+        mark_active(w);
+    }
+}
+
+/// The window's own light / dark (Acrylic follows it), set from the page: then the frosted look
+/// put back (see mark_active).
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: Option<String>) {
+    let t = match theme.as_deref() {
+        Some("light") => Some(tauri::Theme::Light),
+        Some("dark") => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    let _ = window.set_theme(t);
+    #[cfg(windows)]
+    if window.label() != "popup" {
+        refrost(&window);
+    }
+}
+
+/// The popup's window: no corners of Windows' own (its page draws a larger rounded pane) and no
+/// system border.
+#[cfg(windows)]
 fn square_frame(w: &tauri::WebviewWindow) {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
     if let Ok(hwnd) = w.hwnd() {
@@ -2567,7 +2623,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
