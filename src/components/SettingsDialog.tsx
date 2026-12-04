@@ -16,6 +16,15 @@ const REC_QUALITY = ["小文件 · 每分钟约 8 MB", "标准 · 每分钟约 1
 const REC_SOUND = ["不录声音", "只录系统声音", "只录麦克风", "系统声音和麦克风"];
 const REC_COUNTDOWN: [number, string][] = [[0, "不倒计时"], [3, "3 秒"], [5, "5 秒"], [10, "10 秒"]];
 const REC_CURSOR = ["显示鼠标指针", "显示指针和点击效果", "不显示鼠标指针"];
+/** A long folder path as its drive and last two folders ("C:\…\Videos\猫猫藏藏"): the end is what tells folders apart. */
+/** What the 保存位置 drop-down offers (it shows the folder itself). */
+const REC_DIR_OPEN = "在资源管理器里打开";
+const REC_DIR_CHANGE = "更改位置…";
+const REC_DIR_RESET = "恢复默认（视频\\猫猫藏藏）";
+function shortPath(p: string) {
+  const parts = p.split("\\").filter(Boolean);
+  return p.length <= 26 || parts.length <= 3 ? p : `${parts[0]}\\…\\${parts.slice(-2).join("\\")}`;
+}
 
 interface Props {
   shortcuts: ShortcutStore;
@@ -278,22 +287,15 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             <div className="switch-row">
               <span>
                 保存位置
-                <small className="rec-dir" title={prefs.recDir}>
-                  {prefs.recDir}
-                </small>
+                <Help>录好的视频存在这个文件夹。点开可以在资源管理器里打开它，或换到别的文件夹、别的盘；托盘图标的右键菜单里也能直接「打开录屏文件夹」。</Help>
               </span>
-              <span className="rec-dir-actions">
-                {prefs.recDirCustom && (
-                  <button className="icon-btn" onClick={prefs.resetRecordDir} aria-label="恢复默认保存位置" data-tip="恢复默认（视频\猫猫藏藏）">
-                    <RotateCcw size={14} strokeWidth={2} />
-                  </button>
-                )}
-                <button className="btn small" onClick={prefs.openRecordDir}>
-                  打开
-                </button>
-                <button className="btn small" onClick={prefs.pickRecordDir}>
-                  更改…
-                </button>
+              <span className="rec-pick">
+                <Combo
+                  ariaLabel={`录屏保存位置：${prefs.recDir}`}
+                  value={shortPath(prefs.recDir)}
+                  options={prefs.recDirCustom ? [REC_DIR_OPEN, REC_DIR_CHANGE, REC_DIR_RESET] : [REC_DIR_OPEN, REC_DIR_CHANGE]}
+                  onChange={(v) => (v === REC_DIR_OPEN ? prefs.openRecordDir() : v === REC_DIR_CHANGE ? prefs.pickRecordDir() : v === REC_DIR_RESET && prefs.resetRecordDir())}
+                />
               </span>
             </div>
             {prefs.recMessage && <small className="warn">{prefs.recMessage}</small>}
