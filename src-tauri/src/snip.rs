@@ -1086,7 +1086,7 @@ fn fits_for(dc: HDC, face: &str, blocks: &[crate::inplace::Block], translated: &
 /// translating, laying out and painting with GDI), as a PNG. Nothing is shown.
 pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Result<Vec<u8>, String> {
     let mut bgra = rgba.to_vec();
-    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+    crate::swap_rb(&mut bgra);
     let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
     let paras = crate::translate::paragraphs_of(&lines);
     if paras.is_empty() {
@@ -1914,7 +1914,7 @@ impl Overlay {
                 }
             };
             let mut bgra = shot.rgba;
-            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            crate::swap_rb(&mut bgra);
             if translate {
                 let progress = |original: &str, so_far: Option<&str>| post(TransMsg::Streaming(original.to_string(), so_far.unwrap_or("").to_string()));
                 if let Some(r) = crate::translate::read_and_translate(&bgra, shot.width, shot.height, &progress) {
@@ -1982,7 +1982,7 @@ impl Overlay {
             };
             let (w, h) = (shot.width, shot.height);
             let mut bgra = shot.rgba.clone();
-            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            crate::swap_rb(&mut bgra);
             let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
             let paras = crate::translate::paragraphs_of(&lines);
             if paras.is_empty() {
