@@ -140,6 +140,29 @@ fn header_u32(request: &Request<'_>, name: &str) -> Result<u32, String> {
     request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| format!("缺少 {name}"))
 }
 
+/// The picture a command was sent: an RGBA body with its size in x-width / x-height, checked.
+fn rgba_of<'a>(request: &'a Request<'_>) -> Result<(&'a Vec<u8>, u32, u32), String> {
+    let (w, h) = (header_u32(request, "x-width")?, header_u32(request, "x-height")?);
+    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片尺寸和数据不符".into());
+    }
+    Ok((rgba, w, h))
+}
+
+/// RGBA pixels to BGRA in place (Windows bitmaps, OCR and detection read BGRA).
+pub(crate) fn swap_rb(px: &mut [u8]) {
+    px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+}
+
+/// Commands only test instances (started with CATHIDE_TEST_NO_KEY) may use.
+fn test_only() -> Result<(), String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
+        return Err("只在测试时可用".into());
+    }
+    Ok(())
+}
+
 /// Writes one of the app's small settings files, only when its content changed (no needless
 /// disk writes at every start or screenshot).
 fn save_data(file: Option<PathBuf>, bytes: &[u8]) {
@@ -157,16 +180,9 @@ fn save_data(file: Option<PathBuf>, bytes: &[u8]) {
 /// body (RGBA, top row first) with `x-width` / `x-height` headers; nothing leaves this computer.
 #[tauri::command]
 async fn detect_image(app: AppHandle, request: Request<'_>) -> Result<detect::Detection, String> {
-    let dim = |name: &str| header_u32(&request, name);
-    let (w, h) = (dim("x-width")?, dim("x-height")?);
-    let InvokeBody::Raw(rgba) = request.body() else {
-        return Err("图片数据格式不对".into());
-    };
-    if rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err("图片尺寸和数据不符".into());
-    }
+    let (rgba, w, h) = rgba_of(&request)?;
     let mut bgra = rgba.clone();
-    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+    swap_rb(&mut bgra);
     let enhanced = request.headers().get("x-enhanced").is_some_and(|v| v == "1").then(|| addon_dir(&app)).flatten();
     tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h, enhanced.as_deref())).await.map_err(|e| e.to_string())
 }
@@ -580,7 +596,7 @@ fn tray_menu(app: &AppHandle) {
             TRAY_OPEN => open_main(&handle),
             TRAY_SHOT => snip::trigger(),
             TRAY_RECORDS => {
-                let _ = open_record_dir(handle.clone());
+                let _ = open_record_dir(handle);
             }
             TRAY_QUIT => request_quit(&handle),
             TRAY_SETTINGS => {
@@ -793,18 +809,11 @@ async fn translate_test() -> Result<String, String> {
 #[tauri::command]
 async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> Result<serde_json::Value, String> {
     let only_text = request.headers().get("x-only-text").is_some_and(|v| v == "1");
-    let dim = |name: &str| header_u32(&request, name);
-    let (w, h) = (dim("x-width")?, dim("x-height")?);
-    let InvokeBody::Raw(rgba) = request.body() else {
-        return Err("图片数据格式不对".into());
-    };
-    if rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err("图片尺寸和数据不符".into());
-    }
+    let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
         let mut bgra = rgba.clone();
-        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        swap_rb(&mut bgra);
         let r = on_own_thread(move || {
             if !only_text {
                 // AI 识别 with one model: read and translated in one request, the text showing as it is read.
@@ -837,23 +846,17 @@ async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> 
 #[tauri::command]
 async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -> Result<serde_json::Value, String> {
     let dim = |name: &str| header_u32(&request, name);
-    let (w, h) = (dim("x-width")?, dim("x-height")?);
     // Echoed in the events, so the page can tell this job's from an earlier one still running.
     let job = dim("x-job").unwrap_or(0);
     // The language picked on the result ("" = Chinese, the default).
     let target: String = request.headers().get("x-target").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let InvokeBody::Raw(rgba) = request.body() else {
-        return Err("图片数据格式不对".into());
-    };
-    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err("图片尺寸和数据不符".into());
-    }
+    let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
         let rgba = rgba.clone();
         on_own_thread(move || {
             let mut bgra = rgba.clone();
-            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            swap_rb(&mut bgra);
             let lines = detect::read_lines(&bgra, w, h, translate::addon().as_deref());
             let paras = translate::paragraphs_of(&lines);
             if paras.is_empty() {
@@ -1101,9 +1104,7 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
 /// how it went: seconds, bytes, picture size and the CPU time the process used meanwhile.
 #[tauri::command]
 async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, resize: Option<bool>, inactive: Option<bool>, desktop: Option<bool>) -> Result<serde_json::Value, String> {
-    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
-        return Err("只在测试时可用".into());
-    }
+    test_only()?;
     #[cfg(windows)]
     {
         let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).ok_or("没有主窗口")?;
@@ -1331,18 +1332,11 @@ fn long_image() -> Result<Response, String> {
 /// picture from the page, without scrolling anything on the screen.
 #[tauri::command]
 fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
-        return Err("只在测试时可用".into());
-    }
-    let dim = |name: &str| header_u32(&request, name);
-    let (w, h) = (dim("x-width")?, dim("x-height")?);
-    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
-    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err("图片尺寸和数据不符".into());
-    }
+    test_only()?;
+    let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
-        let (app, rgba) = (app.clone(), rgba.clone());
+        let rgba = rgba.clone();
         std::thread::spawn(move || show_long(&app, rgba, w, h));
     }
     #[cfg(not(windows))]
@@ -1378,8 +1372,7 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: Strin
             let _ = window.close();
         }
         "save" => {
-            let app2 = app.clone();
-            std::thread::spawn(move || save_shot(&app2, &rgba, w, h));
+            std::thread::spawn(move || save_shot(&app, &rgba, w, h));
         }
         _ => {
             let png = match whole {
@@ -2019,7 +2012,7 @@ fn ocr_popup(app: &AppHandle, shot: snip::Shot) {
     let app = app.clone();
     std::thread::spawn(move || {
         let mut bgra = shot.rgba;
-        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        swap_rb(&mut bgra);
         let codes = detect::code_texts(&bgra, shot.width, shot.height);
         let show = match translate::read_picture(&bgra, shot.width, shot.height) {
             Ok((text, provider)) => PopupShow { mode: "ocr", text: text.trim().to_string(), provider, codes, busy: false },
@@ -2279,12 +2272,7 @@ fn popup_glass_refresh() {
 /// the pointer, shrunk to fit the screen when it is larger.
 #[tauri::command]
 fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    let dim = |name: &str| header_u32(&request, name);
-    let (w, h) = (dim("x-width")?, dim("x-height")?);
-    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
-    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err("图片尺寸和数据不符".into());
-    }
+    let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::POINT;
@@ -2293,14 +2281,13 @@ fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
         unsafe {
             let _ = GetCursorPos(&mut at);
         }
-        let save_app = app.clone();
         pin::show(
             rgba.clone(),
             w,
             h,
             (at.x - (w as i32).min(600) / 2, at.y - (h as i32).min(400) / 2),
             std::sync::Arc::new(|rgba: &[u8], w: u32, h: u32| drop(clipboard_image(w, h, rgba))),
-            std::sync::Arc::new(move |rgba: &[u8], w: u32, h: u32| save_shot(&save_app, rgba, w, h)),
+            std::sync::Arc::new(move |rgba: &[u8], w: u32, h: u32| save_shot(&app, rgba, w, h)),
         );
         Ok(())
     }
@@ -2315,9 +2302,7 @@ fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
 /// rectangle by itself, saves its toolbar strip and closes; or shows the long-capture bar alone.
 #[tauri::command]
 fn native_glass_test(what: String) -> Result<(), String> {
-    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
-        return Err("只在测试时可用".into());
-    }
+    test_only()?;
     #[cfg(windows)]
     {
         if what == "snip" {
@@ -2348,14 +2333,8 @@ fn native_glass_test(what: String) -> Result<(), String> {
 /// x-height) as the screenshot overlay draws it, returned as a PNG; nothing is shown.
 #[tauri::command]
 async fn inplace_preview_test(request: Request<'_>) -> Result<Response, String> {
-    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
-        return Err("只在测试时可用".into());
-    }
-    let (w, h) = (header_u32(&request, "x-width")?, header_u32(&request, "x-height")?);
-    let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
-    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err("图片尺寸和数据不符".into());
-    }
+    test_only()?;
+    let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
         let rgba = rgba.clone();
@@ -2369,9 +2348,7 @@ async fn inplace_preview_test(request: Request<'_>) -> Result<Response, String> 
 /// would show it (without reading anything from other programs).
 #[tauri::command]
 fn popup_test_show(app: AppHandle, text: String) -> Result<(), String> {
-    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
-        return Err("只在测试时可用".into());
-    }
+    test_only()?;
     #[cfg(windows)]
     std::thread::spawn(move || show_popup(&app, PopupShow { mode: "translate", text, ..Default::default() }, true));
     #[cfg(not(windows))]

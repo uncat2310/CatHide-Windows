@@ -931,7 +931,7 @@ fn client() -> Result<windows::Web::Http::HttpClient, windows::core::Error> {
 /// Waits for a WinRT operation, giving up after `timeout` (HttpClient has no timeout of its own).
 fn wait<T: windows::core::RuntimeType + 'static, P: windows::core::RuntimeType + 'static>(op: &windows_future::IAsyncOperationWithProgress<T, P>, timeout: Duration) -> Result<T, Failure> {
     use windows_future::AsyncStatus;
-    let net = |e: windows::core::Error| Failure::Net(e.message().to_string());
+    let net = |e: windows::core::Error| Failure::Net(e.message());
     let start = Instant::now();
     loop {
         match op.Status().map_err(net)? {
@@ -954,7 +954,7 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
     use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
     use windows::Web::Http::Headers::HttpCredentialsHeaderValue;
     use windows::Web::Http::{HttpCompletionOption, HttpMethod, HttpRequestMessage, HttpStringContent};
-    let net = |e: windows::core::Error| Failure::Net(e.message().to_string());
+    let net = |e: windows::core::Error| Failure::Net(e.message());
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
