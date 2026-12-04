@@ -702,6 +702,9 @@ button:disabled { cursor: default; }
 /* 增强识别 row: switch line, then download progress or the installed add-on */
 /* Stacked rows (switch + extra line): the column spans the full row, so every switch and button
    lines up on the same right edge whatever the text length. */
+.rec-pick { flex: none; width: 260px; }
+.rec-dir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rec-dir-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .switch-row.stacked { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 10px; }
 .switch-row > span, .switch-line > span:first-child { flex: 1; min-width: 0; }
 .switch-row input[role="switch"] { flex: none; margin: 0; }

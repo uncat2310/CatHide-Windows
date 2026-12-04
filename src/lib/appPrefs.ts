@@ -18,6 +18,24 @@ export interface AppPrefs {
   /** Why turning it on did not work. */
   adminMessage: string | null;
   setAdminHotkeys: (on: boolean) => void;
+  /** 录屏画质: 0 小文件, 1 标准, 2 清晰, 3 2K 60, 4 2K 120. */
+  recQuality: number;
+  /** 录屏声音: what the speakers play, the microphone (either, both or none). */
+  recSystem: boolean;
+  recMic: boolean;
+  /** 倒计时 before recording, in seconds (0 = none). */
+  recCountdown: number;
+  /** The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none. */
+  recCursor: number;
+  setRecord: (change: Partial<RecordPrefs>) => void;
+  /** Where recordings are saved, and whether the user chose it. */
+  recDir: string;
+  recDirCustom: boolean;
+  pickRecordDir: () => void;
+  resetRecordDir: () => void;
+  openRecordDir: () => void;
+  /** Why the folder could not be opened. */
+  recMessage: string | null;
   /** This build's version. */
   version: string;
   /** Last failure, e.g. the registry refused the autostart entry. */
@@ -27,7 +45,9 @@ export interface AppPrefs {
 
 export type PrefName = "tray" | "autostart" | "autoUpdate";
 
-type State = Omit<AppPrefs, "available" | "message" | "set" | "adminBusy" | "adminMessage" | "setAdminHotkeys">;
+export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
+
+type State = Omit<AppPrefs, "available" | "message" | "set" | "adminBusy" | "adminMessage" | "setAdminHotkeys" | "setRecord" | "pickRecordDir" | "resetRecordDir" | "openRecordDir" | "recMessage">;
 
 export function useAppPrefs(): AppPrefs {
   const [state, setState] = useState<State | null>(null);
@@ -60,8 +80,40 @@ export function useAppPrefs(): AppPrefs {
         .finally(() => setAdminBusy(false)),
     );
   }, []);
+  const setRecord = useCallback((change: Partial<RecordPrefs>) => {
+    setState((s) => {
+      if (!s) return s;
+      const n = { ...s, ...change };
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke<State>("set_record_prefs", { quality: n.recQuality, system: n.recSystem, mic: n.recMic, countdown: n.recCountdown, cursor: n.recCursor }).then(setState, () => undefined),
+      );
+      return n;
+    });
+  }, []);
+  const [recMessage, setRecMessage] = useState<string | null>(null);
+  const recDirCall = useCallback((cmd: string) => {
+    setRecMessage(null);
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<State | null>(cmd).then(
+        (s) => s && setState(s),
+        (e) => setRecMessage(String(e)),
+      ),
+    );
+  }, []);
   return {
     available: !!state,
+    recDir: state?.recDir ?? "",
+    recDirCustom: state?.recDirCustom ?? false,
+    recMessage,
+    pickRecordDir: () => recDirCall("pick_record_dir"),
+    resetRecordDir: () => recDirCall("reset_record_dir"),
+    openRecordDir: () => recDirCall("open_record_dir"),
+    recQuality: state?.recQuality ?? 1,
+    recSystem: state?.recSystem ?? true,
+    recMic: state?.recMic ?? false,
+    recCountdown: state?.recCountdown ?? 0,
+    recCursor: state?.recCursor ?? 0,
+    setRecord,
     adminHotkeys: state?.adminHotkeys ?? false,
     adminBusy,
     adminMessage,

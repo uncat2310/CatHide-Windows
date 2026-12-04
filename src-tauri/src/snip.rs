@@ -31,6 +31,8 @@ pub enum Action {
     Pin,
     /// 长截图: the selected area scrolled and stitched (the shot is just its first screen).
     Long,
+    /// 录屏: the selected area recorded to a video (only `origin` and the size matter).
+    Record,
 }
 
 /// A mark handed to the editor, in the captured image's pixels (top-left origin), so it stays
@@ -53,6 +55,9 @@ pub struct Shot {
     pub marks: Vec<PixelMark>,
     /// Where its top-left corner was on the screen (virtual-screen pixels).
     pub origin: (i32, i32),
+    /// 录屏 only: the window picked with a click (the selection is exactly that window), so only
+    /// that window is recorded, wherever it moves and whatever covers it.
+    pub window: Option<isize>,
 }
 
 const WM_APP_SNIP: u32 = WM_APP + 1;
@@ -788,11 +793,12 @@ enum Item {
     Translate,
     Pin,
     Long,
+    Record,
 }
 
-/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 贴图 长截图 保存 精修 | ✕ ✓ — None is a separator.
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
-const SLOTS: [Option<(Item, u16, &str)>; 16] = [
+const SLOTS: [Option<(Item, u16, &str)>; 17] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头：拖动画出，或点两下定起点和终点后右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊")),
@@ -804,6 +810,7 @@ const SLOTS: [Option<(Item, u16, &str)>; 16] = [
     Some((Item::Translate, 0xF2B7, "翻译 (T)：译文直接替换原文")),
     Some((Item::Pin, 0xE718, "贴图 (P)：钉在屏幕上")),
     Some((Item::Long, 0xEC8F, "长截图 (L)：自动往下滚动拼接")),
+    Some((Item::Record, 0xE714, "录屏 (R)：录下这块区域，点「完成」结束")),
     Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
     Some((Item::Edit, 0xE9E9, "精修 (E)：送进猫猫藏藏继续打码")),
     None,
@@ -1096,6 +1103,8 @@ struct Overlay {
     /// Window frames (top first) then monitors, in overlay coordinates: click-to-pick targets.
     targets: Vec<RECT>,
     monitors: Vec<RECT>,
+    /// The windows among the targets (overlay coordinates, top first), for 录屏 of one window.
+    windows: Vec<(RECT, isize)>,
     scale: f32,
     font: HFONT,
     icons: HFONT,
@@ -1198,8 +1207,8 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         return None;
     }
     // Window bounds are read first, before our own overlay exists; then the desktop is frozen.
-    let mut targets = Vec::new();
-    let _ = EnumWindows(Some(collect_window), LPARAM(&mut targets as *mut Vec<RECT> as isize));
+    let mut targets: Vec<(RECT, isize)> = Vec::new();
+    let _ = EnumWindows(Some(collect_window), LPARAM(&mut targets as *mut Vec<(RECT, isize)> as isize));
     let mut monitors = Vec::new();
     let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut monitors as *mut Vec<RECT> as isize));
     let src = Surface::new(w, h)?;
@@ -1214,8 +1223,11 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
 
     let shift = |r: RECT| clip(RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y }, w, h);
     let monitors: Vec<RECT> = monitors.into_iter().map(shift).collect();
-    let mut all: Vec<RECT> = targets.into_iter().map(shift).filter(|r| r.right - r.left > 8 && r.bottom - r.top > 8).collect();
+    let windows: Vec<(RECT, isize)> = targets.into_iter().map(|(r, h)| (shift(r), h)).filter(|(r, _)| r.right - r.left > 8 && r.bottom - r.top > 8).collect();
+    let mut all: Vec<RECT> = windows.iter().map(|(r, _)| *r).collect();
     all.extend(monitors.iter().copied());
+    // The desktop (Program Manager) is a "window" too, but recording it means the whole screen.
+    let windows: Vec<(RECT, isize)> = windows.into_iter().filter(|(_, h)| !is_desktop(HWND(*h as *mut _))).collect();
 
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
@@ -1238,6 +1250,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             blur: None,
             targets: all,
             monitors,
+            windows,
             scale,
             font,
             icons,
@@ -1368,8 +1381,16 @@ unsafe fn icon_font(scale: f32) -> HFONT {
     }
 }
 
+/// The desktop behind all windows (Progman / WorkerW).
+unsafe fn is_desktop(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let n = GetClassNameW(hwnd, &mut class) as usize;
+    let name = String::from_utf16_lossy(&class[..n.min(32)]);
+    name == "Progman" || name == "WorkerW"
+}
+
 unsafe extern "system" fn collect_window(hwnd: HWND, lp: LPARAM) -> BOOL {
-    let out = &mut *(lp.0 as *mut Vec<RECT>);
+    let out = &mut *(lp.0 as *mut Vec<(RECT, isize)>);
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return true.into();
     }
@@ -1385,7 +1406,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lp: LPARAM) -> BOOL {
         let _ = GetWindowRect(hwnd, &mut r);
     }
     if r.right > r.left && r.bottom > r.top {
-        out.push(r);
+        out.push((r, hwnd.0 as isize));
     }
     true.into()
 }
@@ -1551,7 +1572,7 @@ impl Overlay {
             self.ensure_blur();
         }
         let Some(out) = Surface::new(w, h) else {
-            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), origin: (0, 0) };
+            return Shot { width: 0, height: 0, rgba: Vec::new(), marks: Vec::new(), origin: (0, 0), window: None };
         };
         let _ = BitBlt(out.dc, 0, 0, w, h, Some(self.src.dc), r.left, r.top, SRCCOPY);
         let here = self.inplace.as_ref().is_some_and(|ip| ip.sel == r);
@@ -1584,7 +1605,8 @@ impl Overlay {
         } else {
             Vec::new()
         };
-        Shot { width: w as u32, height: h as u32, rgba, marks, origin: (self.origin.x + r.left, self.origin.y + r.top) }
+        let window = if action == Action::Record { self.windows.iter().find(|(wr, _)| *wr == r).map(|(_, h)| *h) } else { None };
+        Shot { width: w as u32, height: h as u32, rgba, marks, origin: (self.origin.x + r.left, self.origin.y + r.top), window }
     }
 
     // ----- layout and painting
@@ -1674,7 +1696,7 @@ impl Overlay {
         });
 
         // Tooltip box under the hovered button (above it near the screen's bottom).
-        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| (i, s.2))).zip(self.toolbar_rect).map(|((i, text), bar)| {
+        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| (i, if s.0 == Item::Record && crate::record::active() { "结束录屏 (R)" } else { s.2 }))).zip(self.toolbar_rect).map(|((i, text), bar)| {
             let size = self.text_size(dc, self.font, text);
             let (tw, th) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
             let slot = self.toolbar.iter().find(|t| t.2 == i).map(|t| t.0).unwrap_or(bar);
@@ -1779,7 +1801,7 @@ impl Overlay {
                     rgb(255, 255, 255)
                 } else if item == Item::Copy {
                     if d { rgb(69, 214, 120) } else { rgb(22, 150, 72) }
-                } else if item == Item::Tool(Tool::Pen) {
+                } else if item == Item::Tool(Tool::Pen) || (item == Item::Record && crate::record::active()) {
                     if d { rgb(255, 108, 100) } else { rgb(222, 60, 52) }
                 } else if d {
                     rgb(232, 232, 232)
@@ -1788,7 +1810,9 @@ impl Overlay {
                 };
                 SetTextColor(dc, color);
                 let mut rc = r;
-                DrawTextW(dc, &mut [slot.1], &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                // While recording, 录屏 is a red stop square that ends it.
+                let glyph = if item == Item::Record && crate::record::active() { 0xE71A } else { slot.1 };
+                DrawTextW(dc, &mut [glyph], &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             SelectObject(dc, old);
         }
@@ -1817,6 +1841,11 @@ impl Overlay {
             Item::Translate => self.start_inplace(),
             Item::Pin => self.perform(Action::Pin),
             Item::Long => self.perform(Action::Long),
+            Item::Record if crate::record::active() => {
+                crate::record::stop();
+                self.finish(None);
+            }
+            Item::Record => self.perform(Action::Record),
         }
     }
 
@@ -2697,6 +2726,18 @@ impl Overlay {
             _ => {}
         }
         let letter = (vk as u8).to_ascii_lowercase() as char;
+        // While recording (the overlay opened to show a screenshot in the video), R ends it.
+        if !ctrl && letter == 'r' && crate::record::active() {
+            crate::record::stop();
+            self.finish(None);
+            return;
+        }
+        // 录屏 with nothing selected: the whole screen under the mouse.
+        if !ctrl && letter == 'r' && self.sel.is_none() {
+            self.sel = Some(self.monitor_of(self.mouse));
+            self.finish(Some(Action::Record));
+            return;
+        }
         if ctrl {
             match letter {
                 'c' => self.perform(Action::Copy),
@@ -2711,6 +2752,7 @@ impl Overlay {
                 't' => self.start_inplace(),
                 'p' => self.perform(Action::Pin),
                 'l' => self.perform(Action::Long),
+                'r' => self.perform(Action::Record),
                 _ => {}
             }
         }
