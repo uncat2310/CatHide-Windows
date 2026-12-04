@@ -1,0 +1,1430 @@
+//! 录屏: the selected area recorded to an MP4 small enough to send in a chat. Only parts of
+//! Windows are used, so nothing is added to the download:
+//! - Windows.Graphics.Capture hands over the screen as GPU textures (our own bar and frame are
+//!   left out with WDA_EXCLUDEFROMCAPTURE);
+//! - the D3D11 video processor crops, scales and converts each frame to NV12 on the GPU;
+//! - Media Foundation's sink writer encodes H.264 (the graphics card's encoder when it has one)
+//!   and AAC into the MP4;
+//! - WASAPI records what the speakers play (loopback) and / or the microphone; both are mixed.
+//!
+//! Frames are written at a fixed rate (the last picture again when nothing changed: almost free
+//! for the encoder), so every player handles the file; a still screen costs next to nothing.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Foundation::TimeSpan;
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS};
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::GdiPlus as gp;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentThreadId, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// 画质 (index = the setting) and 声音.
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub quality: u8,
+    pub system_audio: bool,
+    pub mic: bool,
+    /// 倒计时: seconds before the recording starts (0 = at once).
+    pub countdown: u32,
+    /// The mouse pointer in the video.
+    pub cursor: bool,
+}
+
+pub enum Source {
+    /// Virtual-screen pixels; recorded on the monitor holding most of it.
+    Area(RECT),
+    /// One window, wherever it goes and whatever covers it; the recording ends when it is
+    /// closed. A resized window is fitted into the first size (black bars).
+    Window(HWND),
+}
+
+pub struct Finished {
+    pub path: PathBuf,
+    pub seconds: f64,
+    pub bytes: u64,
+    pub size: (u32, u32),
+    pub fps: u32,
+    /// Sound that was asked for but could not be recorded ("麦克风" when Windows' privacy
+    /// settings keep desktop apps from it, for instance).
+    pub missing: Option<&'static str>,
+}
+
+/// The largest picture (long side × short side), frames per second and the bitrate at that size;
+/// smaller areas get a smaller share of it.
+struct Preset {
+    long: u32,
+    short: u32,
+    fps: u32,
+    bps: u32,
+}
+
+/// 小文件, 标准, 清晰, 2K 60 帧, 2K 120 帧: about 8, 19, 38, 60 and 90 MB a minute at full
+/// size. The frame rate never goes above the screen's refresh rate.
+const PRESETS: [Preset; 5] = [
+    Preset { long: 1280, short: 720, fps: 30, bps: 1_000_000 },
+    Preset { long: 1920, short: 1080, fps: 30, bps: 2_500_000 },
+    Preset { long: 1920, short: 1080, fps: 60, bps: 5_000_000 },
+    Preset { long: 2560, short: 1440, fps: 60, bps: 8_000_000 },
+    Preset { long: 2560, short: 1440, fps: 120, bps: 12_000_000 },
+];
+
+/// The monitor's refresh rate in Hz (None when Windows doesn't say).
+unsafe fn refresh_rate(monitor: HMONITOR) -> Option<u32> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+        return None;
+    }
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if !EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+        return None;
+    }
+    Some(mode.dmDisplayFrequency).filter(|&hz| hz >= 24)
+}
+
+/// Sound in the file: 48 kHz stereo, AAC at 128 kbit/s.
+const RATE: u32 = 48_000;
+/// The sound written trails the clock by this much, so late packets still land in place.
+const LAG: f64 = 0.15;
+/// Pictures kept for the encoder, which may still be reading earlier ones.
+const RING: usize = 8;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Recorded time so far (pauses left out), for the bar.
+static ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
+/// Seconds left before the recording starts (倒计时), for the bar; 0 once it runs.
+static COUNTDOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Ends the recording; the file is finished by `record`.
+pub fn stop() {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn toggle_pause() {
+    PAUSED.fetch_xor(true, Ordering::Relaxed);
+}
+
+/// The output picture: the area scaled down to fit the preset, even sides (NV12 needs them).
+fn fit(w: u32, h: u32, p: &Preset) -> (u32, u32) {
+    let (long, short) = (w.max(h) as f64, w.min(h) as f64);
+    let k = (p.long as f64 / long).min(p.short as f64 / short).min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(16);
+    (even(w as f64 * k), even(h as f64 * k))
+}
+
+/// The preset's bitrate for a smaller picture: in proportion to its pixels, but at least 30%
+/// (small pictures need relatively more).
+fn bitrate(w: u32, h: u32, p: &Preset) -> u32 {
+    let share = (w as f64 * h as f64) / (p.long as f64 * p.short as f64);
+    (p.bps as f64 * share.clamp(0.3, 1.0)) as u32
+}
+
+/// Records until `stop` (blocking) and finishes the file. On failure the file is removed.
+pub fn record(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
+    if ACTIVE.swap(true, Ordering::Relaxed) {
+        return Err("已经在录屏了".into());
+    }
+    STOP.store(false, Ordering::Relaxed);
+    PAUSED.store(false, Ordering::Relaxed);
+    ELAPSED_MS.store(0, Ordering::Relaxed);
+    // 倒计时: 完成 on the bar (取消 then) or R in the overlay calls it off.
+    for left in (1..=opts.countdown).rev() {
+        COUNTDOWN.store(left, Ordering::Relaxed);
+        for _ in 0..20 {
+            if STOP.load(Ordering::Relaxed) {
+                COUNTDOWN.store(0, Ordering::Relaxed);
+                ACTIVE.store(false, Ordering::Relaxed);
+                return Err("已取消录屏".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    COUNTDOWN.store(0, Ordering::Relaxed);
+    let result = unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+            Ok(()) => {
+                let r = capture(source, path, opts);
+                let _ = MFShutdown();
+                r
+            }
+            Err(_) => Err("这台电脑缺少 Windows 的媒体功能，没法录屏（N 版 Windows 需要先安装「媒体功能包」）。".into()),
+        }
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    ACTIVE.store(false, Ordering::Relaxed);
+    result
+}
+
+fn fail(what: &'static str) -> impl Fn(windows::core::Error) -> String {
+    move |e| format!("录屏失败：{what}（{:#010X}）", e.code().0)
+}
+
+/// A D3D11 device that can run the video processor, on the graphics card showing `monitor`
+/// when it can (the picture then never crosses cards).
+unsafe fn device_for(monitor: Option<HMONITOR>) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
+    while let Ok(a) = factory.EnumAdapters1(adapters.len() as u32) {
+        adapters.push(a);
+    }
+    let shows = |a: &IDXGIAdapter1| {
+        let mut i = 0;
+        while let Ok(o) = a.EnumOutputs(i) {
+            if o.GetDesc().is_ok_and(|d| Some(d.Monitor) == monitor) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    };
+    adapters.sort_by_key(|a| !shows(a));
+    for a in adapters {
+        let (mut device, mut context) = (None, None);
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        if D3D11CreateDevice(&a, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).is_ok() {
+            if let (Some(d), Some(c)) = (device, context) {
+                if d.cast::<ID3D11VideoDevice>().is_ok() {
+                    return Some((d, c));
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn texture(device: &ID3D11Device, w: u32, h: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, bind: u32) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    device.CreateTexture2D(&desc, None, Some(&mut t)).map_err(fail("显存"))?;
+    t.ok_or_else(|| "录屏失败：显存".to_string())
+}
+
+fn pack(a: u32, b: u32) -> u64 {
+    (a as u64) << 32 | b as u64
+}
+
+unsafe fn media_type(major: &windows::core::GUID, sub: &windows::core::GUID) -> Result<IMFMediaType, String> {
+    let t = MFCreateMediaType().map_err(fail("编码器"))?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, major).map_err(fail("编码器"))?;
+    t.SetGUID(&MF_MT_SUBTYPE, sub).map_err(fail("编码器"))?;
+    Ok(t)
+}
+
+unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
+    let preset = &PRESETS[(opts.quality as usize).min(PRESETS.len() - 1)];
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|_| "这个版本的 Windows 不支持录屏（需要 Windows 10 1903 或更新）。".to_string())?;
+    // What to record and which part of it.
+    let window = match source {
+        Source::Window(h) => Some(h),
+        Source::Area(_) => None,
+    };
+    if window.is_some_and(|h| IsIconic(h).as_bool()) {
+        return Err("这个窗口最小化了，先把它打开再录。".into());
+    }
+    let (item, monitor, area): (GraphicsCaptureItem, Option<HMONITOR>, Option<RECT>) = match source {
+        Source::Area(a) => {
+            let monitor = MonitorFromPoint(POINT { x: (a.left + a.right) / 2, y: (a.top + a.bottom) / 2 }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            let m = info.rcMonitor;
+            let r = RECT { left: a.left.max(m.left) - m.left, top: a.top.max(m.top) - m.top, right: a.right.min(m.right) - m.left, bottom: a.bottom.min(m.bottom) - m.top };
+            (interop.CreateForMonitor(monitor).map_err(fail("屏幕"))?, Some(monitor), Some(r))
+        }
+        Source::Window(hwnd) => (interop.CreateForWindow(hwnd).map_err(fail("窗口"))?, Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), None),
+    };
+    // 120 frames a second only on a screen that shows that many.
+    // (59 or 119 Hz screens count as 60 and 120.)
+    let fps = match monitor.and_then(|m| refresh_rate(m)) {
+        Some(hz) if hz + 2 < preset.fps => hz,
+        _ => preset.fps,
+    };
+    let size = item.Size().map_err(fail("屏幕"))?;
+    let crop = area.unwrap_or(RECT { left: 0, top: 0, right: size.Width, bottom: size.Height });
+    let crop = RECT { left: crop.left.max(0), top: crop.top.max(0), right: crop.right.min(size.Width), bottom: crop.bottom.min(size.Height) };
+    let (cw, ch) = ((crop.right - crop.left).max(0) as u32, (crop.bottom - crop.top).max(0) as u32);
+    if cw < 16 || ch < 16 {
+        return Err("选区太小，没法录屏。".into());
+    }
+    let (ow, oh) = fit(cw, ch, preset);
+    // Fewer frames than the preset (a slower screen): fewer bits, though not in proportion.
+    let bps = (bitrate(ow, oh, preset) as f64 * (fps as f64 / preset.fps as f64).sqrt()) as u32;
+
+    let Some((device, context)) = device_for(monitor) else { return Err("录屏失败：没有找到能用的显卡。".into()) };
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+
+    // The screen, as textures on our device.
+    let dxgi: IDXGIDevice = device.cast().map_err(fail("显卡"))?;
+    let rt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).and_then(|d| d.cast()).map_err(fail("显卡"))?;
+    // No yellow border around the area (Windows 11; ignored where unsupported).
+    if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+        let _ = op.join();
+    }
+    let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, format, 2, size).map_err(fail("屏幕"))?;
+    let session = pool.CreateCaptureSession(&item).map_err(fail("屏幕"))?;
+    let _ = session.SetIsBorderRequired(false);
+    let _ = session.SetIsCursorCaptureEnabled(opts.cursor);
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000_000 / fps as i64 });
+
+    // Crop → scale → NV12 on the GPU, into a ring of pictures for the encoder.
+    let vdev: ID3D11VideoDevice = device.cast().map_err(fail("显卡"))?;
+    let vctx: ID3D11VideoContext = context.cast().map_err(fail("显卡"))?;
+    let mut ring = Vec::with_capacity(RING);
+    for _ in 0..RING {
+        ring.push(texture(&device, ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32)?);
+    }
+    let stage = std::cell::RefCell::new(Stage::new(&device, &vdev, &vctx, crop, (ow, oh), fps, &ring)?);
+
+    // The sound, opened before the file so the file knows whether it has any.
+    let mut sound: Vec<AudioIn> = Vec::new();
+    let mut missing = None;
+    for (wanted, flow, name) in [(opts.system_audio, eRender, "系统声音"), (opts.mic, eCapture, "麦克风")] {
+        if wanted {
+            match AudioIn::open(flow) {
+                Some(a) => sound.push(a),
+                None => missing = Some(if missing.is_some() { "声音" } else { name }),
+            }
+        }
+    }
+
+    // The MP4: H.264 (hardware when there is one) + AAC.
+    let mut token = 0u32;
+    let mut manager = None;
+    MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(fail("编码器"))?;
+    let manager = manager.ok_or("录屏失败：编码器")?;
+    manager.ResetDevice(&device, token).map_err(fail("编码器"))?;
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 3).map_err(fail("编码器"))?;
+    let attrs = attrs.ok_or("录屏失败：编码器")?;
+    attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(fail("编码器"))?;
+    attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager).map_err(fail("编码器"))?;
+    attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(fail("编码器"))?;
+    let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFByteStream>, &attrs).map_err(fail("创建文件"))?;
+
+    let out = media_type(&MFMediaType_Video, &MFVideoFormat_H264)?;
+    let input_type = media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
+    for t in [&out, &input_type] {
+        let _ = t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        let _ = t.SetUINT64(&MF_MT_FRAME_SIZE, pack(ow, oh));
+        let _ = t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1));
+        let _ = t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1));
+        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+    }
+    let _ = out.SetUINT32(&MF_MT_AVG_BITRATE, bps);
+    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+    let video = writer.AddStream(&out).map_err(fail("视频编码器"))?;
+    // Variable bitrate around the target (a still screen takes far less), a key frame every 2 s.
+    let mut params = None;
+    MFCreateAttributes(&mut params, 3).map_err(fail("编码器"))?;
+    let params = params.ok_or("录屏失败：编码器")?;
+    let _ = params.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
+    let _ = params.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bps);
+    let _ = params.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps * 2);
+    if writer.SetInputMediaType(video, &input_type, &params).is_err() {
+        writer.SetInputMediaType(video, &input_type, None::<&IMFAttributes>).map_err(fail("视频编码器"))?;
+    }
+    let audio = if sound.is_empty() {
+        None
+    } else {
+        let aac = media_type(&MFMediaType_Audio, &MFAudioFormat_AAC)?;
+        let pcm = media_type(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
+        for t in [&aac, &pcm] {
+            let _ = t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            let _ = t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE);
+            let _ = t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
+        }
+        let _ = aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000);
+        let _ = pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        let _ = pcm.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4);
+        let stream = writer.AddStream(&aac).map_err(fail("声音编码器"))?;
+        writer.SetInputMediaType(stream, &pcm, None::<&IMFAttributes>).map_err(fail("声音编码器"))?;
+        Some(stream)
+    };
+    writer.BeginWriting().map_err(fail("编码器"))?;
+
+    session.StartCapture().map_err(fail("屏幕"))?;
+    // Copies the newest screen (if any came) into the next picture of the ring.
+    let mut current = 0usize;
+    let pool_size = std::cell::Cell::new(size);
+    let follow = window.is_some();
+    let take_newest = |current: &mut usize| -> bool {
+        let mut newest = None;
+        while let Ok(f) = pool.TryGetNextFrame() {
+            newest = Some(f);
+        }
+        let Some(frame) = newest else { return false };
+        let tex: Option<ID3D11Texture2D> = frame.Surface().ok().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>().ok()).and_then(|a| a.GetInterface().ok());
+        let Some(tex) = tex else { return false };
+        // The screen changed resolution, or the recorded window its size: new buffers. A
+        // window's new size is fitted into the video (black bars), the video size stays.
+        if let Ok(c) = frame.ContentSize() {
+            let had = pool_size.get();
+            if c.Width != had.Width || c.Height != had.Height {
+                let _ = pool.Recreate(&rt, format, 2, c);
+                pool_size.set(c);
+                if follow && c.Width >= 16 && c.Height >= 16 {
+                    if let Ok(st) = Stage::new(&device, &vdev, &vctx, RECT { left: 0, top: 0, right: c.Width, bottom: c.Height }, (ow, oh), fps, &ring) {
+                        *stage.borrow_mut() = st;
+                    }
+                }
+                return false;
+            }
+        }
+        let st = stage.borrow();
+        let crop = st.crop;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        let (right, bottom) = ((crop.right as u32).min(desc.Width), (crop.bottom as u32).min(desc.Height));
+        if right <= crop.left as u32 || bottom <= crop.top as u32 {
+            return false;
+        }
+        let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right, bottom, back: 1 };
+        context.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, &tex, 0, Some(&bx));
+        let _ = frame.Close();
+        let next = (*current + 1) % RING;
+        let streams = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(Some(st.input.clone())), ..Default::default() }];
+        let ok = vctx.VideoProcessorBlt(&st.vp, &st.outs[next], 0, &streams).is_ok();
+        let [mut s] = streams;
+        std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
+        if ok {
+            *current = next;
+        }
+        ok
+    };
+    // The clock starts with the first picture.
+    let waited = Instant::now();
+    while !take_newest(&mut current) {
+        if waited.elapsed() > Duration::from_secs(3) || STOP.load(Ordering::Relaxed) {
+            let _ = session.Close();
+            return Err(if window.is_some() { "录屏失败：没有拿到这个窗口的画面（有些程序不允许录制）。".into() } else { "录屏失败：没有拿到屏幕画面。".into() });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for s in &sound {
+        let _ = s.client.Start();
+    }
+    let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
+    let start = Instant::now();
+    let mut paused_total = Duration::ZERO;
+    let mut paused_at: Option<Instant> = None;
+    let frame_ticks = |i: u64| (i * 10_000_000 / fps as u64) as i64;
+    let mut index = 0u64;
+    let mut written = 0u64; // sound frames
+    let mut error = None;
+    loop {
+        // The recorded window was closed: the recording ends with it.
+        if window.is_some_and(|h| !IsWindow(Some(h)).as_bool()) {
+            STOP.store(true, Ordering::Relaxed);
+        }
+        let stopping = STOP.load(Ordering::Relaxed);
+        // Pauses: nothing is written; the sound read meanwhile is dropped.
+        if PAUSED.load(Ordering::Relaxed) && !stopping {
+            let at = *paused_at.get_or_insert_with(Instant::now);
+            take_newest(&mut current);
+            for s in &mut sound {
+                s.pump(false);
+            }
+            ELAPSED_MS.store((at - start - paused_total).as_millis() as u64, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        }
+        if let Some(at) = paused_at.take() {
+            paused_total += at.elapsed();
+        }
+        let now = start.elapsed() - paused_total;
+        ELAPSED_MS.store(now.as_millis() as u64, Ordering::Relaxed);
+        if stopping {
+            if let Some(stream) = audio {
+                let target = (now.as_secs_f64() * RATE as f64) as u64;
+                for s in &mut sound {
+                    s.pump(true);
+                }
+                if let Err(e) = write_sound(&writer, stream, &mut sound, &mut written, target, true) {
+                    error = Some(e);
+                }
+            }
+            break;
+        }
+        let due = Duration::from_nanos(frame_ticks(index) as u64 * 100);
+        if now < due {
+            wait(timer, due - now);
+            continue;
+        }
+        // Fell behind (a busy machine): skip ahead rather than queue up.
+        let behind = ((now - due).as_secs_f64() * fps as f64) as u64;
+        if behind > 3 {
+            index += behind;
+        }
+        take_newest(&mut current);
+        let sample = (|| -> windows::core::Result<()> {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &ring[current], 0, false)?;
+            let len = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+            buffer.SetCurrentLength(len)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buffer)?;
+            s.SetSampleTime(frame_ticks(index))?;
+            s.SetSampleDuration(frame_ticks(index + 1) - frame_ticks(index))?;
+            writer.WriteSample(video, &s)
+        })();
+        if let Err(e) = sample {
+            error = Some(fail("视频编码")(e));
+            break;
+        }
+        index += 1;
+        if let Some(stream) = audio {
+            for s in &mut sound {
+                s.pump(true);
+            }
+            let target = ((now.as_secs_f64() - LAG).max(0.0) * RATE as f64) as u64;
+            if let Err(e) = write_sound(&writer, stream, &mut sound, &mut written, target, false) {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = session.Close();
+    let _ = pool.Close();
+    for s in &sound {
+        let _ = s.client.Stop();
+    }
+    if let Some(t) = timer {
+        let _ = CloseHandle(t);
+    }
+    if index < 3 {
+        let _ = writer.Finalize();
+        return Err(error.unwrap_or_else(|| "录制时间太短，没有保存。".into()));
+    }
+    writer.Finalize().map_err(fail("保存文件"))?;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing })
+}
+
+/// The GPU steps for one input size: the area copied out of the captured texture, then scaled
+/// (fitted, with black bars when the shape differs) and turned into NV12 by the video processor.
+struct Stage {
+    /// The part of the captured texture used.
+    crop: RECT,
+    tex: ID3D11Texture2D,
+    input: ID3D11VideoProcessorInputView,
+    vp: ID3D11VideoProcessor,
+    /// One output view per picture of the ring.
+    outs: Vec<ID3D11VideoProcessorOutputView>,
+}
+
+impl Stage {
+    unsafe fn new(device: &ID3D11Device, vdev: &ID3D11VideoDevice, vctx: &ID3D11VideoContext, crop: RECT, (ow, oh): (u32, u32), fps: u32, ring: &[ID3D11Texture2D]) -> Result<Stage, String> {
+        let (cw, ch) = ((crop.right - crop.left) as u32, (crop.bottom - crop.top) as u32);
+        let tex = texture(device, cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32)?;
+        let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: cw,
+            InputHeight: ch,
+            OutputFrameRate: rate,
+            OutputWidth: ow,
+            OutputHeight: oh,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+        };
+        let venum = vdev.CreateVideoProcessorEnumerator(&content).map_err(fail("显卡视频处理"))?;
+        let vp = vdev.CreateVideoProcessor(&venum, 0).map_err(fail("显卡视频处理"))?;
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+        };
+        let mut input = None;
+        vdev.CreateVideoProcessorInputView(&tex, &venum, &in_desc, Some(&mut input)).map_err(fail("显卡视频处理"))?;
+        let input = input.ok_or("录屏失败：显卡视频处理")?;
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        };
+        let mut outs = Vec::with_capacity(ring.len());
+        for t in ring {
+            let mut view = None;
+            vdev.CreateVideoProcessorOutputView(t, &venum, &out_desc, Some(&mut view)).map_err(fail("显卡视频处理"))?;
+            outs.push(view.ok_or("录屏失败：显卡视频处理")?);
+        }
+        // Full-range RGB in, BT.709 limited range out (what players assume for HD video).
+        vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
+        vctx.VideoProcessorSetOutputColorSpace(&vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) });
+        vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+        let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { YCbCr: D3D11_VIDEO_COLOR_YCbCrA { Y: 16.0 / 255.0, Cb: 0.5, Cr: 0.5, A: 1.0 } } };
+        vctx.VideoProcessorSetOutputBackgroundColor(&vp, true, &black);
+        let src = RECT { left: 0, top: 0, right: cw as i32, bottom: ch as i32 };
+        let target = RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
+        let dst = letterbox(cw, ch, ow, oh);
+        vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
+        vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
+        vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&target));
+        Ok(Stage { crop, tex, input, vp, outs })
+    }
+}
+
+/// Where a `w`×`h` picture goes in an `ow`×`oh` video: as large as fits, centred; the whole
+/// video when the shapes (nearly) match.
+fn letterbox(w: u32, h: u32, ow: u32, oh: u32) -> RECT {
+    let k = (ow as f64 / w as f64).min(oh as f64 / h as f64);
+    let (dw, dh) = (((w as f64 * k).round() as u32).min(ow), ((h as f64 * k).round() as u32).min(oh));
+    if ow - dw <= 2 && oh - dh <= 2 {
+        return RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
+    }
+    let (x, y) = (((ow - dw) / 2) & !1, ((oh - dh) / 2) & !1);
+    RECT { left: x as i32, top: y as i32, right: (x + dw) as i32, bottom: (y + dh) as i32 }
+}
+
+unsafe fn wait(timer: Option<HANDLE>, d: Duration) {
+    match timer {
+        Some(t) => {
+            let due = -((d.as_nanos() / 100).max(1) as i64);
+            if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                WaitForSingleObject(t, INFINITE);
+                return;
+            }
+            std::thread::sleep(d);
+        }
+        None => std::thread::sleep(d),
+    }
+}
+
+/// Mixes the sources up to `target` frames and writes them. A source that has nothing yet
+/// (nothing playing) adds silence; one that ran far ahead (clock drift) drops its oldest sound.
+unsafe fn write_sound(writer: &IMFSinkWriter, stream: u32, sound: &mut [AudioIn], written: &mut u64, target: u64, last: bool) -> Result<(), String> {
+    if target <= *written {
+        return Ok(());
+    }
+    let n = (target - *written) as usize;
+    let mut mix = vec![0f32; n * 2];
+    for s in sound.iter_mut() {
+        let take = (n * 2).min(s.fifo.len());
+        for (m, v) in mix.iter_mut().zip(s.fifo.drain(..take)) {
+            *m += v;
+        }
+        let keep = (RATE as usize * 3 / 10) * 2; // 0.3 s
+        if !last && s.fifo.len() > keep {
+            let extra = s.fifo.len() - keep;
+            s.fifo.drain(..extra & !1);
+        }
+    }
+    let bytes = (n * 4) as u32;
+    let r = (|| -> windows::core::Result<()> {
+        let buffer = MFCreateMemoryBuffer(bytes)?;
+        let mut p = std::ptr::null_mut();
+        buffer.Lock(&mut p, None, None)?;
+        let out = std::slice::from_raw_parts_mut(p as *mut i16, n * 2);
+        for (o, v) in out.iter_mut().zip(&mix) {
+            *o = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(bytes)?;
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buffer)?;
+        s.SetSampleTime((*written as i128 * 10_000_000 / RATE as i128) as i64)?;
+        s.SetSampleDuration((n as i128 * 10_000_000 / RATE as i128) as i64)?;
+        writer.WriteSample(stream, &s)
+    })();
+    *written = target;
+    r.map_err(fail("声音编码"))
+}
+
+#[derive(Clone, Copy)]
+enum SampleKind {
+    F32,
+    I16,
+    I24,
+    I32,
+}
+
+/// One sound source (the speakers' loopback or the microphone), its sound turned into 48 kHz
+/// stereo floats waiting in `fifo`.
+struct AudioIn {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    channels: usize,
+    block: usize,
+    kind: SampleKind,
+    resample: Resampler,
+    fifo: VecDeque<f32>,
+    dead: bool,
+}
+
+impl AudioIn {
+    unsafe fn open(flow: EDataFlow) -> Option<AudioIn> {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = devices.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+        let format = client.GetMixFormat().ok()?;
+        let f = std::ptr::read_unaligned(format);
+        let float = f.wFormatTag == 3 || (f.wFormatTag == 0xFFFE && std::ptr::read_unaligned(std::ptr::addr_of!((*(format as *const WAVEFORMATEXTENSIBLE)).SubFormat)).data1 == 3);
+        let kind = match (float, f.wBitsPerSample) {
+            (true, 32) => Some(SampleKind::F32),
+            (false, 16) => Some(SampleKind::I16),
+            (false, 24) => Some(SampleKind::I24),
+            (false, 32) => Some(SampleKind::I32),
+            _ => None,
+        };
+        let flags = if flow == eRender { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+        let ok = kind.is_some() && client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, format, None).is_ok();
+        CoTaskMemFree(Some(format as *const _));
+        if !ok {
+            return None;
+        }
+        let capture: IAudioCaptureClient = client.GetService().ok()?;
+        Some(AudioIn {
+            client,
+            capture,
+            channels: f.nChannels.max(1) as usize,
+            block: f.nBlockAlign as usize,
+            kind: kind?,
+            resample: Resampler::new(f.nSamplesPerSec),
+            fifo: VecDeque::new(),
+            dead: false,
+        })
+    }
+
+    unsafe fn value(&self, p: *const u8, channel: usize) -> f32 {
+        match self.kind {
+            SampleKind::F32 => std::ptr::read_unaligned(p.add(channel * 4) as *const f32),
+            SampleKind::I16 => std::ptr::read_unaligned(p.add(channel * 2) as *const i16) as f32 / 32768.0,
+            SampleKind::I24 => {
+                let b = std::slice::from_raw_parts(p.add(channel * 3), 3);
+                (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0
+            }
+            SampleKind::I32 => std::ptr::read_unaligned(p.add(channel * 4) as *const i32) as f32 / 2_147_483_648.0,
+        }
+    }
+
+    /// Reads what has arrived; `keep` false drops it (paused).
+    unsafe fn pump(&mut self, keep: bool) {
+        while !self.dead {
+            let Ok(size) = self.capture.GetNextPacketSize() else {
+                self.dead = true; // the device went away: silence from now on
+                return;
+            };
+            if size == 0 {
+                return;
+            }
+            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+            if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
+                self.dead = true;
+                return;
+            }
+            if keep {
+                let silent = data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                let mut stereo = Vec::with_capacity(frames as usize);
+                for i in 0..frames as usize {
+                    if silent {
+                        stereo.push([0.0, 0.0]);
+                        continue;
+                    }
+                    let p = data.add(i * self.block) as *const u8;
+                    let left = self.value(p, 0);
+                    let right = if self.channels > 1 { self.value(p, 1) } else { left };
+                    // Surround: the centre channel (speech) into both sides.
+                    let centre = if self.channels > 2 { self.value(p, 2) * 0.7 } else { 0.0 };
+                    stereo.push([left + centre, right + centre]);
+                }
+                self.resample.push(&stereo, &mut self.fifo);
+            }
+            let _ = self.capture.ReleaseBuffer(frames);
+        }
+    }
+}
+
+/// Linear resampling to 48 kHz (sound cards may run at 44.1, 96 or 192 kHz).
+struct Resampler {
+    step: f64,
+    pos: f64,
+    prev: [f32; 2],
+}
+
+impl Resampler {
+    fn new(rate: u32) -> Self {
+        Resampler { step: rate.max(1) as f64 / RATE as f64, pos: 0.0, prev: [0.0; 2] }
+    }
+
+    fn push(&mut self, input: &[[f32; 2]], out: &mut VecDeque<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        if self.step == 1.0 {
+            out.extend(input.iter().flatten());
+            return;
+        }
+        let n = input.len();
+        let at = |i: isize| if i < 0 { self.prev } else { input[i as usize] };
+        while self.pos <= (n - 1) as f64 {
+            let i = self.pos.floor();
+            let f = (self.pos - i) as f32;
+            let a = at(i as isize);
+            let b = if f == 0.0 { a } else { at(i as isize + 1) };
+            out.push_back(a[0] + (b[0] - a[0]) * f);
+            out.push_back(a[1] + (b[1] - a[1]) * f);
+            self.pos += self.step;
+        }
+        self.pos -= n as f64;
+        self.prev = input[n - 1];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The bar under the area (time, 暂停, 完成) and a thin red frame around it, both left out of the
+// recording. Glass like the 长截图 bar.
+
+static BAR: AtomicIsize = AtomicIsize::new(0);
+const WM_APP_DONE: u32 = WM_APP + 1;
+const WM_APP_CLICK: u32 = WM_APP + 2;
+
+/// How the bar goes with the recording.
+#[derive(Clone, Copy, Default)]
+pub struct BarOptions {
+    /// The recorded window (its handle): the frame follows it, and hides while it is minimized.
+    pub follow: Option<isize>,
+    /// 点击效果: a ring wherever the mouse is pressed, recorded with the screen.
+    pub clicks: bool,
+}
+/// What the bar says when the recording is over, and the file (a click shows it in Explorer).
+static OUTCOME: std::sync::Mutex<Option<(String, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+
+struct BarState {
+    w: i32,
+    h: i32,
+    pad: i32,
+    scale: f32,
+    frame: Vec<HWND>,
+    /// The frame's width, and the area it is around now.
+    t: i32,
+    area: RECT,
+    follow: Option<HWND>,
+    /// The frame is hidden (the window is minimized).
+    hidden: bool,
+    done: Option<(String, Option<PathBuf>)>,
+}
+
+thread_local! {
+    static STATE: std::cell::RefCell<Option<BarState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where 暂停 and 完成 are on the panel (panel coordinates).
+fn buttons(w: i32, h: i32, s: f32) -> (RECT, RECT) {
+    let (bw, bh, gap, edge) = ((60.0 * s) as i32, (26.0 * s) as i32, (6.0 * s) as i32, (7.0 * s) as i32);
+    let top = (h - bh) / 2;
+    let stop = RECT { left: w - edge - bw, top, right: w - edge, bottom: top + bh };
+    let pause = RECT { left: stop.left - gap - bw, top, right: stop.left - gap, bottom: top + bh };
+    (pause, stop)
+}
+
+/// Shows the bar and frame for `area` (virtual-screen pixels) on a thread of their own.
+pub fn show_bar(area: RECT, opts: BarOptions) {
+    *OUTCOME.lock().unwrap() = None;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || unsafe { run_bar(area, opts, tx) });
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+}
+
+/// The four thin strips just outside `a`, `t` wide.
+fn strips(a: RECT, t: i32) -> [(i32, i32, i32, i32); 4] {
+    let (l, tp, r, b) = (a.left, a.top, a.right, a.bottom);
+    [(l - t, tp - t, r - l + 2 * t, t), (l - t, b, r - l + 2 * t, t), (l - t, tp, t, b - tp), (r, tp, t, b - tp)]
+}
+
+/// Where the bar (`bw`×`bh`) goes for `a`: under it if there is room, else above it, else
+/// inside at the bottom.
+unsafe fn bar_spot(a: RECT, bw: i32, bh: i32, t: i32, s: f32) -> (i32, i32) {
+    let monitor = MonitorFromPoint(POINT { x: (a.left + a.right) / 2, y: (a.top + a.bottom) / 2 }, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    let work = info.rcWork;
+    let gap = (10.0 * s) as i32;
+    let x = ((a.left + a.right) / 2 - bw / 2).clamp(work.left, (work.right - bw).max(work.left));
+    let y = if a.bottom + t + gap + bh <= work.bottom {
+        a.bottom + t + gap
+    } else if a.top - t - gap - bh >= work.top {
+        a.top - t - gap - bh
+    } else {
+        (a.bottom - gap - bh).clamp(work.top, (work.bottom - bh).max(work.top))
+    };
+    (x, y)
+}
+
+/// A window's place on the screen, without the invisible resize borders.
+unsafe fn window_rect(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).ok()?;
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// Recording a window: the frame and bar go where it went, and the frame hides while the window
+/// is minimized (the video keeps its last picture then).
+unsafe fn follow_window(bar: HWND) {
+    STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        let Some(b) = st.as_mut() else { return };
+        let Some(win) = b.follow else { return };
+        if b.done.is_some() {
+            return;
+        }
+        if IsIconic(win).as_bool() || !IsWindowVisible(win).as_bool() {
+            if !b.hidden {
+                for e in &b.frame {
+                    let _ = ShowWindow(*e, SW_HIDE);
+                }
+                b.hidden = true;
+            }
+            return;
+        }
+        let Some(r) = window_rect(win) else { return };
+        if r == b.area && !b.hidden {
+            return;
+        }
+        b.area = r;
+        b.hidden = false;
+        for (e, (x, y, w, h)) in b.frame.iter().zip(strips(r, b.t)) {
+            let _ = SetWindowPos(*e, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        let (x, y) = bar_spot(r, b.w, b.h, b.t, b.scale);
+        let _ = SetWindowPos(bar, Some(HWND_TOPMOST), x - b.pad, y - b.pad, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    });
+}
+
+/// The recording is over: the bar says `text` for a few seconds (a click opens `file` in
+/// Explorer), then goes.
+pub fn bar_done(text: String, file: Option<PathBuf>) {
+    *OUTCOME.lock().unwrap() = Some((text, file));
+    let bar = BAR.load(Ordering::Relaxed);
+    if bar != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(bar as *mut _)), WM_APP_DONE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn run_bar(area: RECT, opts: BarOptions, tx: std::sync::mpsc::Sender<()>) {
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let instance = GetModuleHandleW(None).unwrap_or_default();
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(bar_proc),
+        hInstance: instance.into(),
+        hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+        lpszClassName: w!("CatHideRecordBar"),
+        ..Default::default()
+    };
+    RegisterClassExW(&class);
+    let edge_class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(crate::elevate::plain_proc),
+        hInstance: instance.into(),
+        hbrBackground: CreateSolidBrush(COLORREF(0x00303BFF)), // #FF3B30 (BGR)
+        lpszClassName: w!("CatHideRecordFrame"),
+        ..Default::default()
+    };
+    RegisterClassExW(&edge_class);
+    let follow = opts.follow.map(|h| HWND(h as *mut _));
+    // A window that moved since it was picked: its place now.
+    let area = follow.and_then(|h| window_rect(h)).unwrap_or(area);
+    let monitor = MonitorFromPoint(POINT { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 }, MONITOR_DEFAULTTONEAREST);
+    let mut dpi = (96u32, 96u32);
+    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
+    let s = dpi.0 as f32 / 96.0;
+    // The frame: four thin red strips just outside the area.
+    let t = (2.0 * s).round().max(2.0) as i32;
+    let mut frame = Vec::new();
+    for (x, y, w, h) in strips(area, t) {
+        if let Ok(e) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("CatHideRecordFrame"),
+            PCWSTR::null(),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) {
+            let _ = SetLayeredWindowAttributes(e, COLORREF(0), 220, LWA_ALPHA);
+            let _ = SetWindowDisplayAffinity(e, WDA_EXCLUDEFROMCAPTURE);
+            let _ = ShowWindow(e, SW_SHOWNOACTIVATE);
+            frame.push(e);
+        }
+    }
+    let (bw, bh, pad) = ((250.0 * s) as i32, (40.0 * s) as i32, (12.0 * s) as i32);
+    let (x, y) = bar_spot(area, bw, bh, t, s);
+    STATE.with(|st| *st.borrow_mut() = Some(BarState { w: bw, h: bh, pad, scale: s, frame, t, area, follow, hidden: false, done: None }));
+    let Ok(hwnd) = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("CatHideRecordBar"),
+        w!("录屏"),
+        WS_POPUP,
+        x - pad,
+        y - pad,
+        bw + pad * 2,
+        bh + pad * 2,
+        None,
+        None,
+        Some(instance.into()),
+        None,
+    ) else {
+        let _ = tx.send(());
+        return;
+    };
+    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    BAR.store(hwnd.0 as isize, Ordering::Relaxed);
+    render(hwnd);
+    SetTimer(Some(hwnd), 1, 250, None);
+    if follow.is_some() {
+        SetTimer(Some(hwnd), 3, 50, None);
+    }
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let _ = tx.send(());
+    // 点击效果 on a thread of its own, so the mouse never waits for the bar's glass.
+    let clicks = opts.clicks.then(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        std::thread::spawn(move || run_clicks(area, s, tx));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0)
+    });
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if let Some(tid) = clicks.filter(|t| *t != 0) {
+        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    BAR.store(0, Ordering::Relaxed);
+    STATE.with(|st| {
+        if let Some(state) = st.borrow_mut().take() {
+            for e in state.frame {
+                let _ = DestroyWindow(e);
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// 点击效果: a grey disc with a light ring that grows and fades where the mouse is pressed, in a
+// window the recording sees (unlike the bar).
+
+/// The area being recorded, for the clicks thread: clicks elsewhere show nothing.
+static CLICK_AREA: std::sync::Mutex<RECT> = std::sync::Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+static CLICK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const RIPPLE: Duration = Duration::from_millis(420);
+
+unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && (wp.0 as u32 == WM_LBUTTONDOWN || wp.0 as u32 == WM_RBUTTONDOWN) {
+        let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        let tid = CLICK_THREAD.load(Ordering::Relaxed);
+        if tid != 0 {
+            let _ = PostThreadMessageW(tid, WM_APP_CLICK, WPARAM(info.pt.x as isize as usize), LPARAM(info.pt.y as isize));
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// Whether a press at `p` gets a ring: while really recording, inside the area, not on the bar.
+unsafe fn shows_click(p: POINT) -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) || PAUSED.load(Ordering::Relaxed) || COUNTDOWN.load(Ordering::Relaxed) > 0 {
+        return false;
+    }
+    let a = *CLICK_AREA.lock().unwrap();
+    let inside = |r: &RECT| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+    if !inside(&a) {
+        return false;
+    }
+    let bar = BAR.load(Ordering::Relaxed);
+    let mut br = RECT::default();
+    !(bar != 0 && GetWindowRect(HWND(bar as *mut _), &mut br).is_ok() && inside(&br))
+}
+
+unsafe fn run_clicks(area: RECT, s: f32, tx: std::sync::mpsc::Sender<u32>) {
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let instance = GetModuleHandleW(None).unwrap_or_default();
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(crate::elevate::plain_proc),
+        hInstance: instance.into(),
+        lpszClassName: w!("CatHideRecordClick"),
+        ..Default::default()
+    };
+    RegisterClassExW(&class);
+    *CLICK_AREA.lock().unwrap() = area;
+    // The thread's queue exists before anyone posts to it.
+    let mut msg = MSG::default();
+    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    let tid = GetCurrentThreadId();
+    CLICK_THREAD.store(tid, Ordering::Relaxed);
+    let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(instance.into()), 0).ok();
+    let _ = tx.send(tid);
+    let size = (48.0 * s).round() as i32;
+    let mut ripples: Vec<(HWND, Instant, POINT)> = Vec::new();
+    let mut timer = 0usize;
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        match msg.message {
+            WM_APP_CLICK => {
+                let p = POINT { x: msg.wParam.0 as isize as i32, y: msg.lParam.0 as i32 };
+                if !shows_click(p) {
+                    continue;
+                }
+                if let Ok(h) = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("CatHideRecordClick"),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    p.x - size / 2,
+                    p.y - size / 2,
+                    size,
+                    size,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                ) {
+                    draw_ripple(h, p, size, s, 0.0);
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    ripples.push((h, Instant::now(), p));
+                    if timer == 0 {
+                        timer = SetTimer(None, 0, 15, None);
+                    }
+                }
+            }
+            WM_TIMER if msg.hwnd.is_invalid() => {
+                ripples.retain(|(h, at, p)| {
+                    let t = at.elapsed().as_secs_f32() / RIPPLE.as_secs_f32();
+                    if t >= 1.0 {
+                        let _ = DestroyWindow(*h);
+                        false
+                    } else {
+                        draw_ripple(*h, *p, size, s, t);
+                        true
+                    }
+                });
+                if ripples.is_empty() && timer != 0 {
+                    let _ = KillTimer(None, timer);
+                    timer = 0;
+                }
+            }
+            _ => {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    CLICK_THREAD.store(0, Ordering::Relaxed);
+    if let Some(h) = hook {
+        let _ = UnhookWindowsHookEx(h);
+    }
+    for (h, _, _) in ripples {
+        let _ = DestroyWindow(h);
+    }
+}
+
+/// One step (`t` 0–1) of the ring at `p`.
+unsafe fn draw_ripple(hwnd: HWND, p: POINT, size: i32, s: f32, t: f32) {
+    let px = ripple_pixels(size, s, t);
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let old = SelectObject(mem, bmp.into());
+        std::slice::from_raw_parts_mut(bits as *mut u8, px.len()).copy_from_slice(&px);
+        let pos = POINT { x: p.x - size / 2, y: p.y - size / 2 };
+        let sz = SIZE { cx: size, cy: size };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&sz), Some(mem), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+    }
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
+}
+
+/// The ring's pixels (premultiplied BGRA, `size`×`size`) at step `t`: it grows quickly, then fades.
+fn ripple_pixels(size: i32, s: f32, t: f32) -> Vec<u8> {
+    let grow = 1.0 - (1.0 - t).powi(3);
+    let fade = if t < 0.35 { 1.0 } else { (1.0 - t) / 0.65 };
+    let c = size as f32 / 2.0;
+    let ring = (2.0 * s).max(2.0);
+    let r = (c - ring) * (0.35 + 0.65 * grow);
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+            let fill = (r - d + 0.5).clamp(0.0, 1.0) * 0.32 * fade;
+            let edge = (ring / 2.0 - (d - r).abs() + 0.5).clamp(0.0, 1.0) * 0.9 * fade;
+            // A light ring over a dark disc: seen on light and dark pages alike (premultiplied).
+            let a = edge + fill * (1.0 - edge);
+            let v = (edge * 255.0) as u8;
+            let i = ((y * size + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[v, v, v, (a * 255.0) as u8]);
+        }
+    }
+    px
+}
+
+/// Test builds: the bar alone for `area` (nothing recorded), saved while recording, paused and
+/// done to `TEST_OUT` + "-rec.png" / "-paused.png" / "-done.png", then closed.
+pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/record-bar";
+static TEST_DUMP: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+pub fn test_bar(area: RECT) {
+    std::thread::spawn(move || {
+        ELAPSED_MS.store(83_000, Ordering::Relaxed);
+        PAUSED.store(false, Ordering::Relaxed);
+        show_bar(area, BarOptions::default());
+        let bar = HWND(BAR.load(Ordering::Relaxed) as *mut _);
+        let step = |name: &'static str| unsafe {
+            *TEST_DUMP.lock().unwrap() = Some(name);
+            let _ = PostMessageW(Some(bar), WM_TIMER, WPARAM(1), LPARAM(0));
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        step("rec");
+        PAUSED.store(true, Ordering::Relaxed);
+        step("paused");
+        PAUSED.store(false, Ordering::Relaxed);
+        COUNTDOWN.store(3, Ordering::Relaxed);
+        step("count");
+        COUNTDOWN.store(0, Ordering::Relaxed);
+        // 点击效果 at a few steps, side by side.
+        let size = 96;
+        let steps = [0.0f32, 0.25, 0.5, 0.75];
+        let mut strip = vec![0u8; (size * size * 4) as usize * steps.len()];
+        for (k, t) in steps.iter().enumerate() {
+            let px = ripple_pixels(size, 2.0, *t);
+            for y in 0..size as usize {
+                let row = (size * 4) as usize;
+                let dst = (y * steps.len() + k) * row;
+                strip[dst..dst + row].copy_from_slice(&px[y * row..(y + 1) * row]);
+            }
+        }
+        if let Ok(png) = crate::encode_png((size as usize * steps.len()) as u32, size as u32, &crate::glass::over_grey(&strip)) {
+            let _ = std::fs::write(format!("{TEST_OUT}-clicks.png"), png);
+        }
+        bar_done("已保存并复制，可直接粘贴发送（12.3 MB）· 点这里查看".into(), None);
+        std::thread::sleep(Duration::from_millis(400));
+        step("done");
+        unsafe {
+            let _ = PostMessageW(Some(bar), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+unsafe fn render(hwnd: HWND) {
+    let Some((bw, bh, pad, s, done)) = STATE.with(|st| st.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale, b.done.clone()))) else { return };
+    let pixels = crate::long::paint_glass_bar(hwnd, bw, bh, pad, s, &|g, r, dark| {
+        let ink = if dark { 0xF5FF_FFFF } else { 0xF01C_1C1E };
+        let w = (r.right - r.left) as f32;
+        let h = (r.bottom - r.top) as f32;
+        let (x0, y0) = (r.left as f32, r.top as f32);
+        if let Some((text, _)) = &done {
+            let box_ = gp::RectF { X: x0 + 10.0 * s, Y: y0, Width: w - 20.0 * s, Height: h };
+            crate::long::bar_text(g, text, box_, h * 0.33, ink, true);
+            return;
+        }
+        let (pause, stop) = buttons(bw, bh, s);
+        let pill_at = |rect: RECT| gp::RectF { X: x0 + rect.left as f32, Y: y0 + rect.top as f32, Width: (rect.right - rect.left) as f32, Height: (rect.bottom - rect.top) as f32 };
+        // 倒计时: the seconds left and 取消.
+        let left = COUNTDOWN.load(Ordering::Relaxed);
+        if left > 0 {
+            let text_box = gp::RectF { X: x0 + 16.0 * s, Y: y0, Width: stop.left as f32 - 20.0 * s, Height: h };
+            crate::long::bar_text(g, &format!("{left} 秒后开始录屏"), text_box, h * 0.36, ink, false);
+            let rf = pill_at(stop);
+            crate::long::pill(g, rf, if dark { 0x33FF_FFFF } else { 0x1A00_0000 });
+            crate::long::bar_text(g, "取消", rf, rf.Height * 0.5, ink, true);
+            return;
+        }
+        let paused = PAUSED.load(Ordering::Relaxed);
+        let secs = ELAPSED_MS.load(Ordering::Relaxed) / 1000;
+        // The red dot (grey while paused) and the time.
+        let d = 10.0 * s;
+        let mut brush = std::ptr::null_mut();
+        gp::GdipCreateSolidFill(if paused { 0xFF8E8E93 } else { 0xFFFF3B30 }, &mut brush);
+        gp::GdipFillEllipse(g, brush as *mut gp::GpBrush, x0 + 14.0 * s, y0 + (h - d) / 2.0, d, d);
+        gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+        let time = format!("{}{}:{:02}", if paused { "已暂停 " } else { "" }, secs / 60, secs % 60);
+        let text_box = gp::RectF { X: x0 + 14.0 * s + d + 8.0 * s, Y: y0, Width: pause.left as f32 - (14.0 * s + d + 8.0 * s), Height: h };
+        crate::long::bar_text(g, &time, text_box, h * 0.36, ink, false);
+        for (rect, label, fill, color) in [
+            (pause, if paused { "继续" } else { "暂停" }, if dark { 0x33FF_FFFF } else { 0x1A00_0000 }, ink),
+            (stop, "完成", 0xFFFF_3B30, 0xFFFF_FFFF),
+        ] {
+            let rf = pill_at(rect);
+            crate::long::pill(g, rf, fill);
+            crate::long::bar_text(g, label, rf, rf.Height * 0.5, color, true);
+        }
+    });
+    if let (Some(name), Some(px)) = (TEST_DUMP.lock().unwrap().take(), pixels) {
+        if let Ok(png) = crate::encode_png((bw + pad * 2) as u32, (bh + pad * 2) as u32, &crate::glass::over_grey(&px)) {
+            let _ = std::fs::write(format!("{TEST_OUT}-{name}.png"), png);
+        }
+    }
+}
+
+unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            match wp.0 {
+                2 => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                3 => follow_window(hwnd),
+                _ => render(hwnd),
+            }
+            return LRESULT(0);
+        }
+        WM_APP_DONE => {
+            let outcome = OUTCOME.lock().unwrap().take();
+            STATE.with(|st| {
+                if let Some(state) = st.borrow_mut().as_mut() {
+                    for e in state.frame.drain(..) {
+                        let _ = DestroyWindow(e);
+                    }
+                    state.done = outcome;
+                    // Wider for the message, around the same middle.
+                    let wide = (420.0 * state.scale) as i32;
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    let x = (wr.left + wr.right) / 2 - wide / 2 - state.pad;
+                    state.w = wide;
+                    let _ = SetWindowPos(hwnd, None, x, wr.top, wide + state.pad * 2, wr.bottom - wr.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            });
+            let _ = KillTimer(Some(hwnd), 1);
+            let _ = KillTimer(Some(hwnd), 3);
+            render(hwnd);
+            SetTimer(Some(hwnd), 2, 4000, None);
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            let Some((bw, bh, pad, s, done)) = STATE.with(|st| st.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale, b.done.clone()))) else { return LRESULT(0) };
+            if let Some((_, file)) = done {
+                if let Some(file) = file {
+                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", file.display())).spawn();
+                }
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            let p = POINT { x: x - pad, y: y - pad };
+            let (pause, finish) = buttons(bw, bh, s);
+            let inside = |r: &RECT| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+            if COUNTDOWN.load(Ordering::Relaxed) > 0 {
+                if inside(&finish) {
+                    stop();
+                }
+            } else if inside(&pause) {
+                toggle_pause();
+                render(hwnd);
+            } else if inside(&finish) {
+                stop();
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        // A 4K screen: 1080p at 标准, 720p at 小文件; a small area stays as it is.
+        assert_eq!(fit(3840, 2160, &PRESETS[1]), (1920, 1080));
+        assert_eq!(fit(3840, 2160, &PRESETS[0]), (1280, 720));
+        assert_eq!(fit(801, 601, &PRESETS[1]), (800, 600));
+        // Portrait (a phone-shaped area): long side 1920, like a phone's own video.
+        assert_eq!(fit(1200, 2400, &PRESETS[1]), (960, 1920));
+        assert_eq!(bitrate(1920, 1080, &PRESETS[1]), 2_500_000);
+        assert_eq!(bitrate(320, 240, &PRESETS[1]), 750_000);
+        // 2K: a 3072×1920 laptop screen.
+        assert_eq!(fit(3072, 1920, &PRESETS[3]), (2304, 1440));
+        assert_eq!(fit(2560, 1440, &PRESETS[4]), (2560, 1440));
+        // A window made narrower while recording: bars left and right.
+        let r = letterbox(800, 1000, 1600, 1000);
+        assert_eq!((r.left, r.right, r.top, r.bottom), (400, 1200, 0, 1000));
+        assert_eq!(letterbox(1599, 1000, 1600, 1000).right, 1600);
+    }
+
+    #[test]
+    fn resamples() {
+        let mut out = VecDeque::new();
+        let mut r = Resampler::new(96_000);
+        let input: Vec<[f32; 2]> = (0..960).map(|i| [i as f32, -(i as f32)]).collect();
+        r.push(&input, &mut out);
+        r.push(&input, &mut out);
+        assert_eq!(out.len(), 960 * 2); // half as many frames, both channels
+        assert_eq!(out[2], 2.0);
+        let mut same = VecDeque::new();
+        Resampler::new(48_000).push(&input, &mut same);
+        assert_eq!(same.len(), 1920);
+    }
+}

@@ -20,6 +20,8 @@ mod menu;
 #[cfg(windows)]
 mod pin;
 #[cfg(windows)]
+mod record;
+#[cfg(windows)]
 mod selection;
 #[cfg(windows)]
 mod snip;
@@ -963,9 +965,126 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             std::thread::spawn(move || drop(long_window(&early)));
             long::capture(area, move |rgba, w, h| show_long(&app, rgba, w, h));
         }
+        snip::Action::Record => {
+            let area = windows::Win32::Foundation::RECT { left: shot.origin.0, top: shot.origin.1, right: shot.origin.0 + shot.width as i32, bottom: shot.origin.1 + shot.height as i32 };
+            // A window clicked in the overlay is recorded on its own (even when covered).
+            let window = shot.window.map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+            drop(shot);
+            start_recording(app, area, window);
+        }
     }
     if app.get_webview_window("main").is_none() {
         trim_memory_soon();
+    }
+}
+
+/// "录屏 2026-12-04 14.05.09.mp4"
+#[cfg(windows)]
+fn recording_name() -> String {
+    shot_name().replacen("截图", "录屏", 1).replace(".png", ".mp4")
+}
+
+/// 录屏: records `area` (or `window` alone, wherever it goes) until 完成 (or R in the screenshot
+/// overlay) into the chosen folder, then puts the file on the clipboard so it pastes straight
+/// into a chat.
+#[cfg(windows)]
+fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, window: Option<windows::Win32::Foundation::HWND>) {
+    let p = Prefs::load(app);
+    let opts = record::Options { quality: p.rec_quality, system_audio: p.rec_system, mic: p.rec_mic, countdown: p.rec_countdown.min(10), cursor: p.rec_cursor != 2 };
+    let window = window.map(|h| h.0 as isize);
+    // Click rings are windows of their own, which a window recording does not see.
+    let bar = record::BarOptions { follow: window, clicks: p.rec_cursor == 1 && window.is_none() };
+    let dir = record_dir(app, &p);
+    std::thread::spawn(move || {
+        // The overlay is gone from the screen before the first frame.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let Some(dir) = dir else { return };
+        record::show_bar(area, bar);
+        // A chosen folder may be on a drive that is gone: say so rather than record for nothing.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            record::bar_done(format!("保存位置不可用（{}：{e}），请在设置 →「录屏」里重新选择", dir.display()), None);
+            return;
+        }
+        let path = dir.join(recording_name());
+        let source = match window {
+            Some(h) => record::Source::Window(windows::Win32::Foundation::HWND(h as *mut _)),
+            None => record::Source::Area(area),
+        };
+        match record::record(source, &path, opts) {
+            Ok(done) => {
+                let copied = clipboard_file(&done.path, None).is_ok();
+                let mb = done.bytes as f64 / 1_048_576.0;
+                let what = if copied { "已保存并复制，可直接粘贴发送" } else { "已保存" };
+                let note = done.missing.map(|m| format!("，{m}没录上")).unwrap_or_default();
+                record::bar_done(format!("{what}（{mb:.1} MB{note}）· 点这里查看"), Some(done.path));
+            }
+            Err(e) => record::bar_done(e, None),
+        }
+    });
+}
+
+/// Test instances only (CATHIDE_TEST_NO_KEY): records the main window (not the screen) for
+/// `seconds` at `quality`, with the system sound when `sound`, into .tools\shots\r2, and says
+/// how it went: seconds, bytes, picture size and the CPU time the process used meanwhile.
+#[tauri::command]
+async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, resize: Option<bool>) -> Result<serde_json::Value, String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_none() {
+        return Err("只在测试时可用".into());
+    }
+    #[cfg(windows)]
+    {
+        let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).ok_or("没有主窗口")?;
+        return on_own_thread(move || {
+            let path = PathBuf::from(format!("E:/Projects/CatHide-Windows/.tools/shots/r2/rec-test-{quality}.mp4"));
+            let cpu = || unsafe {
+                use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+                let (mut a, mut b, mut k, mut u) = Default::default();
+                let _ = GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u);
+                let t = |f: windows::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+                t(k) + t(u)
+            };
+            // The test window may start minimized: shown (not activated) so there is a picture.
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_SHOWNOACTIVATE};
+                let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+            }
+            let before = cpu();
+            let resize = resize.unwrap_or(false);
+            std::thread::spawn(move || unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER};
+                let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                let mut r = windows::Win32::Foundation::RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                let (w, hh) = (r.right - r.left, r.bottom - r.top);
+                // Narrower halfway (the video keeps its size, with bars), back at the end.
+                if resize {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(seconds / 2.0));
+                    let _ = SetWindowPos(h, None, 0, 0, w * 6 / 10, hh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    std::thread::sleep(std::time::Duration::from_secs_f64(seconds / 2.0));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+                }
+                record::stop();
+                if resize {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = SetWindowPos(h, None, 0, 0, w, hh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            });
+            let opts = record::Options { quality, system_audio: sound, mic: false, countdown: 0, cursor: true };
+            let done = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts)?;
+            let used = cpu() - before;
+            Ok(serde_json::json!({ "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path }))
+        })
+        .await;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, quality, seconds, sound, resize);
+        Err("仅 Windows 版可用".into())
     }
 }
 
@@ -1311,11 +1430,22 @@ struct Prefs {
     admin_hotkeys: bool,
     /// The exe the helper's scheduled task starts (it must be this one).
     admin_exe: String,
+    /// 录屏画质: 0 小文件, 1 标准, 2 清晰, 3 2K 60, 4 2K 120.
+    rec_quality: u8,
+    /// 录屏声音: what the speakers play, and / or the microphone.
+    rec_system: bool,
+    rec_mic: bool,
+    /// Where recordings go; empty = Videos\猫猫藏藏.
+    rec_dir: String,
+    /// 倒计时 before a recording starts, in seconds (0 = none).
+    rec_countdown: u32,
+    /// The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none.
+    rec_cursor: u8,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tray: true, auto_update: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new() }
+        Prefs { tray: true, auto_update: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0 }
     }
 }
 
@@ -1386,6 +1516,22 @@ struct PrefsState {
     /// 在管理员窗口里也能用快捷键.
     #[serde(rename = "adminHotkeys")]
     admin_hotkeys: bool,
+    /// 录屏: 画质 0–2 and which sound.
+    #[serde(rename = "recQuality")]
+    rec_quality: u8,
+    #[serde(rename = "recSystem")]
+    rec_system: bool,
+    #[serde(rename = "recMic")]
+    rec_mic: bool,
+    /// Where recordings are saved, and whether the user chose it (not the default).
+    #[serde(rename = "recDir")]
+    rec_dir: String,
+    #[serde(rename = "recDirCustom")]
+    rec_dir_custom: bool,
+    #[serde(rename = "recCountdown")]
+    rec_countdown: u32,
+    #[serde(rename = "recCursor")]
+    rec_cursor: u8,
     version: String,
 }
 
@@ -1402,7 +1548,8 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     let admin_hotkeys = p.admin_ready();
     #[cfg(not(windows))]
     let admin_hotkeys = false;
-    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, admin_hotkeys, version }
+    let rec_dir = APP.get().and_then(|app| record_dir(app, p)).map(|d| d.display().to_string()).unwrap_or_default();
+    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, version }
 }
 
 /// Turns 在管理员窗口里也能用快捷键 on (asks for administrator rights once, to create the
@@ -1466,6 +1613,72 @@ fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, St
     p.save(&app);
     p.apply(&app);
     Ok(prefs_state(&p))
+}
+
+/// 录屏 settings: 画质 (0–4), the sound (system / microphone, either, both or none), the
+/// 倒计时 (seconds) and the mouse (0 pointer, 1 pointer and clicks, 2 none).
+#[tauri::command]
+fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countdown: u32, cursor: u8) -> PrefsState {
+    let mut p = Prefs::load(&app);
+    p.rec_quality = quality.min(4);
+    p.rec_system = system;
+    p.rec_mic = mic;
+    p.rec_countdown = countdown.min(10);
+    p.rec_cursor = cursor.min(2);
+    p.save(&app);
+    prefs_state(&p)
+}
+
+/// Videos\猫猫藏藏 (the desktop when there is no Videos folder).
+fn default_record_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().video_dir().or_else(|_| app.path().desktop_dir()).ok().map(|d| d.join("猫猫藏藏"))
+}
+
+/// Where recordings are saved: the folder chosen in 设置 → 录屏, or the default.
+fn record_dir(app: &AppHandle, p: &Prefs) -> Option<PathBuf> {
+    if p.rec_dir.is_empty() {
+        default_record_dir(app)
+    } else {
+        Some(PathBuf::from(&p.rec_dir))
+    }
+}
+
+/// 录屏 → 保存位置 → 更改…: picks a folder (the default again counts as no choice).
+#[tauri::command]
+async fn pick_record_dir(app: AppHandle) -> Result<PrefsState, String> {
+    let handle = app.clone();
+    on_own_thread(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let mut p = Prefs::load(&handle);
+        let mut dialog = handle.dialog().file().set_title("录屏保存位置");
+        if let Some(dir) = record_dir(&handle, &p).filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(dir) = dialog.blocking_pick_folder().and_then(|d| d.into_path().ok()) {
+            p.rec_dir = if Some(&dir) == default_record_dir(&handle).as_ref() { String::new() } else { dir.display().to_string() };
+            p.save(&handle);
+        }
+        Ok(prefs_state(&p))
+    })
+    .await
+}
+
+/// 录屏 → 保存位置 back to Videos\猫猫藏藏.
+#[tauri::command]
+fn reset_record_dir(app: AppHandle) -> PrefsState {
+    let mut p = Prefs::load(&app);
+    p.rec_dir.clear();
+    p.save(&app);
+    prefs_state(&p)
+}
+
+/// 录屏 → 保存位置 → 打开: the folder in Explorer (made first if it isn't there yet).
+#[tauri::command]
+fn open_record_dir(app: AppHandle) -> Result<(), String> {
+    let dir = record_dir(&app, &Prefs::load(&app)).ok_or("找不到保存位置")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("没法打开 {}：{e}", dir.display()))?;
+    std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The screenshot hotkey, saved next to the app's other local data. Default F1, like the Mac app.
@@ -1946,6 +2159,10 @@ fn native_glass_test(what: String) -> Result<(), String> {
             snip::trigger();
         } else if what == "menu" {
             menu::test();
+        } else if what == "record" {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            record::test_bar(windows::Win32::Foundation::RECT { left: w / 4, top: h / 4, right: w * 3 / 4, bottom: h * 3 / 4 });
         } else if what == "picker" {
             snip::test_picker();
             snip::trigger();
@@ -2174,7 +2391,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, popup_glass_frame, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -2238,6 +2455,17 @@ pub fn run() {
         tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         tauri::RunEvent::Exit => {
             let _ = std::fs::remove_dir_all(compressed_dir());
+            // A recording still going is finished properly, so the file plays.
+            #[cfg(windows)]
+            if record::active() {
+                record::stop();
+                for _ in 0..50 {
+                    if !record::active() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
         }
         _ => {}
     });

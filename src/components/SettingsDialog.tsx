@@ -9,6 +9,13 @@ import { SnipKey } from "./SnipKey";
 import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { useSnipHotkey } from "../lib/snipHotkey";
 import { Glass } from "./Glass";
+import { Combo } from "./Combo";
+
+const REC_QUALITY = ["小文件 · 每分钟约 8 MB", "标准 · 每分钟约 19 MB", "清晰 · 60 帧 · 每分钟约 38 MB", "2K · 60 帧 · 每分钟约 60 MB", "2K · 120 帧 · 每分钟约 90 MB"];
+/** Index: 1 = system sound, 2 = microphone. */
+const REC_SOUND = ["不录声音", "只录系统声音", "只录麦克风", "系统声音和麦克风"];
+const REC_COUNTDOWN: [number, string][] = [[0, "不倒计时"], [3, "3 秒"], [5, "5 秒"], [10, "10 秒"]];
+const REC_CURSOR = ["显示鼠标指针", "显示指针和点击效果", "不显示鼠标指针"];
 
 interface Props {
   shortcuts: ShortcutStore;
@@ -117,7 +124,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             <h3>截图与划词</h3>
             <SnipKey>
               截图快捷键
-              <Help>在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 O 识别文字、按 T 把译文直接替换到截图里，按 E 送进这里精修。</Help>
+              <Help>在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 O 识别文字、按 T 把译文直接替换到截图里，按 R 录屏，按 E 送进这里精修。</Help>
             </SnipKey>
             <SnipKey kind="select">
               划词翻译快捷键
@@ -136,6 +143,83 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
                 {!prefs.adminBusy && prefs.adminMessage && <small className="warn">{prefs.adminMessage}</small>}
               </div>
             )}
+          </section>
+        )}
+
+        {snip.available && prefs.available && (
+          <section className="settings-sec">
+            <h3>录屏</h3>
+            <div className="switch-row">
+              <span>
+                画质
+                <Help>按截图快捷键后：框选区域再按 R 录这块区域；点一下某个窗口再按 R 只录这个窗口（被别的窗口挡住也照样录，窗口关掉就自动结束）；什么都不选直接按 R 录整个屏幕。点「完成」结束，录制中照样能截图演示，截图界面里再按 R 也能结束。视频自动复制，可以直接粘贴发到微信。小文件最大 720p，标准和清晰最大 1080p，2K 最大 1440p；帧率不会超过屏幕的刷新率（60Hz 屏幕选 120 帧也按 60 帧录）。画面不怎么动时，文件比这里写的小得多。发微信用「标准」就够清楚。</Help>
+              </span>
+              <span className="rec-pick">
+                <Combo ariaLabel="录屏画质" value={REC_QUALITY[prefs.recQuality] ?? REC_QUALITY[1]} options={REC_QUALITY} onChange={(v) => prefs.setRecord({ recQuality: Math.max(0, REC_QUALITY.indexOf(v)) })} />
+              </span>
+            </div>
+            <div className="switch-row">
+              <span>
+                声音
+                <Help>系统声音是电脑正在播放的声音（视频、游戏、通话里对方的声音），麦克风是你说的话。</Help>
+              </span>
+              <span className="rec-pick">
+                <Combo
+                  ariaLabel="录屏声音"
+                  value={REC_SOUND[(prefs.recSystem ? 1 : 0) + (prefs.recMic ? 2 : 0)]}
+                  options={REC_SOUND}
+                  onChange={(v) => {
+                    const i = Math.max(0, REC_SOUND.indexOf(v));
+                    prefs.setRecord({ recSystem: (i & 1) !== 0, recMic: (i & 2) !== 0 });
+                  }}
+                />
+              </span>
+            </div>
+            <div className="switch-row">
+              <span>
+                鼠标
+                <Help>点击效果会在每次按下鼠标的地方画一个圆圈，方便看清点了哪里；只录一个窗口时不显示点击效果。</Help>
+              </span>
+              <span className="rec-pick">
+                <Combo ariaLabel="录屏鼠标" value={REC_CURSOR[prefs.recCursor] ?? REC_CURSOR[0]} options={REC_CURSOR} onChange={(v) => prefs.setRecord({ recCursor: Math.max(0, REC_CURSOR.indexOf(v)) })} />
+              </span>
+            </div>
+            <div className="switch-row">
+              <span>
+                倒计时
+                <Help>开始录屏前先倒数几秒，留时间准备；倒数时点「取消」就不录了。</Help>
+              </span>
+              <span className="rec-pick">
+                <Combo
+                  ariaLabel="录屏倒计时"
+                  value={(REC_COUNTDOWN.find(([n]) => n === prefs.recCountdown) ?? REC_COUNTDOWN[0])[1]}
+                  options={REC_COUNTDOWN.map(([, t]) => t)}
+                  onChange={(v) => prefs.setRecord({ recCountdown: (REC_COUNTDOWN.find(([, t]) => t === v) ?? REC_COUNTDOWN[0])[0] })}
+                />
+              </span>
+            </div>
+            <div className="switch-row">
+              <span>
+                保存位置
+                <small className="rec-dir" title={prefs.recDir}>
+                  {prefs.recDir}
+                </small>
+              </span>
+              <span className="rec-dir-actions">
+                {prefs.recDirCustom && (
+                  <button className="icon-btn" onClick={prefs.resetRecordDir} aria-label="恢复默认保存位置" data-tip="恢复默认（视频\猫猫藏藏）">
+                    <RotateCcw size={14} strokeWidth={2} />
+                  </button>
+                )}
+                <button className="btn small" onClick={prefs.openRecordDir}>
+                  打开
+                </button>
+                <button className="btn small" onClick={prefs.pickRecordDir}>
+                  更改…
+                </button>
+              </span>
+            </div>
+            {prefs.recMessage && <small className="warn">{prefs.recMessage}</small>}
           </section>
         )}
 

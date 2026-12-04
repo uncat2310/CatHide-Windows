@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus as gp;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -370,6 +371,23 @@ pub fn test_bar(area: RECT) {
 /// to the window with per-pixel alpha.
 unsafe fn render_bar(hwnd: HWND) {
     let Some((bw, bh, pad, s)) = BAR.with(|b| b.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale))) else { return };
+    let dump = TEST_DUMP.swap(false, Ordering::Relaxed);
+    let pixels = paint_glass_bar(hwnd, bw, bh, pad, s, &|g, r, dark| {
+        let n = TAKEN.load(Ordering::Relaxed);
+        let layout = gp::RectF { X: r.left as f32, Y: r.top as f32, Width: (r.right - r.left) as f32, Height: (r.bottom - r.top) as f32 };
+        bar_text(g, &format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束"), layout, layout.Height * 0.36, if dark { 0xF5FFFFFF } else { 0xF01C1C1E }, true);
+    });
+    if let (true, Some(out)) = (dump, pixels) {
+        if let Ok(png) = crate::encode_png((bw + pad * 2) as u32, (bh + pad * 2) as u32, &crate::glass::over_grey(&out)) {
+            let _ = std::fs::write(TEST_OUT, png);
+        }
+    }
+}
+
+/// A glass bar window's picture: glass made from what is behind it now, with a soft shadow;
+/// `draw` puts the content on it (GDI+ on the premultiplied pixels; the panel's rectangle and
+/// whether the theme is dark). Hands it to the layered window and returns the pixels.
+pub(crate) unsafe fn paint_glass_bar(hwnd: HWND, bw: i32, bh: i32, pad: i32, s: f32, draw: &dyn Fn(*mut gp::GpGraphics, RECT, bool)) -> Option<Vec<u8>> {
     let mut wr = RECT::default();
     let _ = GetWindowRect(hwnd, &mut wr);
     let (px, py) = (wr.left + pad, wr.top + pad);
@@ -379,7 +397,7 @@ unsafe fn render_bar(hwnd: HWND) {
     let back: Vec<u8> = grab(back_rect).iter().flat_map(|p| p.to_le_bytes()).collect();
     let (gw, gh) = ((bw + m * 2) as usize, (bh + m * 2) as usize);
     if back.len() != gw * gh * 4 {
-        return;
+        return None;
     }
     let dark = crate::glass::dark();
     let radius = bh as f32 / 2.0;
@@ -395,60 +413,69 @@ unsafe fn render_bar(hwnd: HWND) {
         ..Default::default()
     };
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut result = None;
     if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
         let old = SelectObject(mem, bmp.into());
         let out = std::slice::from_raw_parts_mut(bits as *mut u8, (ww * wh * 4) as usize);
         out.copy_from_slice(&pixels);
-        draw_bar_text(bits as *mut u8, ww, wh, RECT { left: pad, top: pad, right: pad + bw, bottom: pad + bh }, dark);
-        if TEST_DUMP.swap(false, Ordering::Relaxed) {
-            if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &crate::glass::over_grey(out)) {
-                let _ = std::fs::write(TEST_OUT, png);
-            }
+        let mut image = std::ptr::null_mut();
+        if gp::GdipCreateBitmapFromScan0(ww, wh, ww * 4, 0x000E_200B, Some(bits as *mut u8), &mut image) == gp::Ok {
+            let mut g = std::ptr::null_mut();
+            gp::GdipGetImageGraphicsContext(image as *mut gp::GpImage, &mut g);
+            gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAliasGridFit);
+            gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+            draw(g, RECT { left: pad, top: pad, right: pad + bw, bottom: pad + bh }, dark);
+            gp::GdipDeleteGraphics(g);
+            gp::GdipDisposeImage(image as *mut gp::GpImage);
         }
         let size = SIZE { cx: ww, cy: wh };
         let src = POINT::default();
         let pos = POINT { x: wr.left, y: wr.top };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        result = Some(out.to_vec());
         SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());
     }
     let _ = DeleteDC(mem);
     ReleaseDC(None, screen);
+    result
 }
 
-/// "长截图 · 已截 3 屏" and the hint, on the glass (GDI+ onto the premultiplied pixels).
-unsafe fn draw_bar_text(bits: *mut u8, w: i32, h: i32, r: RECT, dark: bool) {
-    use windows::Win32::Graphics::GdiPlus as gp;
-    let mut bmp = std::ptr::null_mut();
-    if gp::GdipCreateBitmapFromScan0(w, h, w * 4, 0x000E_200B, Some(bits), &mut bmp) != gp::Ok {
-        return;
-    }
-    let mut g = std::ptr::null_mut();
-    gp::GdipGetImageGraphicsContext(bmp as *mut gp::GpImage, &mut g);
-    gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAliasGridFit);
+/// One line of text on a glass bar, centred (or left-aligned) and centred vertically.
+pub(crate) unsafe fn bar_text(g: *mut gp::GpGraphics, text: &str, layout: gp::RectF, px: f32, argb: u32, centre: bool) {
     let mut family = std::ptr::null_mut();
-    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain([0]).collect();
-    gp::GdipCreateFontFamilyFromName(windows::core::PCWSTR(face.as_ptr()), std::ptr::null_mut(), &mut family);
-    let bh = (r.bottom - r.top) as f32;
+    gp::GdipCreateFontFamilyFromName(windows::core::w!("Microsoft YaHei UI"), std::ptr::null_mut(), &mut family);
     let mut font = std::ptr::null_mut();
-    gp::GdipCreateFont(family, bh * 0.36, 0, gp::UnitPixel, &mut font);
+    gp::GdipCreateFont(family, px, 0, gp::UnitPixel, &mut font);
     let mut format = std::ptr::null_mut();
-    gp::GdipCreateStringFormat(0, 0, &mut format);
-    gp::GdipSetStringFormatAlign(format, gp::StringAlignmentCenter);
+    gp::GdipCreateStringFormat(0x0000_1000, 0, &mut format); // no wrapping
+    gp::GdipSetStringFormatAlign(format, if centre { gp::StringAlignmentCenter } else { gp::StringAlignmentNear });
     gp::GdipSetStringFormatLineAlign(format, gp::StringAlignmentCenter);
+    gp::GdipSetStringFormatTrimming(format, gp::StringTrimmingEllipsisCharacter);
     let mut brush = std::ptr::null_mut();
-    gp::GdipCreateSolidFill(if dark { 0xF5FFFFFF } else { 0xF01C1C1E }, &mut brush);
-    let n = TAKEN.load(Ordering::Relaxed);
-    let text: Vec<u16> = format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束").encode_utf16().collect();
-    let layout = gp::RectF { X: r.left as f32, Y: r.top as f32, Width: (r.right - r.left) as f32, Height: bh };
+    gp::GdipCreateSolidFill(argb, &mut brush);
+    let text: Vec<u16> = text.encode_utf16().collect();
     gp::GdipDrawString(g, windows::core::PCWSTR(text.as_ptr()), text.len() as i32, font, &layout, format, brush as *mut gp::GpBrush);
     gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
     gp::GdipDeleteStringFormat(format);
     gp::GdipDeleteFont(font);
     gp::GdipDeleteFontFamily(family);
-    gp::GdipDeleteGraphics(g);
-    gp::GdipDisposeImage(bmp as *mut gp::GpImage);
+}
+
+/// A filled capsule (button) on a glass bar.
+pub(crate) unsafe fn pill(g: *mut gp::GpGraphics, r: gp::RectF, argb: u32) {
+    let d = r.Height;
+    let mut path = std::ptr::null_mut();
+    gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
+    gp::GdipAddPathArc(path, r.X, r.Y, d, d, 90.0, 180.0);
+    gp::GdipAddPathArc(path, r.X + r.Width - d, r.Y, d, d, 270.0, 180.0);
+    gp::GdipClosePathFigure(path);
+    let mut brush = std::ptr::null_mut();
+    gp::GdipCreateSolidFill(argb, &mut brush);
+    gp::GdipFillPath(g, brush as *mut gp::GpBrush, path);
+    gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
+    gp::GdipDeletePath(path);
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
