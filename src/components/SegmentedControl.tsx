@@ -16,10 +16,7 @@ interface Props<T extends string> {
   segment: number;
 }
 
-/**
- * glisse's segmented control (its thumb lifts into a lens while held), typed to our values.
- * It keeps bending although the page turns refraction off: a small control costs little.
- */
+/** glisse's segmented control (its thumb lifts into a lens while held), typed to our values. */
 export function SegmentedControl<T extends string>({ options, value, onChange, ariaLabel, title, segment }: Props<T>) {
   return (
     <GlassSegments
@@ -29,7 +26,6 @@ export function SegmentedControl<T extends string>({ options, value, onChange, a
       onValueChange={(v) => onChange(v as T)}
       aria-label={ariaLabel}
       data-tip={title}
-      data-glisse-refraction="on"
       style={{ flex: "none", ["--lg-tab-width" as string]: `${segment}px` }}
     />
   );

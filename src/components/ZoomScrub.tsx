@@ -89,7 +89,7 @@ export function ZoomScrub() {
           <ZoomIn size={13} strokeWidth={2.1} />
         </span>
       </div>
-      <Glass data-glisse-refraction="on" className={lens.on ? "zs-lens on" : "zs-lens"} style={{ transform: `translateX(${lens.x}px)` }} aria-hidden />
+      <Glass className={lens.on ? "zs-lens on" : "zs-lens"} style={{ transform: `translateX(${lens.x}px)` }} aria-hidden />
     </div>
   );
 }

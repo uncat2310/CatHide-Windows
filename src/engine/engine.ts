@@ -24,6 +24,8 @@ const MAX_ZOOM = 8;
 const MAX_FIT = 2;
 const ZOOM_STEP = 1.25;
 const TOP_INSET = 54;
+/** Height over width above which a picture may be shown as a long screenshot (phones are ~2.2). */
+const LONG_ASPECT = 2.5;
 
 /**
  * Drives the frame loop: steps springs, lets controls update, and re-renders the image only when
@@ -214,11 +216,14 @@ export class GlassEngine {
     return { zoom: fit, fit, mode: "fit", x: (this.canvas.clientWidth - iw * fit) / 2, y: TOP_INSET + (vh - ih * fit) / 2 };
   }
 
-  /** Fitting the width would make it more than about two screens tall. */
+  /**
+   * A long screenshot: much taller than wide (a portrait photo or a phone screenshot is not,
+   * however short the window), and fitting the width would make it about two screens tall.
+   */
   private isLong() {
     if (!this.image) return false;
-    const [, ih] = visibleSize(this.image);
-    return ih * this.longScale() > this.viewportHeight() * 2;
+    const [iw, ih] = visibleSize(this.image);
+    return ih / Math.max(1, iw) > LONG_ASPECT && ih * this.longScale() > this.viewportHeight() * 2;
   }
 
   private longScale() {

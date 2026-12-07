@@ -79,7 +79,7 @@ export function TitleBar(p: Props) {
 function MacTitleBar(p: Props) {
   return (
     <header className="titlebar mac" data-tauri-drag-region>
-      {p.hasImage && <Toolbar aria-label="文件" items={[fileGroup(p), <ExportMenu key="export" {...p} />, [settingsItem(p)]]} />}
+      {p.hasImage && <Toolbar aria-label="文件" items={[[...fileGroup(p), settingsItem(p)], <ExportMenu key="export" {...p} />]} />}
       {p.hasImage && p.title && (
         <div className="tb-center" data-tauri-drag-region>
           <Glass className="capsule tb-title">
@@ -96,10 +96,11 @@ function MacTitleBar(p: Props) {
 }
 
 /**
- * Windows: the two toolbars hug the centred file name — [file · theme] [name] [edit] — so the
- * middle reads as one balanced group, while the corners hold the app icon (left) and the
- * caption buttons (right), as in other Windows apps. The theme toggle lives in the left toolbar,
- * or next to the caption buttons on the home screen.
+ * Windows: the toolbars hug the centred file name — [back · open · theme · settings] [导出]
+ * [name] [edit] — so the middle reads as one balanced group, while the corners hold the app icon
+ * (left) and the caption buttons (right), as in other Windows apps. 导出, the one action that
+ * opens a menu, stands on its own after the left group. The theme toggle lives in the left
+ * toolbar, or next to the caption buttons on the home screen.
  */
 function WinTitleBar(p: Props) {
   return (
@@ -109,7 +110,7 @@ function WinTitleBar(p: Props) {
           <img src={appIcon} alt="" width={20} height={20} draggable={false} data-tauri-drag-region />
           <span data-tauri-drag-region>猫猫藏藏</span>
         </div>
-        {p.hasImage && <Toolbar aria-label="文件" items={[fileGroup(p), <ExportMenu key="export" {...p} />, [themeItem(p), settingsItem(p)]]} />}
+        {p.hasImage && <Toolbar aria-label="文件" items={[[...fileGroup(p), themeItem(p), settingsItem(p)], <ExportMenu key="export" {...p} />]} />}
       </div>
       <div className="tb-center" data-tauri-drag-region>
         {p.hasImage && p.title && (

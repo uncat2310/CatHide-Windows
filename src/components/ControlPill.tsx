@@ -157,7 +157,6 @@ function BrushSize({ size, eraser, disabled, onChange }: { size: number; eraser:
       </span>
       <Slider
         className="brush-slider"
-        data-glisse-refraction="on"
         min={MIN_BRUSH}
         max={MAX_BRUSH}
         value={size}

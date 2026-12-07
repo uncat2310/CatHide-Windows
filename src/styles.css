@@ -33,9 +33,9 @@
        hairline stroke. Every panel, dialog, menu, list, tooltip and banner (.acrylic, --acrylic-*).
      液态玻璃 (liquid): glisse's Apple Liquid Glass — the editor's bars, title and Dock over the
        picture, and its controls (segmented controls, slider, toolbars, menu); themed only through
-       its --lg-* properties, here and in each theme. Its glass bends what is behind it only on the
-       small controls (data-glisse-refraction: off on <html>, on for segments, slider and zoom lens):
-       bending the large bars costs Chromium most of every frame. */
+       its --lg-* properties, here and in each theme. Refraction is off (data-glisse-refraction on
+       <html>): bending the large bars costs Chromium most of every frame, and a lens lifted inside
+       a bar would bend only the bar's own empty layer, which comes out grey. Lenses still magnify. */
   --lg-fill: var(--accent);
   --acrylic-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0.33 0.33 0.33 0 0 0.33 0.33 0.33 0 0 0.33 0.33 0.33 0 0 0 0 0 0 0.035'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   --acrylic-fill: linear-gradient(rgba(252, 252, 252, 0.72), rgba(252, 252, 252, 0.72));
@@ -186,6 +186,14 @@ button:disabled { cursor: default; }
   height: 48px; padding: 0 0 0 8px; display: grid; column-gap: 14px;
   grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
 }
+/* glisse draws a toolbar's groups and a lone button (导出) in its field glass, grey and brightened
+   in dark mode, while the title, the bottom bar and the Dock are its surface glass. Over a light
+   picture the bar then reads half light, half dark: here they take the surface glass too, the
+   values the page sets (inherit), so every bar is the same glass in either theme. */
+.titlebar :is(.lg-toolbar-group, .lg-button).lg-glass {
+  --lg-glass: inherit; --lg-glass-active: inherit; --lg-saturate: inherit; --lg-gain: inherit;
+  --lg-rim-shine: inherit; --lg-rim-lit: inherit;
+}
 /* Each side pins its corner item outward and its toolbar inward, next to the title. */
 .tb-side { display: flex; align-items: center; justify-content: space-between; gap: 14px; height: 100%; min-width: 0; }
 .tb-side.right.at-home { justify-content: flex-end; gap: 0; }
@@ -297,7 +305,10 @@ button:disabled { cursor: default; }
 .brush-dot-box { width: 18px; height: 18px; display: grid; place-items: center; flex: none; }
 .brush-dot { border-radius: 50%; background: var(--fg-88); }
 .brush-dot.eraser { background: var(--fg-30); box-shadow: inset 0 0 0 1px var(--fg-88); }
-.brush-slider { width: 84px; }
+/* glisse's slider is iOS-sized (a 36 × 24 thumb on a 40px row) and has no size of its own; drawn
+   at three quarters it matches the bar's small segmented controls. glisse measures a control's
+   page scale, so its lens still lines up. 84px wide as laid out; the margins take back the rest. */
+.brush-slider { width: 112px; scale: 0.75; margin: -5px -14px; }
 .brush-value, .brush-input {
   width: 36px; height: 22px; border: 0; border-radius: 6px; background: transparent; padding: 0;
   font: 600 12.5px var(--ui); font-variant-numeric: tabular-nums; color: var(--fg); text-align: center; cursor: default; text-shadow: var(--halo);
