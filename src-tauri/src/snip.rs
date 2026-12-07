@@ -1172,10 +1172,16 @@ struct Overlay {
     inplace_target: Option<&'static str>,
     inplace_chips: Vec<(RECT, &'static str)>,
     /// The language picker's track, the language shown on it, and whether its bead is being
-    /// pressed or dragged (it is a magnifying lens then; the language changes on release).
+    /// pressed or dragged (it lifts into a lens then; the language changes on release).
     inplace_track: Option<RECT>,
     inplace_current: &'static str,
     seg_drag: bool,
+    /// The bead's springs, as glisse's segmented control: its slide along the track (pixels from
+    /// the first slot; NaN until the picker is first drawn) and its lift into a lens (0–1), each
+    /// with its speed; and when they last stepped.
+    seg_x: (f32, f32),
+    seg_lift: (f32, f32),
+    seg_tick: Option<std::time::Instant>,
     hover: Option<RECT>,
     sel: Option<RECT>,
     drag: Drag,
@@ -1217,6 +1223,14 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 /// The accent blue as ARGB.
 const ACCENT: u32 = 0xFF0A84FF;
+/// glisse's segmented-control springs (stiffness, damping): slide, then lift; at rest and while
+/// the bead is held.
+const SEG_REST: [f32; 4] = [1024.0, 58.9, 676.0, 47.8];
+const SEG_HELD: [f32; 4] = [2500.0, 94.0, 576.0, 44.2];
+/// How far glisse's segmented lens grows past its thumb when lifted, in points.
+const SEG_GROW: (f32, f32) = (24.0, 16.0);
+/// Frames of the bead's springs while they move.
+const SEG_TIMER: usize = 3;
 
 fn rect(a: POINT, b: POINT) -> RECT {
     RECT { left: a.x.min(b.x), top: a.y.min(b.y), right: a.x.max(b.x), bottom: a.y.max(b.y) }
@@ -1312,6 +1326,9 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             inplace_track: None,
             inplace_current: "zh",
             seg_drag: false,
+            seg_x: (f32::NAN, 0.0),
+            seg_lift: (0.0, 0.0),
+            seg_tick: None,
             hover,
             sel: None,
             drag: Drag::None,
@@ -1843,7 +1860,7 @@ impl Overlay {
                     rgb(255, 255, 255)
                 } else if item == Item::Copy {
                     if d { rgb(69, 214, 120) } else { rgb(22, 150, 72) }
-                } else if item == Item::Tool(Tool::Pen) || (item == Item::Record && crate::record::active()) {
+                } else if item == Item::Record && crate::record::active() {
                     if d { rgb(255, 108, 100) } else { rgb(222, 60, 52) }
                 } else if d {
                     rgb(232, 232, 232)
@@ -2104,7 +2121,11 @@ impl Overlay {
     unsafe fn paint_inplace_status(&mut self, dc: HDC) {
         self.inplace_chips.clear();
         self.inplace_track = None;
-        let (Some(ip), Some(sel)) = (self.inplace.as_ref(), self.sel) else { return };
+        let (Some(ip), Some(sel)) = (self.inplace.as_ref(), self.sel) else {
+            self.seg_x = (f32::NAN, 0.0);
+            self.seg_lift = (0.0, 0.0);
+            return;
+        };
         let total = ip.blocks.len();
         let done = ip.translated.iter().filter(|t| t.is_some()).count();
         let failed = matches!(ip.status, InPlaceStatus::Failed(_));
@@ -2147,14 +2168,19 @@ impl Overlay {
         }
         self.inplace_track = Some(track);
         let index = CHIPS.iter().position(|(c, _)| *c == current).unwrap_or(0) as i32;
-        // The bead: on the current language, or under the pointer while dragged.
-        let bead_x = if self.seg_drag {
-            (self.mouse.x - seg / 2).clamp(track.left + self.px(2.0), track.right - self.px(2.0) - seg)
+        // The bead, as glisse's segmented control: a white thumb on the current language; held,
+        // it follows the pointer and lifts into a lens, on springs (step_bead).
+        let first = track.left + self.px(2.0);
+        let to = if self.seg_drag { (self.mouse.x - seg / 2 - first).clamp(0, track.right - self.px(2.0) - seg - first) } else { index * seg } as f32;
+        let moving = self.step_bead(to);
+        if moving {
+            SetTimer(Some(self.hwnd), SEG_TIMER, 15, None);
         } else {
-            track.left + self.px(2.0) + index * seg
-        };
+            let _ = KillTimer(Some(self.hwnd), SEG_TIMER);
+        }
+        let lift = self.seg_lift.0.max(0.0);
+        let bead_x = first + self.seg_x.0.round() as i32;
         let bead = RECT { left: bead_x, top: track.top + self.px(2.0), right: bead_x + seg, bottom: track.bottom - self.px(2.0) };
-        let under = ((bead_x + seg / 2 - track.left - self.px(2.0)) / seg).clamp(0, CHIPS.len() as i32 - 1) as usize;
         {
             let g = Gfx::new(dc);
             g.glass_shadow(r, (r.bottom - r.top) as f32 / 2.0, self.scale);
@@ -2165,14 +2191,15 @@ impl Overlay {
             if failed {
                 g.round_rect(r, (r.bottom - r.top) as f32 / 2.0, 0xC8B3261E, None);
             }
-            let th = (track.bottom - track.top) as f32 / 2.0;
-            // The track, set into the glass; the bead raised on it, lit from above.
-            g.round_rect(track, th, if self.dark { 0x24FFFFFF } else { 0x16000000 }, Some((if self.dark { 0x18FFFFFF } else { 0x14000000 }, 0.6 * self.scale)));
-            if !self.seg_drag {
-                let bh = (bead.bottom - bead.top) as f32 / 2.0;
-                g.round_rect(bead, bh, if self.dark { 0x4CFFFFFF } else { 0xF8FFFFFF }, Some((if self.dark { 0x30FFFFFF } else { 0x22000000 }, 0.6 * self.scale)));
-                let shine = RECT { left: bead.left + self.px(3.0), top: bead.top + self.px(1.0), right: bead.right - self.px(3.0), bottom: bead.top + (bead.bottom - bead.top) / 2 };
-                g.round_rect(shine, bh * 0.8, if self.dark { 0x1AFFFFFF } else { 0x50FFFFFF }, None);
+            // glisse's track: iOS's fill on a light page, the glass alone on a dark one; its thumb
+            // white (light) or a light veil (dark), fading as it lifts.
+            if !self.dark {
+                g.round_rect(track, (track.bottom - track.top) as f32 / 2.0, 0x1F767680, None);
+            }
+            let fade = (1.0 - lift).clamp(0.0, 1.0);
+            if fade > 0.0 {
+                let (rgb, alpha) = if self.dark { (0x00EBEBF5u32, 0.3) } else { (0x00FFFFFF, 1.0) };
+                g.round_rect(bead, (bead.bottom - bead.top) as f32 / 2.0, rgb | (((alpha * fade * 255.0) as u32) << 24), None);
             }
         }
         SetBkMode(dc, TRANSPARENT);
@@ -2180,26 +2207,52 @@ impl Overlay {
         let strong = if self.dark || failed { rgb(255, 255, 255) } else { rgb(28, 28, 30) };
         SetTextColor(dc, strong);
         DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        for (k, ((cr, _), (_, label))) in self.inplace_chips.clone().iter().zip(CHIPS).enumerate() {
+        // Every label in full colour, as glisse's segmented control.
+        for ((cr, _), (_, label)) in self.inplace_chips.clone().iter().zip(CHIPS) {
             let mut rc = *cr;
-            let on = k == under;
-            SetTextColor(dc, if on { strong } else if self.dark { rgb(196, 196, 202) } else { rgb(86, 86, 92) });
             DrawTextW(dc, &mut wide(label), &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         SelectObject(dc, old);
-        // Pressed or dragged: the bead is a lens, what is under it (the labels) enlarged and
-        // bent at its rim, popping out of the track.
-        if self.seg_drag {
-            let (lw2, lh2) = ((seg as f32 * 1.22) as i32, ((track.bottom - track.top) as f32 * 1.55) as i32);
-            let (cx, cy) = (bead.left + seg / 2, (track.top + track.bottom) / 2);
-            let lens = RECT { left: cx - lw2 / 2, top: cy - lh2 / 2, right: cx - lw2 / 2 + lw2, bottom: cy - lh2 / 2 + lh2 };
-            self.lens(dc, lens, lh2 as f32 / 2.0);
+        // Lifted, the thumb is a lens grown by glisse's amount about its centre.
+        if lift > 0.01 {
+            let (w0, h0) = ((bead.right - bead.left) as f32, (bead.bottom - bead.top) as f32);
+            let (lw2, lh2) = (w0 + SEG_GROW.0 * self.scale * lift, h0 + SEG_GROW.1 * self.scale * lift);
+            let (cx, cy) = ((bead.left + bead.right) as f32 / 2.0, (bead.top + bead.bottom) as f32 / 2.0);
+            let lens = RECT { left: (cx - lw2 / 2.0).round() as i32, top: (cy - lh2 / 2.0).round() as i32, right: (cx + lw2 / 2.0).round() as i32, bottom: (cy + lh2 / 2.0).round() as i32 };
+            self.lens(dc, lens, lh2 / 2.0, lift.min(1.0));
         }
     }
 
-    /// The segmented picker's lens at `r`: the back buffer under it, magnified and bent
-    /// (glass::liquid), over a soft shadow.
-    unsafe fn lens(&mut self, dc: HDC, r: RECT, radius: f32) {
+    /// Steps the bead's springs toward slot offset `to` (lifted while held); true while they move.
+    fn step_bead(&mut self, to: f32) -> bool {
+        let now = std::time::Instant::now();
+        let dt = self.seg_tick.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.05));
+        self.seg_tick = Some(now);
+        if self.seg_x.0.is_nan() {
+            self.seg_x = (to, 0.0);
+        }
+        let k = if self.seg_drag { SEG_HELD } else { SEG_REST };
+        let up = if self.seg_drag { 1.0 } else { 0.0 };
+        let n = (dt * 480.0).ceil() as usize;
+        for _ in 0..n {
+            let h = dt / n as f32;
+            for (s, goal, stiff, damp) in [(&mut self.seg_x, to, k[0], k[1]), (&mut self.seg_lift, up, k[2], k[3])] {
+                s.1 += (-stiff * (s.0 - goal) - damp * s.1) * h;
+                s.0 += s.1 * h;
+            }
+        }
+        let still = (self.seg_x.0 - to).abs() < 0.3 && self.seg_x.1.abs() < 6.0 && (self.seg_lift.0 - up).abs() < 0.005 && self.seg_lift.1.abs() < 0.1;
+        if still {
+            self.seg_x = (to, 0.0);
+            self.seg_lift = (up, 0.0);
+            self.seg_tick = None;
+        }
+        !still
+    }
+
+    /// The picker's lifted lens at `r` (glass::liquid over what is drawn there), with glisse's
+    /// shadow on a light page (0 7 11 at 11 %), both as far in as its `lift`.
+    unsafe fn lens(&mut self, dc: HDC, r: RECT, radius: f32, lift: f32) {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let m = self.px(8.0);
         let (x0, y0) = ((r.left - m).max(0), (r.top - m).max(0));
@@ -2210,10 +2263,14 @@ impl Overlay {
         let _ = GdiFlush();
         let back = crop(self.back.pixels(), self.w, x0, y0, x1, y1);
         let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        let glass = crate::glass::liquid(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, 1.28);
-        {
+        let glass = crate::glass::liquid(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, lift);
+        if !self.dark {
             let g = Gfx::new(dc);
-            g.glass_shadow(r, radius, self.scale);
+            for (grow, alpha) in [(5.5f32, 0.035f32), (3.0, 0.04), (1.0, 0.035)] {
+                let (gr, dy) = (grow * self.scale, 7.0 * self.scale * lift);
+                let rr = RECT { left: r.left - gr as i32, top: r.top - gr as i32 + dy as i32, right: r.right + gr as i32, bottom: r.bottom + gr as i32 + dy as i32 };
+                g.round_rect(rr, radius + gr, ((alpha * lift * 255.0) as u32) << 24, None);
+            }
         }
         let _ = GdiFlush();
         let (sw, sh) = (self.w, self.h);
@@ -2819,6 +2876,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with(|o| o.finish(None));
                 }
             }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == SEG_TIMER => {
+            redraw();
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIP_TIMER => {

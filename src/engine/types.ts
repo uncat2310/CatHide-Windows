@@ -1,14 +1,5 @@
 import { rotatedSize, type CropRect, type Rotation } from "../lib/crop";
 
-/** A glass panel on screen, in CSS pixels (centre, half size, corner radius). */
-export interface GlassShape {
-  cx: number;
-  cy: number;
-  hw: number;
-  hh: number;
-  radius: number;
-}
-
 /** Image placement: screen position of the image's top-left corner and its scale, in CSS px. */
 export interface View {
   x: number;

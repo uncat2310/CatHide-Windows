@@ -1,7 +1,7 @@
 import { Copy, Eye, Languages, ListCollapse, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useEngine } from "../engine/EngineContext";
-import type { GlassShape, View } from "../engine/types";
+import type { View } from "../engine/types";
 import { outputSize } from "../lib/export";
 import type { ImageItem } from "../lib/images";
 import { css, FONT, type InPlace } from "../lib/inplace";
@@ -13,31 +13,13 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
   const engine = useEngine();
   const [view, setView] = useState<View>(engine.view);
   useEffect(() => engine.onView((v) => setView({ ...v })), [engine]);
-  // The glass bars bend what is under them: the translations leave holes where they are, so a
-  // bar shows the picture through its glass as usual.
-  const [shapes, setShapes] = useState<GlassShape[]>([]);
-  useEffect(() => {
-    let last = "";
-    const look = () => {
-      const now = engine.glassShapes();
-      const key = now.map((s) => `${s.cx | 0},${s.cy | 0},${s.hw | 0},${s.hh | 0}`).join(";");
-      if (key !== last) {
-        last = key;
-        setShapes(now);
-      }
-    };
-    look();
-    const t = window.setInterval(look, 200);
-    return () => clearInterval(t);
-  }, [engine]);
   const [ow, oh] = outputSize(item);
   const z = view.zoom;
-  const clip = holes(shapes, view.x, view.y, ow * z, oh * z);
   const items = state.fits.flatMap((f, i) => (f ? [{ f, b: state.blocks[i], i }] : []));
   // All the backgrounds (the picture with the text erased, or a card), then all the text (as in
   // the exported picture), so a background never covers a neighbour's words.
   return (
-    <div className="tl-layer" style={{ left: view.x, top: view.y, width: ow * z, height: oh * z, clipPath: clip }} aria-hidden>
+    <div className="tl-layer" style={{ left: view.x, top: view.y, width: ow * z, height: oh * z }} aria-hidden>
       {items.map(({ f, b, i }) =>
         b.patch ? (
           <img
@@ -81,21 +63,6 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
       )}
     </div>
   );
-}
-
-/** A clip-path: the layer's box with a rounded hole for each glass panel over it (even-odd). */
-function holes(shapes: GlassShape[], x0: number, y0: number, w: number, h: number) {
-  const over = shapes.filter((s) => s.cx + s.hw > x0 && s.cx - s.hw < x0 + w && s.cy + s.hh > y0 && s.cy - s.hh < y0 + h);
-  if (!over.length) return undefined;
-  const f = (n: number) => n.toFixed(1);
-  let d = `M0 0H${f(w)}V${f(h)}H0Z`;
-  for (const s of over) {
-    const m = 1.5;
-    const l = s.cx - s.hw - x0 - m, r = s.cx + s.hw - x0 + m, t = s.cy - s.hh - y0 - m, b = s.cy + s.hh - y0 + m;
-    const rad = Math.min(s.radius + m, (r - l) / 2, (b - t) / 2);
-    d += `M${f(l + rad)} ${f(t)}H${f(r - rad)}A${f(rad)} ${f(rad)} 0 0 1 ${f(r)} ${f(t + rad)}V${f(b - rad)}A${f(rad)} ${f(rad)} 0 0 1 ${f(r - rad)} ${f(b)}H${f(l + rad)}A${f(rad)} ${f(rad)} 0 0 1 ${f(l)} ${f(b - rad)}V${f(t + rad)}A${f(rad)} ${f(rad)} 0 0 1 ${f(l + rad)} ${f(t)}Z`;
-  }
-  return `path(evenodd, "${d}")`;
 }
 
 /** What 原位翻译 is doing, and what can be done with it. */

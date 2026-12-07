@@ -1,7 +1,7 @@
 //! The two glasses of the native windows, drawn on the CPU from what is behind them (a panel is a
 //! few hundred thousand pixels):
 //! - `acrylic`: every panel, bar and menu — Windows' Acrylic recipe;
-//! - `liquid` (液态玻璃): clear, enlarging and bending at the rim — the picker's lens.
+//! - `liquid` (液态玻璃): glisse's segmented-control lens, clear and bending at the rim — the picker's.
 //!
 //! `over` puts either onto a picture.
 
@@ -255,17 +255,16 @@ pub fn acrylic(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize
     out
 }
 
-/// 液态玻璃 — the clear liquid glass of the native windows (the segmented picker's bead while it is
-/// pressed or dragged), as the app's own bars (shaders.ts FS_GLASS) and lenses: what is under it,
-/// enlarged `zoom` times about its centre and bent inward along the rounded rim, barely tinted,
-/// with a soft glow along the bend and a light rim (`rim`).
+/// 液态玻璃 — the lens of glisse's segmented control (the app's), for the native picker: clear,
+/// what is under it seen as it is (not enlarged, as glisse keeps the labels' size) and bent a
+/// little inward along the rounded rim (glisse's SEGMENT_LENS), with glisse's faint shade on a
+/// light page and the light on its rim — both coming in with its `lift` (0 at rest, 1 lifted).
 /// `back` / `bw` / `bh` / `ox` / `oy` / `scale` as for `acrylic`; premultiplied BGRA out.
 #[allow(clippy::too_many_arguments)]
-pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, zoom: f32) -> Vec<u8> {
+pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, lift: f32) -> Vec<u8> {
     let bevel = (0.45 * radius).max(1.0);
-    let refract = 5.0 * scale;
-    let (cx, cy) = (ox as f32 + w as f32 / 2.0, oy as f32 + h as f32 / 2.0);
-    // Bilinear, so the enlarged labels stay smooth.
+    let refract = 2.0 * scale * lift;
+    // Bilinear, so the bent labels stay smooth.
     let sample = |x: f32, y: f32| -> [f32; 3] {
         let x = x.clamp(0.0, bw as f32 - 1.001);
         let y = y.clamp(0.0, bh as f32 - 1.001);
@@ -280,7 +279,9 @@ pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize,
         }
         out
     };
-    let tint = if dark { 0.08 } else { 0.12 };
+    // glisse's --lg-segment-lens: black at 3 % on a light page, nothing on a dark one.
+    let shade = if dark { 0.0 } else { 0.03 * lift };
+    let shine = if dark { 170.0 } else { 220.0 } * lift;
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
@@ -292,12 +293,10 @@ pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize,
             }
             let t = (-d / bevel).clamp(0.0, 1.0);
             let prof = (1.0 - t) * (1.0 - t);
-            let sx = cx + (px - w as f32 / 2.0) / zoom - nx * prof * refract;
-            let sy = cy + (py - h as f32 / 2.0) / zoom - ny * prof * refract;
-            let mut c = sample(sx, sy);
-            let light = prof.powi(2) * if dark { 26.0 } else { 34.0 } + rim(d, nx, ny, scale) * if dark { 170.0 } else { 220.0 };
+            let mut c = sample(ox as f32 + px - nx * prof * refract, oy as f32 + py - ny * prof * refract);
+            let light = rim(d, nx, ny, scale) * shine;
             for v in &mut c {
-                *v = (*v * (1.0 - tint) + 255.0 * tint + light).min(255.0);
+                *v = (*v * (1.0 - shade) + light).min(255.0);
             }
             let o = (y * w + x) * 4;
             out[o] = (c[0] * cover) as u8;
