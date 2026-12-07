@@ -187,8 +187,8 @@ Word、Excel、PPT 请先"另存为 PDF"再打开。
 
 界面统一两种玻璃：
 
-- **亚克力（Acrylic）**：Windows 11 自带的那种磨砂半透明。窗口、设置页、欢迎页、各种对话框、菜单、下拉列表、提示气泡、截图工具栏、长截图 / 录屏提示条、托盘右键菜单和划词翻译弹窗都用它，能隐约透出后面的颜色，压在文字上也看得清；切到别的程序、切换浅色 / 深色主题时也保持磨砂，不会变成一块纯色。
-- **液态玻璃**：只用在精修主界面压在图片上的工具条，和分段按钮的放大镜，清透、边缘折射，图片铺满全屏时更轻盈。
+- **亚克力（Acrylic）**：Windows 11 自带的那种磨砂半透明。窗口、设置页、欢迎页、各种对话框、菜单、下拉列表、提示气泡、截图工具栏、长截图 / 录屏提示条、托盘右键菜单和划词翻译 / 识别文字弹窗都用它（弹窗四角是 Windows 11 的圆角），能隐约透出后面的颜色，压在文字上也看得清；切到别的程序、切换浅色 / 深色主题时也保持磨砂，不会变成一块纯色。
+- **液态玻璃**：精修主界面压在图片上的工具条、标题、底部工具栏、图片栏和导出菜单，用的是 [glisse](https://glisse.kelvinzhang.com)（苹果 Liquid Glass 的网页实现）的现成组件，清透、带高光边缘，图片铺满全屏时更轻盈。按住分段按钮、拖动笔刷滑块或缩放条时，浮起的小透镜会折射下面的内容；大块工具条不做折射，拖动、缩放图片时保持流畅。
 
 任务管理器这类以管理员身份运行的窗口在最前面时，Windows 会拦下 `F1` 这种不带 `Ctrl` / `Alt` / `Win` 的快捷键。需要在这些窗口上截图时，打开设置里的「在管理员窗口里也能用快捷键」：授权一次管理员权限后，由一个小的后台助手代收快捷键，开机自启也不再询问，猫猫藏藏本身仍以普通权限运行。
 
@@ -239,6 +239,7 @@ npx tauri build --no-bundle          # 生成 src-tauri/target/release/cathide.e
 
 - [Tauri](https://tauri.app/)、[React](https://react.dev/)、[Vite](https://vite.dev/)、[TypeScript](https://www.typescriptlang.org/)：应用框架与界面
 - [Lucide](https://lucide.dev/)：图标
+- [glisse](https://glisse.kelvinzhang.com)：精修主界面的液态玻璃组件
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)：增强识别的文字检测与识别模型（含韩文模型）
 - [RapidOCR](https://github.com/RapidAI/RapidOCR)：PaddleOCR 模型的 ONNX 版本与处理流程参考
 - [ONNX Runtime](https://onnxruntime.ai/)：在本机运行识别模型

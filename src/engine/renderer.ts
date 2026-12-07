@@ -1,30 +1,20 @@
-import { bindTexture, compileShader, freeTarget, linkProgram, makeTarget, makeTexture, type Program, type Target } from "./gl";
-import { FS_GLASS, FS_LENS, FS_SCENE, MAX_LENSES, MAX_SHAPES, VS } from "./shaders";
-import { visibleSize, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
+import { bindTexture, compileShader, linkProgram, makeTexture, type Program } from "./gl";
+import { FS_SCENE, VS } from "./shaders";
+import { visibleSize, type SceneImage, type Theme, type View } from "./types";
 
 export interface Frame {
   image: SceneImage | null;
   view: View;
-  shapes: GlassShape[];
-  lenses: Lens[];
-  params: GlassParams;
   theme: Theme;
   backdropAlpha: number;
 }
 
-/** Owns the WebGL2 context and draws one frame of image + glass. Knows nothing about the DOM. */
+/** Owns the WebGL2 context and draws one frame: the image on its mat. Knows nothing about the DOM. */
 export class GlassRenderer {
   readonly gl: WebGL2RenderingContext;
   readonly maxTextureSize: number;
-  private progs: Record<"scene" | "glass" | "lens", Program>;
-  private targets: { A: Target } | null = null;
-  /** Glass output for the lens pass; only allocated while a lens is showing. */
-  private lensSrc: Target | null = null;
+  private scene: Program;
   private dpr = 1;
-  private rects = new Float32Array(MAX_SHAPES * 4);
-  private rx = new Float32Array(MAX_SHAPES * 4);
-  private lr = new Float32Array(MAX_LENSES * 4);
-  private lp = new Float32Array(MAX_LENSES * 4);
   private dummy: WebGLTexture;
 
   constructor(private canvas: HTMLCanvasElement) {
@@ -34,29 +24,19 @@ export class GlassRenderer {
     this.gl = gl;
     // Long screenshots need a long side; the pixel budget (fitScale) keeps memory as before.
     this.maxTextureSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), 16384);
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VS);
-    this.progs = {
-      scene: linkProgram(gl, vs, FS_SCENE),
-      glass: linkProgram(gl, vs, FS_GLASS),
-      lens: linkProgram(gl, vs, FS_LENS),
-    };
+    this.scene = linkProgram(gl, compileShader(gl, gl.VERTEX_SHADER, VS), FS_SCENE);
     gl.bindVertexArray(gl.createVertexArray());
     this.dummy = makeTexture(gl, 1, 1);
   }
 
   /** Size the drawing buffer to the canvas' CSS size × devicePixelRatio (capped at 2). */
   resize(cssWidth: number, cssHeight: number, devicePixelRatio: number) {
-    const gl = this.gl;
     this.dpr = Math.min(devicePixelRatio || 1, 2);
     const W = Math.max(1, Math.round(cssWidth * this.dpr));
     const H = Math.max(1, Math.round(cssHeight * this.dpr));
-    if (this.targets && this.canvas.width === W && this.canvas.height === H) return;
+    if (this.canvas.width === W && this.canvas.height === H) return;
     this.canvas.width = W;
     this.canvas.height = H;
-    if (this.targets) Object.values(this.targets).forEach((t) => freeTarget(gl, t));
-    freeTarget(gl, this.lensSrc);
-    this.lensSrc = null;
-    this.targets = { A: makeTarget(gl, W, H) };
   }
 
   /** Upload a decoded image as a mipmapped texture. */
@@ -80,16 +60,12 @@ export class GlassRenderer {
 
   render(f: Frame) {
     const gl = this.gl;
-    const T = this.targets;
-    if (!T) return;
     const W = this.canvas.width;
     const H = this.canvas.height;
     const dpr = this.dpr;
-    const p = f.params;
     const dark = f.theme.dark ? 1 : 0;
 
-    // 1. image → A
-    let u = this.use(T.A, this.progs.scene);
+    const u = this.use(this.scene);
     gl.uniform2f(u.uRes, W, H);
     this.bind(0, f.image ? f.image.tex : this.dummy, u.uImg);
     gl.uniform1f(u.uHasImg, f.image ? 1 : 0);
@@ -106,67 +82,13 @@ export class GlassRenderer {
     gl.uniform1f(u.uDark, dark);
     gl.uniform1f(u.uBgA, f.backdropAlpha);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    // 2. glass panels → screen, or → lensSrc when a lens needs the result as its input
-    const lenses = f.lenses.slice(0, MAX_LENSES);
-    if (lenses.length) this.lensSrc ??= makeTarget(gl, W, H);
-    else if (this.lensSrc) {
-      freeTarget(gl, this.lensSrc);
-      this.lensSrc = null;
-    }
-    u = this.use(this.lensSrc, this.progs.glass);
-    gl.uniform2f(u.uRes, W, H);
-    this.bind(0, T.A.t, u.uSharp);
-    const shapes = f.shapes.slice(0, MAX_SHAPES);
-    this.rects.fill(0);
-    this.rx.fill(0);
-    shapes.forEach((s, i) => {
-      const r = Math.min(s.radius, s.hw, s.hh);
-      this.rects.set([s.cx * dpr, s.cy * dpr, s.hw * dpr, s.hh * dpr], i * 4);
-      this.rx.set([r * dpr, s.frost, s.shadow, 0], i * 4);
-    });
-    gl.uniform4fv(u.uRects, this.rects);
-    gl.uniform4fv(u.uRX, this.rx);
-    gl.uniform1i(u.uCount, shapes.length);
-    gl.uniform1f(u.uK, p.merge * dpr);
-    gl.uniform1f(u.uRefract, p.refract);
-    gl.uniform1f(u.uBezel, p.bezel);
-    gl.uniform1f(u.uCA, p.ca);
-    gl.uniform1f(u.uSpec, p.spec);
-    gl.uniform1f(u.uTint, p.tint);
-    gl.uniform1f(u.uDark, dark);
-    gl.uniform1f(u.uDpr, dpr);
-    gl.uniform1f(u.uSat, p.sat);
-    gl.uniform3fv(u.uTintColor, f.theme.dark ? [0.07, 0.08, 0.1] : [1, 1, 1]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    // 3. lenses → screen
-    if (!this.lensSrc) return;
-    u = this.use(null, this.progs.lens);
-    gl.uniform2f(u.uRes, W, H);
-    this.bind(0, this.lensSrc.t, u.uSrc);
-    this.lr.fill(0);
-    this.lp.fill(0);
-    lenses.forEach((L, i) => {
-      this.lr.set([L.cx * dpr, L.cy * dpr, L.hw * dpr, L.hh * dpr], i * 4);
-      this.lp.set([Math.min(L.hw, L.hh) * dpr, L.amt, L.zoom, 0], i * 4);
-    });
-    gl.uniform4fv(u.uL, this.lr);
-    gl.uniform4fv(u.uLP, this.lp);
-    gl.uniform1i(u.uLN, lenses.length);
-    gl.uniform1f(u.uDpr, dpr);
-    gl.uniform1f(u.uRefract, p.refract || 14);
-    gl.uniform1f(u.uCA, p.ca);
-    gl.uniform1f(u.uSpec, p.spec);
-    gl.uniform1f(u.uDark, dark);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   // ---- helpers ----
-  private use(target: Target | null, prog: Program) {
+  private use(prog: Program) {
     const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.f : null);
-    gl.viewport(0, 0, target ? target.w : this.canvas.width, target ? target.h : this.canvas.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(prog.p);
     return prog.u;
   }

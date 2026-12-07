@@ -1,23 +1,7 @@
 import { GlassRenderer } from "./renderer";
 import { clamp, stepSprings } from "./spring";
 import { rotatedSize, rotatedToSource, sourceToRotated, type CropRect, type Rotation } from "../lib/crop";
-import { DEFAULT_GLASS, visibleSize, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
-
-export interface SurfaceOptions {
-  /** Corner radius in CSS px, or "capsule" for fully rounded ends. */
-  radius: number | "capsule";
-  /** How much the glass veils a backdrop too dark or bright for the content on top (0–0.5). */
-  frost?: number;
-  /** Extra width (CSS px) added symmetrically, e.g. while the Dock magnifies. */
-  extraWidth?: () => number;
-  /** Drop shadow strength, 0–1 (default 1). */
-  shadow?: number;
-}
-
-export interface LensProvider {
-  /** Called once per frame; returns the lens to draw or null. */
-  update(): Lens | null;
-}
+import { visibleSize, type GlassShape, type SceneImage, type Theme, type View } from "./types";
 
 type Ticker = (dt: number) => void;
 
@@ -42,19 +26,16 @@ const ZOOM_STEP = 1.25;
 const TOP_INSET = 54;
 
 /**
- * Drives the frame loop: steps springs, lets controls update, gathers glass shapes from
- * registered DOM elements, and re-renders only when something visible changed.
+ * Drives the frame loop: steps springs, lets controls update, and re-renders the image only when
+ * the view changed. The glass over it is the DOM's own (glisse).
  */
 export class GlassEngine {
   readonly renderer: GlassRenderer;
-  params: GlassParams = { ...DEFAULT_GLASS };
   view: View = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
   image: SceneImage | null = null;
   /** Opacity of the app background around the image (< 1 lets the Acrylic window backdrop show through). */
   backdropAlpha = 1;
 
-  private surfaces = new Map<HTMLElement, SurfaceOptions>();
-  private lenses = new Set<LensProvider>();
   private tickers = new Set<Ticker>();
   private viewListeners = new Set<ViewListener>();
   private theme: Theme;
@@ -73,7 +54,7 @@ export class GlassEngine {
   private tool: CanvasTool | null = null;
   private spaceDown = false;
 
-  constructor(private canvas: HTMLCanvasElement, readonly overlay: HTMLElement) {
+  constructor(private canvas: HTMLCanvasElement) {
     this.renderer = new GlassRenderer(canvas);
     this.theme = readTheme();
     this.resize();
@@ -130,14 +111,6 @@ export class GlassEngine {
   }
 
   // ---- registration ----
-  addSurface(el: HTMLElement, opts: SurfaceOptions) {
-    this.surfaces.set(el, opts);
-    return () => void this.surfaces.delete(el);
-  }
-  addLens(p: LensProvider) {
-    this.lenses.add(p);
-    return () => void this.lenses.delete(p);
-  }
   addTicker(fn: Ticker) {
     this.tickers.add(fn);
     return () => void this.tickers.delete(fn);
@@ -434,28 +407,16 @@ export class GlassEngine {
     });
   }
 
-  /** Where the glass panels are now (CSS px), for layers that must stay out from under them. */
+  /** Where the glass panels are now (CSS px), for layers that must stay out from under them:
+   *  glisse's glass that stands on the page (not glass on glass, not hidden). */
   glassShapes(): GlassShape[] {
-    return this.collectShapes();
-  }
-
-  private collectShapes(): GlassShape[] {
     const out: GlassShape[] = [];
-    for (const [el, o] of this.surfaces) {
-      // Hidden panels (e.g. the bottom bars while a dialog is open) leave no glass behind.
-      if (!el.isConnected || !el.checkVisibility({ visibilityProperty: true })) continue;
+    for (const el of document.querySelectorAll<HTMLElement>(".lg-glass:not([data-within])")) {
+      if (!el.checkVisibility({ visibilityProperty: true })) continue;
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) continue;
       const half = Math.min(r.width, r.height) / 2;
-      out.push({
-        cx: r.left + r.width / 2,
-        cy: r.top + r.height / 2,
-        hw: r.width / 2 + (o.extraWidth?.() ?? 0) / 2,
-        hh: r.height / 2,
-        radius: o.radius === "capsule" ? half : Math.min(o.radius, half),
-        frost: o.frost ?? 0,
-        shadow: o.shadow ?? 1,
-      });
+      out.push({ cx: r.left + r.width / 2, cy: r.top + r.height / 2, hw: r.width / 2, hh: r.height / 2, radius: Math.min(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0, half) });
     }
     return out;
   }
@@ -469,19 +430,8 @@ export class GlassEngine {
     if (panning) this.stepKeyPan(dt);
     for (const t of this.tickers) t(dt);
 
-    const lenses: Lens[] = [];
-    for (const p of this.lenses) {
-      const L = p.update();
-      if (L) lenses.push(L);
-    }
-    const shapes = this.collectShapes();
     const v = this.view;
-    const key =
-      shapes.map((s) => `${s.cx.toFixed(1)},${s.cy.toFixed(1)},${s.hw.toFixed(1)},${s.hh.toFixed(1)}`).join(";") +
-      "|" + lenses.map((L) => `${L.cx.toFixed(1)},${L.cy.toFixed(1)},${L.hw.toFixed(1)},${L.hh.toFixed(1)},${L.amt.toFixed(3)}`).join(";") +
-      "|" + `${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zoom.toFixed(4)}` +
-      "|" + Object.values(this.params).join(",") +
-      "|" + this.backdropAlpha;
+    const key = `${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zoom.toFixed(4)}|${this.backdropAlpha}`;
     if (!this.force && key === this.lastKey) {
       if (!moving) this.quiet++;
       return;
@@ -489,7 +439,7 @@ export class GlassEngine {
     this.quiet = 0;
     this.lastKey = key;
     this.force = false;
-    this.renderer.render({ image: this.image, view: v, shapes, lenses, params: this.params, theme: this.theme, backdropAlpha: this.backdropAlpha });
+    this.renderer.render({ image: this.image, view: v, theme: this.theme, backdropAlpha: this.backdropAlpha });
   }
 }
 

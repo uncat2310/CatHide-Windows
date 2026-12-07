@@ -2063,6 +2063,7 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
                 Ok(w) => {
                     keep_frosted(&w);
                     fixed_size(&w);
+                    round_corners(&w);
                     w
                 }
                 Err(_) => return,
@@ -2254,6 +2255,22 @@ fn fixed_size(w: &tauri::WebviewWindow) {
         let hwnd = hwnd.0 as isize;
         let _ = w.run_on_main_thread(move || unsafe {
             let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x4649_5845, 0);
+        });
+    }
+}
+
+/// Windows 11's rounded corners, asked for: a window without a caption doesn't always get them,
+/// and then its Acrylic, its edge and its shadow end in square corners with a ragged shadow.
+#[cfg(windows)]
+fn round_corners(w: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    if let Ok(hwnd) = w.hwnd() {
+        let hwnd = hwnd.0 as isize;
+        let _ = w.run_on_main_thread(move || unsafe {
+            let round = DWMWCP_ROUND.0;
+            // Fails before Windows 11 (square corners there anyway): nothing to do.
+            let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const i32 as *const _, std::mem::size_of::<i32>() as u32);
         });
     }
 }

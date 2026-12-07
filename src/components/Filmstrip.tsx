@@ -114,7 +114,7 @@ function Dock(p: Props) {
 
   return (
     <>
-      <Glass className="dock pop" radius={22} frost={0.12}>
+      <Glass className="dock pop">
         <div className="dock-row" ref={area}>
           {paged && (
             <button className="dock-arrow" onClick={() => setStart(Math.max(0, first - size + 1))} disabled={first === 0} aria-label="向前翻" data-tip="向前翻">

@@ -5,7 +5,9 @@ const DELAY = 420;
 
 /**
  * App-wide tooltip for any element with `data-tip`: a small Acrylic label that fades in under
- * the element after a short hover, instead of the WebView's legacy system tooltip.
+ * the element after a short hover, instead of the WebView's legacy system tooltip. glisse's
+ * toolbar buttons name themselves with `title`; that moves to `data-tip` on the first hover, so
+ * they get the same label and no system one.
  */
 export function TooltipLayer() {
   const [tip, setTip] = useState<{ text: string; x: number; y: number; below: boolean } | null>(null);
@@ -19,6 +21,11 @@ export function TooltipLayer() {
       setTip(null);
     };
     const over = (e: PointerEvent) => {
+      const titled = (e.target as Element | null)?.closest?.(".lg-toolbar-item[title]");
+      if (titled) {
+        titled.setAttribute("data-tip", titled.getAttribute("title")!);
+        titled.removeAttribute("title");
+      }
       const el = (e.target as Element | null)?.closest?.("[data-tip]") ?? null;
       if (el === current.current) return;
       hide();

@@ -1,7 +1,7 @@
 /* Full-window WebGL stage (image + glass) with DOM controls floating on top, laid out like the
    Mac app: 52px title bar, image fitted in the middle, control capsule + filmstrip at the bottom.
-   The editor's bars (<Glass>) are transparent in CSS, the shader draws liquid glass behind them;
-   every other panel is Acrylic (.acrylic). */
+   The editor's bars are glisse's liquid glass over that canvas; every other panel is Acrylic
+   (.acrylic). */
 :root {
   --dark: 0;
   --canvas: #f6f7f9; /* MosaicCanvasView mat (0.965, 0.967, 0.976) */
@@ -31,13 +31,13 @@
      亚克力 (Acrylic): Windows' own recipe — what is behind blurred 30px, its colour kept and its
        brightness pulled to the theme's under a veil of the theme colour, a faint grain and a
        hairline stroke. Every panel, dialog, menu, list, tooltip and banner (.acrylic, --acrylic-*).
-     液态玻璃 (liquid): clear, what is behind only softened and brightened, bent at the rim; the
-       editor's bars over the picture draw it in WebGL (<Glass>, FS_GLASS), the lens of a segmented
-       control in the 划词 window with --liquid-*. */
+     液态玻璃 (liquid): glisse's Apple Liquid Glass — the editor's bars, title and Dock over the
+       picture, and its controls (segmented controls, slider, toolbars, menu); themed only through
+       its --lg-* properties, here and in each theme. Its glass bends what is behind it only on the
+       small controls (data-glisse-refraction: off on <html>, on for segments, slider and zoom lens):
+       bending the large bars costs Chromium most of every frame. */
+  --lg-fill: var(--accent);
   --acrylic-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0.33 0.33 0.33 0 0 0.33 0.33 0.33 0 0 0.33 0.33 0.33 0 0 0 0 0 0 0.035'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  --liquid-blur: blur(2px) saturate(2) brightness(calc(1.12 - var(--dark) * 0.2));
-  --liquid-fill: linear-gradient(180deg, rgba(255, 255, 255, calc(0.24 - var(--dark) * 0.16)), rgba(255, 255, 255, calc(0.07 - var(--dark) * 0.05)));
-  --liquid-rim: inset 0 1px 0.5px rgba(255, 255, 255, calc(0.7 - var(--dark) * 0.25)), inset 0 -1px 0.5px rgba(255, 255, 255, 0.1), 0 0 0 0.5px rgba(0, 0, 0, calc(0.2 + var(--dark) * 0.08));
   --acrylic-fill: linear-gradient(rgba(252, 252, 252, 0.72), rgba(252, 252, 252, 0.72));
   --acrylic-blur: blur(30px) saturate(1.25) brightness(1.04);
   --acrylic-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.07);
@@ -147,7 +147,6 @@ body {
 button { font: inherit; color: inherit; }
 button:disabled { cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.seg.by-pointer:focus-visible { outline: none; }
 
 .stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 .stage.panning { cursor: grabbing; }
@@ -193,31 +192,12 @@ button:disabled { cursor: default; }
 .tb-side.right.at-home .caption { margin-left: 0; }
 .titlebar.win .app-id { padding-left: 10px; }
 .titlebar.win .tb-center { flex: none; padding: 0; min-width: 0; }
-/* a little extra air between sub-groups inside one toolbar, instead of divider lines */
-.cap-gap { width: 6px; flex: none; }
 .app-id {
   display: flex; align-items: center; gap: 8px; padding-left: 8px; height: 100%; flex: none;
   font-size: 12.5px; font-weight: 600; color: var(--fg-88); letter-spacing: 0.02em; white-space: nowrap; text-shadow: var(--halo);
 }
 .app-id img { display: block; filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.12)); }
 .capsule { height: 36px; display: flex; align-items: center; padding: 0 2px; border-radius: 999px; }
-.capsule.round { width: 36px; padding: 0; justify-content: center; }
-.tbtn {
-  position: relative; width: 36px; height: 36px; border: 0; border-radius: 999px; background: transparent; padding: 0;
-  display: grid; place-items: center; color: var(--fg-78); cursor: default; transition: color 0.15s;
-}
-/* Hover: a soft inset glow that stays well inside the capsule, plus a gentle press. */
-.tbtn::before {
-  content: ""; position: absolute; inset: 5px; border-radius: 999px; background: var(--fg-08);
-  opacity: 0; transform: scale(0.85); transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.2, 0.9, 0.3, 1.2);
-}
-.tbtn svg { position: relative; filter: drop-shadow(0 0 3px var(--canvas)); transition: transform 0.12s ease; }
-.tbtn.strong { color: var(--fg); }
-.tbtn:hover:not(:disabled) { color: var(--fg); }
-.tbtn:hover:not(:disabled)::before { opacity: 1; transform: scale(1); }
-.tbtn:active:not(:disabled) svg { transform: scale(0.88); }
-.tbtn:disabled { color: var(--fg-30); }
-.tbtn.active { color: var(--accent); }
 .tb-right { margin-left: auto; display: flex; align-items: center; gap: 14px; height: 100%; }
 
 /* Title sits centred in the space between the two groups, so it never touches them
@@ -257,25 +237,6 @@ button:disabled { cursor: default; }
 .caption button.close:hover { background: #c42b1c; color: #fff; }
 
 /* ================= menus ================= */
-.menu-anchor { position: relative; display: flex; }
-.menu {
-  position: absolute; z-index: 20; min-width: 150px; padding: 5px; display: grid; gap: 1px;
-  border-radius: 12px;
-}
-.menu.down { top: calc(100% + 14px); }
-.menu.up { bottom: calc(100% + 16px); }
-.menu.left { left: 0; }
-.menu.center { left: 50%; transform: translateX(-50%); }
-.menu.right { right: 0; }
-.menu button {
-  display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px; border: 0; border-radius: 7px;
-  background: transparent; text-align: left; font-size: 13px; white-space: nowrap; cursor: default;
-}
-.menu button:hover { background: var(--accent); color: #fff; }
-.menu button .check { margin-left: auto; color: var(--accent); }
-.menu button:hover .check { color: #fff; }
-.menu button.danger { color: var(--danger); }
-.menu button.danger:hover { background: var(--danger); color: #fff; }
 /* Tooltip: an Acrylic label of the contrasting tint, fades in under the hovered control */
 .tooltip {
   position: fixed; z-index: 1100; transform: translateX(-50%); pointer-events: none; white-space: nowrap;
@@ -327,27 +288,8 @@ button:disabled { cursor: default; }
 
 .pill { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 999px; max-width: 100%; }
 
-/* segmented control (LiquidGlassSegmentedControl) */
-.seg {
-  position: relative; height: 28px; flex: none; border-radius: 999px; touch-action: none; cursor: default;
-  background: var(--track); box-shadow: inset 0 0 0 0.5px var(--track-line);
-}
-.seg-thumb {
-  position: absolute; left: 2px; top: 2px; bottom: 2px; border-radius: 999px;
-  /* A small drop of glass: lit from above, a bright upper edge. */
-  background: linear-gradient(180deg, color-mix(in srgb, var(--thumb), white 22%), var(--thumb) 70%);
-  box-shadow: 0 1px 3px var(--thumb-shadow), inset 0 0 0 0.6px var(--thumb-line), inset 0 1px 0.5px rgba(255, 255, 255, calc(0.95 - var(--dark) * 0.6)), inset 0 -0.5px 0.5px rgba(255, 255, 255, calc(var(--dark) * 0.12));
-  will-change: transform, opacity;
-}
-.seg-items {
-  position: absolute; inset: 0 2px; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
-  align-items: center; text-align: center; white-space: nowrap; font-size: 12.5px; font-weight: 560; color: var(--fg-88); text-shadow: var(--halo);
-}
-.seg-item { transition: color 0.12s; }
-.seg-item:hover { color: var(--fg-88); }
-.seg-item.on { color: var(--fg); font-weight: 680; }
-.seg-item .lbl { display: inline-flex; align-items: center; gap: 3.5px; }
-
+/* glisse's controls on the bars: the labels in its segmented controls (icon + name). */
+.lg-segmented .lbl { display: inline-flex; align-items: center; gap: 3.5px; white-space: nowrap; }
 /* brush */
 .brush { display: flex; align-items: center; gap: 6px; transition: opacity 0.15s; }
 .brush.disabled { opacity: 0.42; pointer-events: none; }
@@ -363,24 +305,8 @@ button:disabled { cursor: default; }
 .brush-value:hover { background: var(--fg-08); }
 .brush-input { background: var(--track); box-shadow: inset 0 0 0 1px var(--accent); outline: none; }
 
-/* slider (macOS 26 style capsule knob) */
-.sl { position: relative; height: 22px; touch-action: none; cursor: default; flex: none; }
-.sl-track { position: absolute; left: 0; right: 0; top: 50%; height: 4px; margin-top: -2px; border-radius: 2px; background: var(--fg-16); }
-.sl-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--fg-30); }
-.sl-knob {
-  position: absolute; left: 0; top: 50%; width: 22px; height: 15px; margin: -7.5px 0 0 -11px; border-radius: 999px;
-  background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
-  will-change: transform, opacity;
-}
-
-/* effect menu button + strength */
+/* effect + strength */
 .fx { display: flex; align-items: center; gap: 6px; }
-.fx-btn {
-  display: flex; align-items: center; justify-content: center; gap: 4px; height: 24px; min-width: 64px; padding: 0 4px;
-  border: 0; border-radius: 999px; background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: default; text-shadow: var(--halo);
-}
-.fx-btn:hover { background: var(--fg-08); }
-.fx-btn .chev { opacity: 0.8; }
 
 /* brush + style ⇄ ink colour + width: stacked in one cell, cross-faded */
 .swap { display: grid; align-items: center; justify-items: center; flex: none; }
@@ -419,12 +345,13 @@ button:disabled { cursor: default; }
 .zs-mid { flex: 1; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .zs-zone:hover { color: var(--fg); }
 .zs-zone.pressed { background: var(--fg-08); transform: scale(0.94); color: var(--fg); }
+/* While scrubbing: a small glisse lens follows the pointer along the track. */
+.zs-lens {
+  position: absolute; left: 2px; top: 2px; width: 34px; height: 24px; border-radius: 999px; pointer-events: none;
+  opacity: 0; transition: opacity 0.2s ease, transform 0.06s linear;
+}
+.zs-lens.on { opacity: 1; }
 
-/* lens overlay: magnified copy of a control's content */
-.lens-ov { position: absolute; overflow: hidden; pointer-events: none; opacity: 0; z-index: 15; }
-.lens-clone { position: absolute; margin: 0 !important; right: auto !important; bottom: auto !important; inset: auto; }
-
-/* ================= thumbnail Dock (web prototype) ================= */
 .dock { height: 72px; padding: 0 10px; border-radius: 22px; margin-top: 18px; max-width: 100%; }
 .dock-row { display: flex; align-items: center; gap: 8px; height: 100%; }
 .dock-thumbs { position: relative; display: flex; align-items: center; gap: 8px; padding: 8px 2px; min-width: 0; touch-action: none; }
@@ -532,8 +459,7 @@ button:disabled { cursor: default; }
 
 @media (prefers-reduced-motion: reduce) {
   .dock-pill, .dock.pop, .tooltip { animation: none; }
-  .tbtn::before, .tbtn svg { transition: none; }
-  .toast, .home-icon, .title-btn .pencil, .seg-item { animation: none; transition: none; }
+  .toast, .home-icon, .title-btn .pencil { animation: none; transition: none; }
 }
 
 /* ================= crop & rotate ================= */
@@ -739,17 +665,12 @@ button:disabled { cursor: default; }
 .compress-foot .btn { min-width: 64px; }
 
 /* export chooser (ExportChooser) */
-.export-menu { display: grid; gap: 1px; width: 300px; }
-.menu .export-menu button { height: auto; padding: 7px 10px; gap: 10px; white-space: normal; }
-.menu .export-menu button:disabled { opacity: 0.45; }
-.menu .export-menu button:disabled:hover { background: transparent; color: inherit; }
-.export-menu button > svg { flex: none; color: var(--accent); }
-.export-menu button:hover:not(:disabled) > svg { color: #fff; }
-.export-menu .mi { display: grid; gap: 1px; flex: 1; min-width: 0; }
-.export-menu .mi b { font-weight: 600; font-size: 13px; }
-.export-menu .mi small { font-size: 11.5px; opacity: 0.72; }
-.export-menu kbd { flex: none; font: 500 11.5px var(--ui); opacity: 0.6; }
-.export-menu .mi-sep { height: 1px; margin: 4px 8px; background: var(--fg-16); }
+/* 导出 (glisse's Menu): each action in two lines, its shortcut at the end of the first. */
+.export-menu .lg-menu-card { width: 320px; }
+.export-menu .mi { display: grid; grid-template-columns: 1fr auto; column-gap: 16px; row-gap: 1px; text-align: start; white-space: normal; }
+.export-menu .mi b { font-weight: 600; }
+.export-menu .mi small { grid-column: 1 / -1; font-size: 11.5px; opacity: 0.7; }
+.export-menu .mi kbd { grid-row: 1; grid-column: 2; font: 500 11.5px var(--ui); opacity: 0.6; }
 
 /* ================= 翻译 panel (main window) ================= */
 .translate-panel {
@@ -924,7 +845,6 @@ button:disabled { cursor: default; }
 .tl-patch { position: absolute; max-width: none; animation: tl-in 0.22s ease-out; user-select: none; }
 .tl-card.busy { backdrop-filter: blur(8px) saturate(1.2); -webkit-backdrop-filter: blur(8px) saturate(1.2); }
 .tl-text { position: absolute; white-space: pre; animation: tl-in 0.22s ease-out; }
-.tl-shade { position: absolute; inset: 0; pointer-events: none; }
 @keyframes tl-in { from { opacity: 0; } to { opacity: 1; } }
 .inplace-bar { width: auto; min-width: 280px; max-width: 480px; gap: 10px; padding: 12px 14px; }
 .inplace-bar footer .btn, .translate-panel footer .btn { white-space: nowrap; flex: none; }
@@ -954,22 +874,8 @@ html.popup-page, html.popup-page body, html.popup-page #root { background: trans
 .popup footer .btn { display: inline-flex; align-items: center; gap: 6px; }
 
 
-/* 中 英 日 韩 on a result: the liquid-glass segmented control (LangPicker). */
+/* 中 英 日 韩 on a result: glisse's segmented control (LangPicker). */
 .lang-picker { margin-right: auto; display: flex; }
-.lang-picker .seg { height: 28px; }
-.lang-picker .seg-items { font-size: 13px; }
-
-/* The lens of a segmented control in a window without the WebGL glass (the 划词 popup): a clear
-   capsule that brightens and saturates what is under it, with a light rim, a faint colour
-   fringe at its edges and a soft shadow; the magnified labels sit above it (.lens-ov). */
-.liquid-host { position: fixed; inset: 0; pointer-events: none; z-index: 60; }
-.liquid-lens {
-  position: absolute; opacity: 0; z-index: 14; pointer-events: none;
-  background: var(--liquid-fill);
-  -webkit-backdrop-filter: var(--liquid-blur); backdrop-filter: var(--liquid-blur);
-  /* The liquid rim, with a faint colour fringe at the sides, and a soft shadow. */
-  box-shadow: var(--liquid-rim), inset 1.5px 0 1.5px rgba(255, 90, 120, 0.16), inset -1.5px 0 1.5px rgba(80, 150, 255, 0.18), 0 6px 16px rgba(0, 0, 0, calc(0.16 + var(--dark) * 0.22));
-}
 .popup footer, .inplace-bar footer { align-items: center; gap: 6px; }
 .popup-codes { display: grid; gap: 4px; }
 .popup-code { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-78); }

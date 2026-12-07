@@ -129,7 +129,6 @@ const ARROWS: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRigh
 
 export default function App() {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const overlay = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [engine, setEngine] = useState<GlassEngine | null>(null);
   const [glError, setGlError] = useState<string | null>(null);
@@ -290,7 +289,7 @@ export default function App() {
     document.documentElement.classList.add(isMac ? "platform-mac" : "platform-win");
     document.documentElement.classList.toggle("translucent", translucentWindow);
     try {
-      const e = new GlassEngine(canvas.current!, overlay.current!);
+      const e = new GlassEngine(canvas.current!);
       if (translucentWindow) e.backdropAlpha = BACKDROP_ALPHA.home;
       setEngine(e);
       return () => e.destroy();
@@ -1202,7 +1201,7 @@ export default function App() {
   return (
     <>
       <canvas ref={canvas} className="stage" aria-hidden="true" />
-      <div ref={overlay} className={settingsOpen || welcomeOpen || compressOpen || confirmHome || confirmQuit || pending || locked ? "ui modal" : "ui"}>
+      <div className={settingsOpen || welcomeOpen || compressOpen || confirmHome || confirmQuit || pending || locked ? "ui modal" : "ui"}>
         {glError && (
           <div className="fatal" role="alert">
             无法启动显卡渲染（WebGL2）。请更新显卡驱动或 WebView2 运行时后重试。

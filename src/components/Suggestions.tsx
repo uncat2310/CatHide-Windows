@@ -87,7 +87,7 @@ export function SuggestionLayer(p: { state: SuggestState; item: ImageItem; effec
   );
 }
 
-const EFFECTS: readonly SegmentOption<Effect>[] = (["blur", "mosaic", "solid"] as Effect[]).map((e) => ({ value: e, html: EFFECT_SHORT[e] }));
+const EFFECTS: readonly SegmentOption<Effect>[] = (["blur", "mosaic", "solid"] as Effect[]).map((e) => ({ value: e, label: EFFECT_SHORT[e] }));
 
 /** Bottom bar while suggestions are shown: per-kind switches, the effect, cancel / apply. */
 export function SuggestPill(p: {
@@ -138,7 +138,7 @@ export function SuggestPill(p: {
         </>
       )}
       <Divider />
-      <SegmentedControl options={EFFECTS} value={p.effect} onChange={p.onEffect} ariaLabel="打码效果" title="打码效果" width={150} />
+      <SegmentedControl options={EFFECTS} value={p.effect} onChange={p.onEffect} ariaLabel="打码效果" title="打码效果" segment={50} />
       <Divider />
       <button className="pill-btn muted" onClick={p.onCancel} data-tip="取消 (Esc)">
         取消
