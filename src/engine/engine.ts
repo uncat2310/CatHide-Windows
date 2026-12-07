@@ -1,7 +1,7 @@
 import { GlassRenderer } from "./renderer";
 import { clamp, stepSprings } from "./spring";
 import { rotatedSize, rotatedToSource, sourceToRotated, type CropRect, type Rotation } from "../lib/crop";
-import { visibleSize, type GlassShape, type SceneImage, type Theme, type View } from "./types";
+import { visibleSize, type SceneImage, type Theme, type View } from "./types";
 
 type Ticker = (dt: number) => void;
 
@@ -410,20 +410,6 @@ export class GlassEngine {
       window.removeEventListener("keydown", key);
       window.removeEventListener("keyup", key);
     });
-  }
-
-  /** Where the glass panels are now (CSS px), for layers that must stay out from under them:
-   *  glisse's glass that stands on the page (not glass on glass, not hidden). */
-  glassShapes(): GlassShape[] {
-    const out: GlassShape[] = [];
-    for (const el of document.querySelectorAll<HTMLElement>(".lg-glass:not([data-within])")) {
-      if (!el.checkVisibility({ visibilityProperty: true })) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width < 1 || r.height < 1) continue;
-      const half = Math.min(r.width, r.height) / 2;
-      out.push({ cx: r.left + r.width / 2, cy: r.top + r.height / 2, hw: r.width / 2, hh: r.height / 2, radius: Math.min(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0, half) });
-    }
-    return out;
   }
 
   private frame(now: number) {
