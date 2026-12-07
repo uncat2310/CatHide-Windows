@@ -2040,7 +2040,7 @@ fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
             if let Some(args) = browser_args(app) {
                 builder = builder.additional_browser_args(&args);
             }
-            // A see-through window: the page draws a rounded pane of the same liquid glass as the
+            // A see-through window: the page draws a rounded pane of the same frosted glass as the
             // screenshot toolbar (made live from the screen behind it, see popup_live), its shadow
             // in the margin around it. Windows' own corners are too small (8 px) and can't be changed.
             let built = builder
@@ -2163,7 +2163,7 @@ fn popup_glass(w: &tauri::WebviewWindow) {
             2 => true,
             _ => glass::dark(),
         };
-        let glass = glass::panel(px, bw, bh, ox as usize, oy as usize, pw as usize, ph as usize, POPUP_RADIUS * scale, scale, dark, 0.8);
+        let glass = glass::frosted(px, bw, bh, ox as usize, oy as usize, pw as usize, ph as usize, POPUP_RADIUS * scale, scale, dark);
         // Premultiplied BGRA → premultiplied RGBA → straight RGBA (what ImageData takes).
         glass
             .as_chunks::<4>()

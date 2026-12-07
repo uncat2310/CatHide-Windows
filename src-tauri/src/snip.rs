@@ -1763,7 +1763,7 @@ impl Overlay {
                 }
             }
             for (r, rad) in &panels {
-                self.liquid(*r, *rad);
+                self.frosted(*r, *rad);
             }
         }
 
@@ -2071,8 +2071,8 @@ impl Overlay {
         }
     }
 
-    /// Liquid glass at `r` on the back buffer, made from the frozen screen behind it.
-    unsafe fn liquid(&mut self, r: RECT, radius: f32) {
+    /// Frosted glass (glass::frosted) at `r` on the back buffer, made from the frozen screen behind it.
+    unsafe fn frosted(&mut self, r: RECT, radius: f32) {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         if w < 4 || h < 4 {
             return;
@@ -2080,18 +2080,13 @@ impl Overlay {
         let glass = match self.glass_cache.iter().find(|(c, _)| *c == r) {
             Some((_, g)) => g.clone(),
             None => {
-                // The screen around the panel (room for the blur and the bending rim).
+                // The screen around the panel (room for the blur).
                 let m = (30.0 * self.scale) as i32;
                 let (x0, y0) = ((r.left - m).max(0), (r.top - m).max(0));
                 let (x1, y1) = ((r.right + m).min(self.w), (r.bottom + m).min(self.h));
+                let back = crop(self.src.pixels(), self.w, x0, y0, x1, y1);
                 let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-                let src = self.src.pixels();
-                let mut back = Vec::with_capacity(bw * bh * 4);
-                for y in y0..y1 {
-                    let i = ((y * self.w + x0) * 4) as usize;
-                    back.extend_from_slice(&src[i..i + bw * 4]);
-                }
-                let g = crate::glass::panel(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, 0.2);
+                let g = crate::glass::frosted(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark);
                 if self.glass_cache.len() > 24 {
                     self.glass_cache.clear();
                 }
@@ -2099,31 +2094,9 @@ impl Overlay {
                 g
             }
         };
-        // Premultiplied "over" onto the back buffer.
         let _ = GdiFlush();
-        let (bw, bh) = (self.w, self.h);
-        let dst = self.back.pixels_mut();
-        for y in 0..h {
-            let dy = r.top + y;
-            if dy < 0 || dy >= bh {
-                continue;
-            }
-            for x in 0..w {
-                let dx = r.left + x;
-                if dx < 0 || dx >= bw {
-                    continue;
-                }
-                let s = ((y * w + x) * 4) as usize;
-                let a = glass[s + 3] as u32;
-                if a == 0 {
-                    continue;
-                }
-                let d = ((dy * bw + dx) * 4) as usize;
-                for c in 0..3 {
-                    dst[d + c] = (glass[s + c] as u32 + dst[d + c] as u32 * (255 - a) / 255).min(255) as u8;
-                }
-            }
-        }
+        let (sw, sh) = (self.w, self.h);
+        crate::glass::over(self.back.pixels_mut(), sw, sh, &glass, r.left, r.top, w, h);
     }
 
     /// The 原位翻译 status beside the selection's top-right corner; once done, buttons to translate
@@ -2186,7 +2159,7 @@ impl Overlay {
             let g = Gfx::new(dc);
             g.glass_shadow(r, (r.bottom - r.top) as f32 / 2.0, self.scale);
         }
-        self.liquid(r, (r.bottom - r.top) as f32 / 2.0);
+        self.frosted(r, (r.bottom - r.top) as f32 / 2.0);
         {
             let g = Gfx::new(dc);
             if failed {
@@ -2225,7 +2198,7 @@ impl Overlay {
     }
 
     /// The segmented picker's lens at `r`: the back buffer under it, magnified and bent
-    /// (glass::lens), over a soft shadow.
+    /// (glass::liquid), over a soft shadow.
     unsafe fn lens(&mut self, dc: HDC, r: RECT, radius: f32) {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let m = self.px(8.0);
@@ -2235,44 +2208,16 @@ impl Overlay {
             return;
         }
         let _ = GdiFlush();
+        let back = crop(self.back.pixels(), self.w, x0, y0, x1, y1);
         let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        let mut back = Vec::with_capacity(bw * bh * 4);
-        {
-            let src = self.back.pixels();
-            for y in y0..y1 {
-                let i = ((y * self.w + x0) * 4) as usize;
-                back.extend_from_slice(&src[i..i + bw * 4]);
-            }
-        }
-        let glass = crate::glass::lens(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, 1.28);
+        let glass = crate::glass::liquid(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark, 1.28);
         {
             let g = Gfx::new(dc);
             g.glass_shadow(r, radius, self.scale);
         }
         let _ = GdiFlush();
         let (sw, sh) = (self.w, self.h);
-        let dst = self.back.pixels_mut();
-        for y in 0..h {
-            let dy = r.top + y;
-            if dy < 0 || dy >= sh {
-                continue;
-            }
-            for x in 0..w {
-                let dx = r.left + x;
-                if dx < 0 || dx >= sw {
-                    continue;
-                }
-                let s = ((y * w + x) * 4) as usize;
-                let a = glass[s + 3] as u32;
-                if a == 0 {
-                    continue;
-                }
-                let d = ((dy * sw + dx) * 4) as usize;
-                for c in 0..3 {
-                    dst[d + c] = (glass[s + c] as u32 + dst[d + c] as u32 * (255 - a) / 255).min(255) as u8;
-                }
-            }
-        }
+        crate::glass::over(self.back.pixels_mut(), sw, sh, &glass, r.left, r.top, w, h);
     }
 
     fn take_translation(&mut self) {
@@ -2929,4 +2874,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// The rows `y0..y1`, columns `x0..x1` of a BGRA picture `w` pixels wide.
+fn crop(px: &[u8], w: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<u8> {
+    let bw = ((x1 - x0) * 4) as usize;
+    let mut out = Vec::with_capacity(bw * (y1 - y0) as usize);
+    for y in y0..y1 {
+        let i = ((y * w + x0) * 4) as usize;
+        out.extend_from_slice(&px[i..i + bw]);
+    }
+    out
 }

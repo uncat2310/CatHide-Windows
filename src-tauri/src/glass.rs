@@ -1,7 +1,9 @@
-//! Liquid glass for the native windows (the screenshot toolbar, the long-capture bar), the same
-//! recipe as the app's own bars (shaders.ts FS_GLASS): what is behind, lightly blurred and a little
-//! more saturated, bent inward along the rounded rim; a tint for the theme; a hairline of light
-//! toward the top-left. Computed on the CPU for a panel's few hundred thousand pixels.
+//! The two glasses of the native windows, drawn on the CPU from what is behind them (a panel is a
+//! few hundred thousand pixels):
+//! - `frosted` (磨砂微透): every panel, bar and menu — blurred, veiled in the theme's colour;
+//! - `liquid` (液态玻璃): clear, enlarging and bending at the rim — the picker's lens.
+//!
+//! Both share the same rim light (`rim`), and `over` puts either onto a picture.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -142,34 +144,30 @@ fn sd(px: f32, py: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32) {
     (d, nx, ny)
 }
 
-/// A glass panel `w`×`h` (rounded `radius`) made from `back`: the BGRA pixels of a bigger area
-/// (`bw`×`bh`) in which the panel's top-left sits at (`ox`, `oy`). Returns premultiplied BGRA with
-/// the panel's coverage in alpha (0 outside the rounded corners). `scale`: the screen's DPI scale.
-/// `frost` (0–1): how much text the panel carries. Bars of icons (low) show what is behind sharp and
-/// barely tinted, as the Mac's glass; text panels (high) take a slight blur and may veil a little
-/// more where the screen behind would make the words hard to read.
+/// The light at a glass's edge, shared by both kinds: a hairline rim, strongest toward the
+/// top-left (where the light comes from) and faintly at the bottom-right. `d`: signed distance to
+/// the edge (negative inside), (`nx`, `ny`): the outward normal there. 0–1.
+fn rim(d: f32, nx: f32, ny: f32, scale: f32) -> f32 {
+    let ln = nx * -0.5 + ny * -0.86;
+    (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.08 + 0.58 * ln.max(0.0).powi(2) + 0.2 * (-ln).max(0.0).powi(3))
+}
+
+/// 磨砂微透 — the frosted glass of every native panel (the screenshot toolbar and its labels, the
+/// 长截图 / 录屏 bars, the glass menus, the 划词 popup), as the app's dialogs and menus: what is
+/// behind blurred until text turns into soft colour, a little more saturated, under a veil of the
+/// theme's colour that still lets it show through; a light rim. Nothing is bent, so words behind
+/// never show up mirrored at the edge.
+///
+/// `back`: the BGRA pixels of a bigger area (`bw`×`bh`) in which the panel's top-left sits at
+/// (`ox`, `oy`) — room around it keeps the blur even at the edges. `scale`: the screen's DPI scale.
+/// Returns the `w`×`h` panel (rounded `radius`) as premultiplied BGRA, its coverage in alpha.
 #[allow(clippy::too_many_arguments)]
-pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, frost: f32) -> Vec<u8> {
-    let frost = frost.clamp(0.0, 1.0);
-    // Bars of icons barely at all; text panels (the 划词 / OCR popup) frosted, as the home screen.
-    let r = (frost * frost * 12.0 * scale).round() as usize;
-    // A heavy blur is made at half size (a quarter of the work, and the popup's live glass remakes
-    // it whenever the screen behind changes); what the blur leaves can't tell the difference.
-    let half = r >= 6;
-    let (mut soft, sw, sh) = if half { (halve(back, bw, bh), bw.div_ceil(2), bh.div_ceil(2)) } else { (back.to_vec(), bw, bh) };
-    blur(&mut soft, sw, sh, if half { r / 2 } else { r });
-    let tint: [f32; 3] = if dark { [30.0, 30.0, 32.0] } else { [250.0, 250.0, 252.0] };
-    // As clear as reading allows: over a bright screen light glass is nearly clear, over a dark one
-    // it veils just enough for dark icons and text to read; dark glass the other way round. One
-    // amount for the whole panel, from how bright the screen under it is.
-    // The blurred screen at a point of `back` (bilinear from the half-size one).
+pub fn frosted(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool) -> Vec<u8> {
+    // Blurred at half size (a quarter of the work; the popup's live glass remakes it whenever the
+    // screen behind changes): what the blur leaves can't tell the difference.
+    let (mut soft, sw, sh) = (halve(back, bw, bh), bw.div_ceil(2), bh.div_ceil(2));
+    blur(&mut soft, sw, sh, ((7.0 * scale).round() as usize).max(2));
     let sample = |x: f32, y: f32| -> [f32; 3] {
-        if !half {
-            let xi = (x.round() as isize).clamp(0, bw as isize - 1) as usize;
-            let yi = (y.round() as isize).clamp(0, bh as isize - 1) as usize;
-            let i = (yi * bw + xi) * 4;
-            return [soft[i] as f32, soft[i + 1] as f32, soft[i + 2] as f32];
-        }
         let (hx, hy) = ((x * 0.5 - 0.25).clamp(0.0, (sw - 1) as f32), (y * 0.5 - 0.25).clamp(0.0, (sh - 1) as f32));
         let (x0, y0) = (hx as usize, hy as usize);
         let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
@@ -183,6 +181,8 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
         }
         out
     };
+    // The veil: enough of the theme's colour for the icons and words on the glass to read, more
+    // over a screen of the opposite brightness (light glass over a dark page), never opaque.
     let mean = {
         let (mut sum, mut n) = (0f64, 0f64);
         for y in (oy..oy + h).step_by(3) {
@@ -196,14 +196,11 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
         }
         if n > 0.0 { (sum / n) as f32 } else { 128.0 }
     };
-    let amount = if dark {
-        ((mean - 75.0) / (mean - 30.0).max(1.0)).clamp(0.14 + 0.42 * frost * frost, 0.5 + 0.3 * frost)
+    let (tint, amount): ([f32; 3], f32) = if dark {
+        ([36.0, 34.0, 34.0], ((mean - 60.0) / (mean - 20.0).max(1.0)).clamp(0.56, 0.8))
     } else {
-        ((205.0 - mean) / (251.0 - mean).max(1.0)).clamp(0.08 + 0.38 * frost * frost, 0.48 + 0.3 * frost)
+        ([250.0, 249.0, 249.0], ((215.0 - mean) / (252.0 - mean).max(1.0)).clamp(0.58, 0.82))
     };
-    let bevel = (14.0 * scale).min(radius.max(1.0));
-    let refract = 20.0 * scale;
-    let (lx, ly) = (-0.5f32, -0.86f32);
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
@@ -213,32 +210,14 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
             if cover <= 0.0 {
                 continue;
             }
-            // Bent inward near the rim, as a thick curved edge does.
-            let t = (-d / bevel).clamp(0.0, 1.0);
-            let prof = (1.0 - t) * (1.0 - t);
-            let (sx, sy) = (ox as f32 + px - nx * prof * refract, oy as f32 + py - ny * prof * refract);
-            let mut c = sample(sx, sy);
-            // A little more colour, then the tint.
+            let mut c = sample(ox as f32 + px, oy as f32 + py);
             let l = 0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2];
+            let light = rim(d, nx, ny, scale) * if dark { 120.0 } else { 255.0 };
+            // A hairline just inside the edge that keeps light glass visible over a white page.
+            let edge = if dark { 1.0 } else { 1.0 - 0.12 * (1.0 - (-d / (0.9 * scale)).clamp(0.0, 1.0)) };
             for k in 0..3 {
-                c[k] = (l + (c[k] - l) * 1.25).clamp(0.0, 255.0);
-                c[k] = c[k] * (1.0 - amount) + tint[k] * amount;
-            }
-            // Light: a soft glow along the bend, a hairline rim strongest toward the top-left.
-            let ln = nx * lx + ny * ly;
-            let glow = prof.powi(2) * if dark { 18.0 } else { 26.0 };
-            let rim = (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.06 + 0.55 * ln.max(0.0).powi(2) + 0.15 * (-ln).max(0.0).powi(3)) * if dark { 150.0 } else { 230.0 };
-            for v in &mut c {
-                *v = (*v + glow + rim).min(255.0);
-            }
-            if !dark {
-                // A faint shade inside the lower rim, and a hairline at the very edge: the curve
-                // and the outline that keep light glass visible over a white screen.
-                let shade = 1.0 - 0.07 * prof.powi(2) * (-ln).max(0.0);
-                let edge = 1.0 - 0.1 * (1.0 - (-d / (0.9 * scale)).clamp(0.0, 1.0));
-                for v in &mut c {
-                    *v *= shade * edge;
-                }
+                let v = (l + (c[k] - l) * 1.4).clamp(0.0, 255.0);
+                c[k] = ((v * (1.0 - amount) + tint[k] * amount + light) * edge).min(255.0);
             }
             let o = (y * w + x) * 4;
             out[o] = (c[0] * cover) as u8;
@@ -250,15 +229,15 @@ pub fn panel(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, 
     out
 }
 
-/// A clear magnifying lens `w`×`h` (rounded `radius`) over `back` (`bw`×`bh`, the lens's top-left
-/// at `ox`, `oy`): what is under it enlarged `zoom` times about its centre and bent inward at the
-/// rim, barely tinted, with the same light at the edge as `panel` — the segmented control's lens
-/// while it is pressed or dragged. Premultiplied BGRA with the lens's coverage in alpha.
+/// 液态玻璃 — the clear liquid glass of the native windows (the segmented picker's bead while it is
+/// pressed or dragged), as the app's own bars (shaders.ts FS_GLASS) and lenses: what is under it,
+/// enlarged `zoom` times about its centre and bent inward along the rounded rim, barely tinted,
+/// with a soft glow along the bend and the same rim light as `frosted`.
+/// `back` / `bw` / `bh` / `ox` / `oy` / `scale` as for `frosted`; premultiplied BGRA out.
 #[allow(clippy::too_many_arguments)]
-pub fn lens(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, zoom: f32) -> Vec<u8> {
+pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, zoom: f32) -> Vec<u8> {
     let bevel = (0.45 * radius).max(1.0);
     let refract = 5.0 * scale;
-    let (lx, ly) = (-0.5f32, -0.86f32);
     let (cx, cy) = (ox as f32 + w as f32 / 2.0, oy as f32 + h as f32 / 2.0);
     // Bilinear, so the enlarged labels stay smooth.
     let sample = |x: f32, y: f32| -> [f32; 3] {
@@ -275,6 +254,7 @@ pub fn lens(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h
         }
         out
     };
+    let tint = if dark { 0.08 } else { 0.12 };
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
@@ -289,15 +269,9 @@ pub fn lens(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h
             let sx = cx + (px - w as f32 / 2.0) / zoom - nx * prof * refract;
             let sy = cy + (py - h as f32 / 2.0) / zoom - ny * prof * refract;
             let mut c = sample(sx, sy);
-            let tint = if dark { 0.08 } else { 0.12 };
+            let light = prof.powi(2) * if dark { 26.0 } else { 34.0 } + rim(d, nx, ny, scale) * if dark { 170.0 } else { 220.0 };
             for v in &mut c {
-                *v = *v * (1.0 - tint) + 255.0 * tint;
-            }
-            let ln = nx * lx + ny * ly;
-            let glow = prof.powi(2) * if dark { 26.0 } else { 34.0 };
-            let rim = (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.1 + 0.6 * ln.max(0.0).powi(2) + 0.25 * (-ln).max(0.0).powi(3)) * if dark { 170.0 } else { 220.0 };
-            for v in &mut c {
-                *v = (*v + glow + rim).min(255.0);
+                *v = (*v * (1.0 - tint) + 255.0 * tint + light).min(255.0);
             }
             let o = (y * w + x) * 4;
             out[o] = (c[0] * cover) as u8;
@@ -307,6 +281,33 @@ pub fn lens(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h
         }
     }
     out
+}
+
+/// Puts a glass (premultiplied BGRA, `w`×`h`, from `frosted` / `liquid`) over `dst` (BGRA,
+/// `dw`×`dh`) with its top-left at (`x`, `y`); whatever falls outside `dst` is left out.
+#[allow(clippy::too_many_arguments)]
+pub fn over(dst: &mut [u8], dw: i32, dh: i32, glass: &[u8], x: i32, y: i32, w: i32, h: i32) {
+    for gy in 0..h {
+        let dy = y + gy;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        for gx in 0..w {
+            let dx = x + gx;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let s = ((gy * w + gx) * 4) as usize;
+            let a = glass[s + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let d = ((dy * dw + dx) * 4) as usize;
+            for c in 0..3 {
+                dst[d + c] = (glass[s + c] as u32 + dst[d + c] as u32 * (255 - a) / 255).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// A soft drop shadow's alpha at (x, y) around a rounded rectangle of `w`×`h`.
@@ -374,7 +375,7 @@ mod tests {
         for dark in [false, true] {
             let (w, h) = (700usize, 76usize);
             let (ox, oy) = (100usize, 72usize);
-            let g = super::panel(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark, 0.15);
+            let g = super::frosted(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark);
             let mut out = back.clone();
             for y in 0..h {
                 for x in 0..w {
