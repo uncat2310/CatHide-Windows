@@ -9,9 +9,6 @@ import { LangPicker } from "./LangPicker";
  * it, unless pinned.
  */
 
-/** The page is in its dark look (the app's setting, or the system's). */
-const isDark = () => getComputedStyle(document.documentElement).getPropertyValue("--dark").trim() === "1";
-
 async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
@@ -45,9 +42,6 @@ export function Popup() {
   const [lang, setLang] = useState<TargetLang>("zh");
   /** 识别文字: reading, then the text to look over and edit; translating it switches to "translate". */
   const [ocr, setOcr] = useState<{ busy: boolean; provider: string; codes: string[] } | null>(null);
-  /** The pane's liquid glass is up: made live in Rust from the screen behind the window, drawn here. */
-  const [glass, setGlass] = useState(false);
-  const glassCanvas = useRef<HTMLCanvasElement>(null);
   const job = useRef(0);
   const box = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(pinned);
@@ -79,31 +73,6 @@ export function Popup() {
     const keep = (...fs: (() => void)[]) => fs.forEach((f) => (gone ? f() : off.push(f)));
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      // A new frame of glass: fetched as raw pixels (width, height, RGBA) and drawn on the pane's
-      // canvas. One fetch at a time; frames that arrive meanwhile collapse into one more fetch.
-      let fetching = false, more = false;
-      const fetchGlass = async () => {
-        if (fetching) return void (more = true);
-        fetching = true;
-        try {
-          do {
-            more = false;
-            const buf = await invoke<ArrayBuffer>("popup_glass_frame");
-            const c = glassCanvas.current;
-            if (!c || buf.byteLength < 8) continue;
-            const head = new DataView(buf, 0, 8);
-            const w = head.getUint32(0, true), h = head.getUint32(4, true);
-            if (!w || !h || buf.byteLength !== 8 + w * h * 4) continue;
-            if (c.width !== w) c.width = w;
-            if (c.height !== h) c.height = h;
-            c.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(buf, 8), w, h), 0, 0);
-            setGlass(true);
-          } while (more);
-        } finally {
-          fetching = false;
-        }
-      };
-      void fetchGlass();
       const take = (m: Show) => {
         setCopied(false);
         // A button clicked last time keeps no focus ring into this showing.
@@ -122,7 +91,6 @@ export function Popup() {
         }
       };
       keep(
-        await listen("popup-glass", () => fetchGlass()),
         await listen<Show>("popup-show", (e) => take(e.payload)),
         await listen<{ job: number; text: string }>("translate-text-partial", (e) => {
           if (e.payload.job === job.current) setView((v) => (v.kind === "busy" ? { kind: "busy", text: e.payload.text } : v));
@@ -130,11 +98,6 @@ export function Popup() {
       );
       const first = await invoke<Show | null>("popup_text");
       if (first) take(first);
-      // Listening now: ask for the glass (sizing the window makes it).
-      const again = () => box.current && void invoke("popup_resize", { height: Math.ceil(box.current.getBoundingClientRect().height), dark: isDark() });
-      again();
-      // The app's light / dark changed (main.tsx applies it): glass of the new kind.
-      keep(await listen("ui-theme", () => window.setTimeout(again, 50)));
     })();
     return () => {
       gone = true;
@@ -160,7 +123,7 @@ export function Popup() {
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    const fit = () => void invoke("popup_resize", { height: Math.ceil(el.getBoundingClientRect().height), dark: isDark() });
+    const fit = () => void invoke("popup_resize", { height: Math.ceil(el.getBoundingClientRect().height) });
     fit();
     const ro = new ResizeObserver(fit);
     ro.observe(el);
@@ -175,8 +138,7 @@ export function Popup() {
     });
 
   return (
-    <div className={glass ? "popup glassy" : "popup"} ref={box}>
-      <canvas className="popup-glass" ref={glassCanvas} aria-hidden="true" />
+    <div className="popup" ref={box}>
       <header data-tauri-drag-region>
         <Languages size={14} strokeWidth={2} />
         <span data-tauri-drag-region>{ocr ? (ocr.busy ? "正在识别文字…" : "识别出的文字") : view.kind === "done" ? `翻译 → ${view.result.target}` : "翻译"}</span>

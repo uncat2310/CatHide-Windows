@@ -1,5 +1,5 @@
 import { bindTexture, compileShader, freeTarget, linkProgram, makeTarget, makeTexture, type Program, type Target } from "./gl";
-import { FS_BLUR, FS_GLASS, FS_LENS, FS_SCENE, MAX_LENSES, MAX_SHAPES, VS } from "./shaders";
+import { FS_GLASS, FS_LENS, FS_SCENE, MAX_LENSES, MAX_SHAPES, VS } from "./shaders";
 import { visibleSize, type GlassParams, type GlassShape, type Lens, type SceneImage, type Theme, type View } from "./types";
 
 export interface Frame {
@@ -16,8 +16,8 @@ export interface Frame {
 export class GlassRenderer {
   readonly gl: WebGL2RenderingContext;
   readonly maxTextureSize: number;
-  private progs: Record<"scene" | "blur" | "glass" | "lens", Program>;
-  private targets: { A: Target; B: Target; C: Target } | null = null;
+  private progs: Record<"scene" | "glass" | "lens", Program>;
+  private targets: { A: Target } | null = null;
   /** Glass output for the lens pass; only allocated while a lens is showing. */
   private lensSrc: Target | null = null;
   private dpr = 1;
@@ -37,7 +37,6 @@ export class GlassRenderer {
     const vs = compileShader(gl, gl.VERTEX_SHADER, VS);
     this.progs = {
       scene: linkProgram(gl, vs, FS_SCENE),
-      blur: linkProgram(gl, vs, FS_BLUR),
       glass: linkProgram(gl, vs, FS_GLASS),
       lens: linkProgram(gl, vs, FS_LENS),
     };
@@ -57,9 +56,7 @@ export class GlassRenderer {
     if (this.targets) Object.values(this.targets).forEach((t) => freeTarget(gl, t));
     freeTarget(gl, this.lensSrc);
     this.lensSrc = null;
-    const hw = Math.max(1, W >> 1);
-    const hh = Math.max(1, H >> 1);
-    this.targets = { A: makeTarget(gl, W, H), B: makeTarget(gl, hw, hh), C: makeTarget(gl, hw, hh) };
+    this.targets = { A: makeTarget(gl, W, H) };
   }
 
   /** Upload a decoded image as a mipmapped texture. */
@@ -110,21 +107,7 @@ export class GlassRenderer {
     gl.uniform1f(u.uBgA, f.backdropAlpha);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // 2. blur A → C (separable iterations at half resolution). A wide blur takes more iterations of
-    // short steps rather than long steps, which would leave a comb of copies behind sharp edges.
-    const iters = Math.min(8, Math.max(2, Math.ceil((p.blur / 5) ** 2)));
-    const st = (p.blur * dpr) / 3.2 / Math.sqrt(iters / 2);
-    const passes: [Target, Target, number, number][] = [[T.A, T.B, st / W, 0], [T.B, T.C, 0, st / H]];
-    for (let i = 1; i < iters; i++) passes.push([T.C, T.B, st / W, 0], [T.B, T.C, 0, st / H]);
-    for (const [s, d, x, y] of passes) {
-      u = this.use(d, this.progs.blur);
-      this.bind(0, s.t, u.uSrc);
-      gl.uniform2f(u.uOut, d.w, d.h);
-      gl.uniform2f(u.uStep, x, y);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
-
-    // 3. glass panels → screen, or → lensSrc when a lens needs the result as its input
+    // 2. glass panels → screen, or → lensSrc when a lens needs the result as its input
     const lenses = f.lenses.slice(0, MAX_LENSES);
     if (lenses.length) this.lensSrc ??= makeTarget(gl, W, H);
     else if (this.lensSrc) {
@@ -134,7 +117,6 @@ export class GlassRenderer {
     u = this.use(this.lensSrc, this.progs.glass);
     gl.uniform2f(u.uRes, W, H);
     this.bind(0, T.A.t, u.uSharp);
-    this.bind(1, T.C.t, u.uBlur);
     const shapes = f.shapes.slice(0, MAX_SHAPES);
     this.rects.fill(0);
     this.rx.fill(0);
@@ -158,7 +140,7 @@ export class GlassRenderer {
     gl.uniform3fv(u.uTintColor, f.theme.dark ? [0.07, 0.08, 0.1] : [1, 1, 1]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // 4. lenses → screen
+    // 3. lenses → screen
     if (!this.lensSrc) return;
     u = this.use(null, this.progs.lens);
     gl.uniform2f(u.uRes, W, H);

@@ -1,5 +1,4 @@
 import { useEffect, type ReactNode } from "react";
-import { Glass } from "./Glass";
 
 /** Modal glass card on a light scrim; Escape or a click on the scrim cancels. */
 export function Dialog({ title, message, onCancel, children }: { title: string; message: string; onCancel: () => void; children: ReactNode }) {
@@ -10,11 +9,11 @@ export function Dialog({ title, message, onCancel, children }: { title: string; 
   }, [onCancel]);
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <Glass className="dialog" radius={18} frost={0.8} role="alertdialog" aria-labelledby="dialog-title" aria-describedby="dialog-msg">
+      <div className="dialog acrylic" role="alertdialog" aria-labelledby="dialog-title" aria-describedby="dialog-msg">
         <h2 id="dialog-title">{title}</h2>
         <p id="dialog-msg">{message}</p>
         <div className="dialog-buttons">{children}</div>
-      </Glass>
+      </div>
     </div>
   );
 }

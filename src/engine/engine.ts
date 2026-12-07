@@ -6,7 +6,7 @@ import { DEFAULT_GLASS, visibleSize, type GlassParams, type GlassShape, type Len
 export interface SurfaceOptions {
   /** Corner radius in CSS px, or "capsule" for fully rounded ends. */
   radius: number | "capsule";
-  /** Extra frosting for legibility of the content on top (0–0.5). */
+  /** How much the glass veils a backdrop too dark or bright for the content on top (0–0.5). */
   frost?: number;
   /** Extra width (CSS px) added symmetrically, e.g. while the Dock magnifies. */
   extraWidth?: () => number;

@@ -1,9 +1,9 @@
 //! The two glasses of the native windows, drawn on the CPU from what is behind them (a panel is a
 //! few hundred thousand pixels):
-//! - `frosted` (磨砂微透): every panel, bar and menu — blurred, veiled in the theme's colour;
+//! - `acrylic`: every panel, bar and menu — Windows' Acrylic recipe;
 //! - `liquid` (液态玻璃): clear, enlarging and bending at the rim — the picker's lens.
 //!
-//! Both share the same rim light (`rim`), and `over` puts either onto a picture.
+//! `over` puts either onto a picture.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -152,77 +152,103 @@ fn rim(d: f32, nx: f32, ny: f32, scale: f32) -> f32 {
     (1.0 - (-d / (1.1 * scale)).clamp(0.0, 1.0)) * (0.08 + 0.58 * ln.max(0.0).powi(2) + 0.2 * (-ln).max(0.0).powi(3))
 }
 
-/// 磨砂微透 — the frosted glass of every native panel (the screenshot toolbar and its labels, the
-/// 长截图 / 录屏 bars, the glass menus, the 划词 popup), as the app's dialogs and menus: what is
-/// behind blurred until text turns into soft colour, a little more saturated, under a veil of the
-/// theme's colour that still lets it show through; a light rim. Nothing is bent, so words behind
-/// never show up mirrored at the edge.
+/// How far around a panel `acrylic` looks (its blur reaches that far): callers grab what is behind
+/// the panel with this much room on every side. Physical pixels at the screen's DPI `scale`.
+pub fn reach(scale: f32) -> i32 {
+    (2.0 * ACRYLIC_BLUR * scale).round() as i32
+}
+
+/// Acrylic's blur: a Gaussian of this standard deviation (DIPs), as Windows' own.
+const ACRYLIC_BLUR: f32 = 30.0;
+
+/// W3C blend helpers on 0–1 RGB.
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    let c = [c[0] + d, c[1] + d, c[2] + d];
+    let l = lum(c);
+    let (n, x) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    let mut out = c;
+    if n < 0.0 {
+        out = out.map(|v| l + (v - l) * l / (l - n).max(1e-6));
+    }
+    if x > 1.0 {
+        out = out.map(|v| l + (v - l) * (1.0 - l) / (x - l).max(1e-6));
+    }
+    out
+}
+
+/// Acrylic — the material of every native panel (the screenshot toolbar and its labels, the
+/// 长截图 / 录屏 bars, the glass menus), made with Windows' own recipe (WinUI's AcrylicBrush, which
+/// the system's Acrylic windows also follow) from what is behind: a strong Gaussian blur; its
+/// luminosity pulled toward the theme's (the colours stay, the brightness evens out); the tint;
+/// a 2 % grain; a hairline stroke. The screenshot overlay shows a still picture, so this gives
+/// what the system's Acrylic would over it.
 ///
 /// `back`: the BGRA pixels of a bigger area (`bw`×`bh`) in which the panel's top-left sits at
-/// (`ox`, `oy`) — room around it keeps the blur even at the edges. `scale`: the screen's DPI scale.
-/// Returns the `w`×`h` panel (rounded `radius`) as premultiplied BGRA, its coverage in alpha.
+/// (`ox`, `oy`) — `reach` on every side keeps the blur even at the edges. `scale`: the screen's
+/// DPI scale. Returns the `w`×`h` panel (rounded `radius`) as premultiplied BGRA, coverage in alpha.
 #[allow(clippy::too_many_arguments)]
-pub fn frosted(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool) -> Vec<u8> {
-    // Blurred at half size (a quarter of the work; the popup's live glass remakes it whenever the
-    // screen behind changes): what the blur leaves can't tell the difference.
-    let (mut soft, sw, sh) = (halve(back, bw, bh), bw.div_ceil(2), bh.div_ceil(2));
-    blur(&mut soft, sw, sh, ((7.0 * scale).round() as usize).max(2));
+pub fn acrylic(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool) -> Vec<u8> {
+    // Blurred at a quarter of the size (a sixteenth of the work): the blur leaves nothing finer.
+    let (half, hw, hh) = (halve(back, bw, bh), bw.div_ceil(2), bh.div_ceil(2));
+    let (mut soft, sw, sh) = (halve(&half, hw, hh), hw.div_ceil(2), hh.div_ceil(2));
+    drop(half);
+    // Three box passes of radius r ≈ a Gaussian of σ² = r(r + 1).
+    let sigma = ACRYLIC_BLUR * scale / 4.0;
+    blur(&mut soft, sw, sh, ((sigma * sigma + 0.25).sqrt() - 0.5).round().max(1.0) as usize);
     let sample = |x: f32, y: f32| -> [f32; 3] {
-        let (hx, hy) = ((x * 0.5 - 0.25).clamp(0.0, (sw - 1) as f32), (y * 0.5 - 0.25).clamp(0.0, (sh - 1) as f32));
-        let (x0, y0) = (hx as usize, hy as usize);
+        let (qx, qy) = ((x * 0.25 - 0.375).clamp(0.0, (sw - 1) as f32), (y * 0.25 - 0.375).clamp(0.0, (sh - 1) as f32));
+        let (x0, y0) = (qx as usize, qy as usize);
         let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
-        let (fx, fy) = (hx - x0 as f32, hy - y0 as f32);
+        let (fx, fy) = (qx - x0 as f32, qy - y0 as f32);
         let at = |xx: usize, yy: usize, c: usize| soft[(yy * sw + xx) * 4 + c] as f32;
+        // BGRA → RGB, 0–1.
         let mut out = [0.0; 3];
-        for (c, o) in out.iter_mut().enumerate() {
+        for (k, c) in [2usize, 1, 0].into_iter().enumerate() {
             let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * fx;
             let bottom = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * fx;
-            *o = top + (bottom - top) * fy;
+            out[k] = (top + (bottom - top) * fy) / 255.0;
         }
         out
     };
-    // The veil: enough of the theme's colour for the icons and words on the glass to read, more
-    // over a screen of the opposite brightness (light glass over a dark page), never opaque.
-    let mean = {
-        let (mut sum, mut n) = (0f64, 0f64);
-        for y in (oy..oy + h).step_by(3) {
-            for x in (ox..ox + w).step_by(3) {
-                if x < bw && y < bh {
-                    let c = sample(x as f32, y as f32);
-                    sum += (0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2]) as f64;
-                    n += 1.0;
-                }
-            }
-        }
-        if n > 0.0 { (sum / n) as f32 } else { 128.0 }
-    };
-    let (tint, amount): ([f32; 3], f32) = if dark {
-        ([36.0, 34.0, 34.0], ((mean - 60.0) / (mean - 20.0).max(1.0)).clamp(0.56, 0.8))
-    } else {
-        ([250.0, 249.0, 249.0], ((215.0 - mean) / (252.0 - mean).max(1.0)).clamp(0.58, 0.82))
-    };
+    // Windows' default Acrylic (AcrylicBackgroundFillColorDefault): tint, its opacity, the
+    // luminosity's opacity.
+    let (tint, tint_a, lum_a): ([f32; 3], f32, f32) = if dark { ([0.173, 0.173, 0.173], 0.15, 0.96) } else { ([0.988, 0.988, 0.988], 0.0, 0.85) };
+    let stroke: (f32, f32) = if dark { (1.0, 0.08) } else { (0.0, 0.1) };
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (d, nx, ny) = sd(px, py, w as f32, h as f32, radius);
+            let (d, _, _) = sd(px, py, w as f32, h as f32, radius);
             let cover = (0.5 - d).clamp(0.0, 1.0);
             if cover <= 0.0 {
                 continue;
             }
-            let mut c = sample(ox as f32 + px, oy as f32 + py);
-            let l = 0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2];
-            let light = rim(d, nx, ny, scale) * if dark { 120.0 } else { 255.0 };
-            // A hairline just inside the edge that keeps light glass visible over a white page.
-            let edge = if dark { 1.0 } else { 1.0 - 0.12 * (1.0 - (-d / (0.9 * scale)).clamp(0.0, 1.0)) };
-            for k in 0..3 {
-                let v = (l + (c[k] - l) * 1.4).clamp(0.0, 255.0);
-                c[k] = ((v * (1.0 - amount) + tint[k] * amount + light) * edge).min(255.0);
+            let b = sample(ox as f32 + px, oy as f32 + py);
+            // Luminosity layer, then the tint in Color mode, each at its opacity.
+            let l = set_lum(b, lum(tint));
+            let c1 = [0, 1, 2].map(|k| b[k] + (l[k] - b[k]) * lum_a);
+            let t = set_lum(tint, lum(c1));
+            let mut c = [0, 1, 2].map(|k| c1[k] + (t[k] - c1[k]) * tint_a);
+            // The grain: a fixed pattern (the same panel always looks the same), 2 %.
+            let mut n = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+            n ^= n >> 15;
+            n = n.wrapping_mul(0x2C1B_3C6D);
+            n ^= n >> 12;
+            let grain = (n & 0xFF) as f32 / 255.0;
+            // The stroke along the edge.
+            let edge = (1.0 - (-d / scale).clamp(0.0, 1.0)) * stroke.1;
+            for v in &mut c {
+                *v += (grain - *v) * 0.02;
+                *v += (stroke.0 - *v) * edge;
             }
             let o = (y * w + x) * 4;
-            out[o] = (c[0] * cover) as u8;
-            out[o + 1] = (c[1] * cover) as u8;
-            out[o + 2] = (c[2] * cover) as u8;
+            for (k, v) in [c[2], c[1], c[0]].into_iter().enumerate() {
+                out[o + k] = (v.clamp(0.0, 1.0) * 255.0 * cover) as u8;
+            }
             out[o + 3] = (255.0 * cover) as u8;
         }
     }
@@ -232,8 +258,8 @@ pub fn frosted(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize
 /// 液态玻璃 — the clear liquid glass of the native windows (the segmented picker's bead while it is
 /// pressed or dragged), as the app's own bars (shaders.ts FS_GLASS) and lenses: what is under it,
 /// enlarged `zoom` times about its centre and bent inward along the rounded rim, barely tinted,
-/// with a soft glow along the bend and the same rim light as `frosted`.
-/// `back` / `bw` / `bh` / `ox` / `oy` / `scale` as for `frosted`; premultiplied BGRA out.
+/// with a soft glow along the bend and a light rim (`rim`).
+/// `back` / `bw` / `bh` / `ox` / `oy` / `scale` as for `acrylic`; premultiplied BGRA out.
 #[allow(clippy::too_many_arguments)]
 pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize, h: usize, radius: f32, scale: f32, dark: bool, zoom: f32) -> Vec<u8> {
     let bevel = (0.45 * radius).max(1.0);
@@ -283,7 +309,7 @@ pub fn liquid(back: &[u8], bw: usize, bh: usize, ox: usize, oy: usize, w: usize,
     out
 }
 
-/// Puts a glass (premultiplied BGRA, `w`×`h`, from `frosted` / `liquid`) over `dst` (BGRA,
+/// Puts a glass (premultiplied BGRA, `w`×`h`, from `acrylic` / `liquid`) over `dst` (BGRA,
 /// `dw`×`dh`) with its top-left at (`x`, `y`); whatever falls outside `dst` is left out.
 #[allow(clippy::too_many_arguments)]
 pub fn over(dst: &mut [u8], dw: i32, dh: i32, glass: &[u8], x: i32, y: i32, w: i32, h: i32) {
@@ -375,7 +401,7 @@ mod tests {
         for dark in [false, true] {
             let (w, h) = (700usize, 76usize);
             let (ox, oy) = (100usize, 72usize);
-            let g = super::frosted(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark);
+            let g = super::acrylic(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark);
             let mut out = back.clone();
             for y in 0..h {
                 for x in 0..w {

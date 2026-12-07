@@ -1,11 +1,11 @@
 import { Copy, Download, Minus, Pencil, Scissors, Undo2, X } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * 长截图's own window, edited like a video: drag the picture's top or bottom edge to trim; with
  * ✂ on, drag across a stretch and it is cut out at once, the parts above and below joined. A seam
- * can be undone (恢复) and so can each step (撤销). 精修 / 保存 / 复制 float at the bottom on a
- * liquid-glass bar.
+ * can be undone (恢复) and so can each step (撤销). 精修 / 保存 / 复制 float at the bottom on an
+ * Acrylic bar.
  */
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
@@ -230,10 +230,10 @@ export function LongShot() {
             ))}
             {seams.map((s) => (
               <div key={`${s.gap[0]}-${s.gap[1]}`} className="long-seam" style={{ top: s.y }}>
-                <LiquidButton onClick={() => restore(s.gap)} tip="恢复剪掉的这一段">
+                <button className="seam-btn acrylic" onClick={() => restore(s.gap)} data-tip="恢复剪掉的这一段">
                   <Undo2 size={13} strokeWidth={2} />
                   恢复
-                </LiquidButton>
+                </button>
               </div>
             ))}
             {band && <div className="long-band" style={{ top: band[0], height: band[1] - band[0] }} />}
@@ -251,7 +251,7 @@ export function LongShot() {
           {note}
         </p>
       )}
-      <LiquidBar>
+      <div className="long-pill acrylic" role="toolbar" aria-label="长截图">
         {size && (
           <small>
             {size.w} × {total}
@@ -277,102 +277,7 @@ export function LongShot() {
           <Copy size={15} strokeWidth={1.9} />
           复制
         </button>
-      </LiquidBar>
+      </div>
     </div>
   );
-}
-
-/**
- * Liquid glass, as on Apple's platforms: what is behind bends near the rounded edge (an SVG
- * displacement map made for the element's size), lightly blurred and brightened, with a light rim.
- */
-function useLiquid(bevel: number, strength: number) {
-  const ref = useRef<HTMLDivElement & HTMLButtonElement>(null);
-  const id = `liquid-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
-  const [map, setMap] = useState<{ url: string; w: number; h: number } | null>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const make = () => {
-      const w = Math.ceil(el.offsetWidth), h = Math.ceil(el.offsetHeight);
-      if (!w || !h) return;
-      setMap((m) => (m && m.w === w && m.h === h ? m : { url: displacementMap(w, h, h / 2, bevel), w, h }));
-    };
-    make();
-    const ro = new ResizeObserver(make);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [bevel]);
-  const svg = map && (
-    <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden>
-      <filter id={id} x="0" y="0" width={map.w} height={map.h} filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-        <feImage href={map.url} x="0" y="0" width={map.w} height={map.h} result="map" preserveAspectRatio="none" />
-        <feGaussianBlur in="SourceGraphic" stdDeviation="1.2" result="soft" />
-        <feDisplacementMap in="soft" in2="map" scale={strength} xChannelSelector="R" yChannelSelector="G" />
-      </filter>
-    </svg>
-  );
-  return { ref, svg, filter: map ? `url(#${id})` : undefined };
-}
-
-function LiquidBar({ children }: { children: React.ReactNode }) {
-  const { ref, svg, filter } = useLiquid(26, 42);
-  return (
-    <>
-      {svg}
-      <div className="long-pill liquid" ref={ref} role="toolbar" aria-label="长截图" style={{ ["--lg" as string]: filter }}>
-        {children}
-      </div>
-    </>
-  );
-}
-
-function LiquidButton({ children, onClick, tip }: { children: React.ReactNode; onClick: () => void; tip: string }) {
-  const { ref, svg, filter } = useLiquid(11, 20);
-  return (
-    <>
-      {svg}
-      <button ref={ref} className="liquid-btn" onClick={onClick} data-tip={tip} style={{ ["--lg" as string]: filter }}>
-        {children}
-      </button>
-    </>
-  );
-}
-
-/** R/G = how far to look sideways / up-down (128 = straight through): strongest at the rim,
- * pointing inward, as a curved glass edge bends light. */
-function displacementMap(w: number, h: number, r: number, bevelPx: number) {
-  const c = new OffscreenCanvas(w, h);
-  const g = c.getContext("2d")!;
-  const img = g.createImageData(w, h);
-  const bevel = Math.min(r, bevelPx);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      // Nearest point on the rounded rectangle's inner "spine", and the distance to the edge.
-      const cx = Math.min(Math.max(x + 0.5, r), w - r), cy = Math.min(Math.max(y + 0.5, r), h - r);
-      let dx = x + 0.5 - cx, dy = y + 0.5 - cy;
-      const d = Math.hypot(dx, dy);
-      const toEdge = r - d;
-      let s = 0;
-      if (toEdge < bevel && d > 0) {
-        const t = 1 - Math.max(0, toEdge) / bevel;
-        s = t * t;
-        dx /= d;
-        dy /= d;
-      } else {
-        dx = dy = 0;
-      }
-      const i = (y * w + x) * 4;
-      img.data[i] = 128 - dx * s * 127;
-      img.data[i + 1] = 128 - dy * s * 127;
-      img.data[i + 2] = 128;
-      img.data[i + 3] = 255;
-    }
-  }
-  g.putImageData(img, 0, 0);
-  const tmp = document.createElement("canvas");
-  tmp.width = w;
-  tmp.height = h;
-  tmp.getContext("2d")!.drawImage(c, 0, 0);
-  return tmp.toDataURL();
 }

@@ -1,4 +1,4 @@
-//! A right-click menu in the same frosted glass (glass::frosted) as the screenshot toolbar and the long-capture
+//! A right-click menu in the same Acrylic (glass::acrylic) as the screenshot toolbar and the long-capture
 //! bar (glass.rs), for the native windows (the pins). Shown with `pick`, which returns once an
 //! item is chosen or the menu is dismissed (Esc, a click elsewhere), like TrackPopupMenu.
 
@@ -89,14 +89,14 @@ pub unsafe fn pick(owner: Option<HWND>, at: POINT, entries: Vec<Entry>) -> Optio
     x = x.clamp(work.left, (work.right - w).max(work.left));
     top = top.clamp(work.top, (work.bottom - h).max(work.top));
     // The glass, from what is behind it now (with room for the blur).
-    let m = (30.0 * s) as i32;
+    let m = crate::glass::reach(s);
     let back: Vec<u8> = crate::long::grab(RECT { left: x - m, top: top - m, right: x + w + m, bottom: top + h + m }).iter().flat_map(|p| p.to_le_bytes()).collect();
     let (gw, gh) = ((w + m * 2) as usize, (h + m * 2) as usize);
     if back.len() != gw * gh * 4 {
         return None;
     }
     let dark = crate::glass::dark();
-    let glass = crate::glass::frosted(&back, gw, gh, m as usize, m as usize, w as usize, h as usize, RADIUS * s, s, dark);
+    let glass = crate::glass::acrylic(&back, gw, gh, m as usize, m as usize, w as usize, h as usize, RADIUS * s, s, dark);
     let base = crate::glass::with_shadow(&glass, w, h, pad, RADIUS * s, s);
     let test = TEST_DUMP.swap(false, std::sync::atomic::Ordering::Relaxed);
     let hover = test.then_some(1);

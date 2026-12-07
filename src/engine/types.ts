@@ -28,7 +28,6 @@ export interface Lens {
 export interface GlassParams {
   refract: number;
   bezel: number;
-  blur: number;
   ca: number;
   spec: number;
   merge: number;
@@ -41,8 +40,6 @@ export const DEFAULT_GLASS: GlassParams = {
   // Liquid rather than frosted: a wide bending rim, little blur, bright specular edges.
   refract: 38,
   bezel: 28,
-  // Only the frosted text panels use the blurred copy; bars and menus show the sharp backdrop.
-  blur: 12,
   // Just a trace of colour at the edge: over a sharp backdrop more reads as rainbow fringes.
   ca: 0.022,
   spec: 1,

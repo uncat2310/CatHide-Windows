@@ -64,20 +64,8 @@ void main(){
   o = vec4(c, a);
 }`;
 
-export const FS_BLUR = /* glsl */ `#version 300 es
-precision highp float;
-out vec4 o;
-uniform sampler2D uSrc; uniform vec2 uOut, uStep;
-void main(){
-  vec2 uv = gl_FragCoord.xy / uOut;
-  vec3 c = texture(uSrc, uv).rgb * 0.2270270;
-  c += (texture(uSrc, uv + uStep * 1.3846154).rgb + texture(uSrc, uv - uStep * 1.3846154).rgb) * 0.3162162;
-  c += (texture(uSrc, uv + uStep * 3.2307692).rgb + texture(uSrc, uv - uStep * 3.2307692).rgb) * 0.0702703;
-  o = vec4(c, 1.0);
-}`;
-
 export const FS_GLASS = HEAD + /* glsl */ `
-uniform sampler2D uSharp; uniform sampler2D uBlur;
+uniform sampler2D uSharp;
 uniform vec4 uRects[${MAX_SHAPES}]; uniform vec4 uRX[${MAX_SHAPES}]; uniform int uCount;
 uniform float uK, uRefract, uBezel, uCA, uSpec, uTint, uDark, uDpr, uSat;
 uniform vec3 uTintColor;
@@ -111,16 +99,12 @@ void main(){
     float x = clamp(-d / max(uBezel * uDpr, 1.0), 0.0, 1.0);
     float prof = (1.0 - x) * (1.0 - x);
     vec2 off = -n * prof * uRefract * uDpr;
-    // Clear glass, as on the Mac: the content behind stays sharp and is only bent at the rim. Panels
-    // of text to read (frost ≥ 0.75: dialogs, settings, the OCR / translation panel) are frosted
-    // instead, so a busy picture doesn't swim behind the words.
-    float haze = smoothstep(0.6, 0.75, fr);
+    // Clear glass, as on the Mac: the content behind stays sharp and is only bent at the rim.
     vec3 g = vec3(S(uSharp, p + off * (1.0 + uCA)).r, S(uSharp, p + off).g, S(uSharp, p + off * (1.0 - uCA)).b);
-    if (haze > 0.001) g = mix(g, vec3(S(uBlur, p + off * (1.0 + uCA)).r, S(uBlur, p + off).g, S(uBlur, p + off * (1.0 - uCA)).b), haze);
     float l = dot(g, vec3(0.299, 0.587, 0.114));
     g = clamp(mix(vec3(l), g, uSat), 0.0, 1.0);
-    // A trace of white (charcoal in dark) so the glass reads as a surface; milky on frosted panels.
-    float tint = clamp((uTint + fr * 0.12 + haze * 0.2) * mix(1.0, 1.4, uDark), 0.0, 0.6);
+    // A trace of white (charcoal in dark) so the glass reads as a surface.
+    float tint = clamp((uTint + fr * 0.12) * mix(1.0, 1.4, uDark), 0.0, 0.6);
     // Legibility, like the system glass: where the backdrop is too dark for dark text (light
     // theme) or too bright for light text (dark theme), the glass veils it just enough to read.
     // Over suitable content nothing changes, so it stays clear wherever reading is already easy.

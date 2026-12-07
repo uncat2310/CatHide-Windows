@@ -276,7 +276,7 @@ fn scrollbar_edge(first: &[u32], last: &[u32], w: usize, h: usize) -> usize {
 
 // ---- the bar under the area ----
 //
-// Frosted glass (glass::frosted), made afresh a few times a second from whatever is
+// Acrylic (glass::acrylic), made afresh a few times a second from whatever is
 // behind it on the screen (it is left out of screen captures, so a capture shows what is behind).
 
 struct Bar {
@@ -392,7 +392,7 @@ pub(crate) unsafe fn paint_glass_bar(hwnd: HWND, bw: i32, bh: i32, pad: i32, s: 
     let _ = GetWindowRect(hwnd, &mut wr);
     let (px, py) = (wr.left + pad, wr.top + pad);
     // What is behind, with room for the blur.
-    let m = (30.0 * s) as i32;
+    let m = crate::glass::reach(s);
     let back_rect = RECT { left: px - m, top: py - m, right: px + bw + m, bottom: py + bh + m };
     let back: Vec<u8> = grab(back_rect).iter().flat_map(|p| p.to_le_bytes()).collect();
     let (gw, gh) = ((bw + m * 2) as usize, (bh + m * 2) as usize);
@@ -401,7 +401,7 @@ pub(crate) unsafe fn paint_glass_bar(hwnd: HWND, bw: i32, bh: i32, pad: i32, s: 
     }
     let dark = crate::glass::dark();
     let radius = bh as f32 / 2.0;
-    let glass = crate::glass::frosted(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark);
+    let glass = crate::glass::acrylic(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark);
     // The window: the glass with a soft shadow around it.
     let pixels = crate::glass::with_shadow(&glass, bw, bh, pad, radius, s);
     drop(glass);

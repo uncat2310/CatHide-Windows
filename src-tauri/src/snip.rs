@@ -1763,7 +1763,7 @@ impl Overlay {
                 }
             }
             for (r, rad) in &panels {
-                self.frosted(*r, *rad);
+                self.acrylic(*r, *rad);
             }
         }
 
@@ -2071,8 +2071,8 @@ impl Overlay {
         }
     }
 
-    /// Frosted glass (glass::frosted) at `r` on the back buffer, made from the frozen screen behind it.
-    unsafe fn frosted(&mut self, r: RECT, radius: f32) {
+    /// Acrylic (glass::acrylic) at `r` on the back buffer, made from the frozen screen behind it.
+    unsafe fn acrylic(&mut self, r: RECT, radius: f32) {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         if w < 4 || h < 4 {
             return;
@@ -2081,12 +2081,12 @@ impl Overlay {
             Some((_, g)) => g.clone(),
             None => {
                 // The screen around the panel (room for the blur).
-                let m = (30.0 * self.scale) as i32;
+                let m = crate::glass::reach(self.scale);
                 let (x0, y0) = ((r.left - m).max(0), (r.top - m).max(0));
                 let (x1, y1) = ((r.right + m).min(self.w), (r.bottom + m).min(self.h));
                 let back = crop(self.src.pixels(), self.w, x0, y0, x1, y1);
                 let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-                let g = crate::glass::frosted(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark);
+                let g = crate::glass::acrylic(&back, bw, bh, (r.left - x0) as usize, (r.top - y0) as usize, w as usize, h as usize, radius, self.scale, self.dark);
                 if self.glass_cache.len() > 24 {
                     self.glass_cache.clear();
                 }
@@ -2159,7 +2159,7 @@ impl Overlay {
             let g = Gfx::new(dc);
             g.glass_shadow(r, (r.bottom - r.top) as f32 / 2.0, self.scale);
         }
-        self.frosted(r, (r.bottom - r.top) as f32 / 2.0);
+        self.acrylic(r, (r.bottom - r.top) as f32 / 2.0);
         {
             let g = Gfx::new(dc);
             if failed {

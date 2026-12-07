@@ -7,7 +7,6 @@ import type { ImageItem } from "../lib/images";
 import { css, FONT, type InPlace } from "../lib/inplace";
 import { codeOfTarget, type TargetLang } from "../lib/translate";
 import { LangPicker } from "./LangPicker";
-import { Glass } from "./Glass";
 
 /** 原位翻译 over the image: each translation where its paragraph was, following zoom and pan. */
 export function TranslationLayer({ state, item }: { state: InPlace; item: ImageItem }) {
@@ -144,7 +143,7 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
           ? "翻译没有完成"
           : `已翻译为${state.target ?? ""}`;
   return (
-    <Glass className="translate-panel inplace-bar" radius={16} frost={0.5} role="status" aria-label="原位翻译">
+    <div className="translate-panel inplace-bar acrylic" role="status" aria-label="原位翻译">
       <header>
         <Languages size={15} strokeWidth={2} />
         <span>{title}</span>
@@ -180,6 +179,6 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
             </>
           )}
         </footer>
-    </Glass>
+    </div>
   );
 }
