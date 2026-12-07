@@ -2124,6 +2124,8 @@ impl Overlay {
         let (Some(ip), Some(sel)) = (self.inplace.as_ref(), self.sel) else {
             self.seg_x = (f32::NAN, 0.0);
             self.seg_lift = (0.0, 0.0);
+            self.seg_tick = None;
+            let _ = KillTimer(Some(self.hwnd), SEG_TIMER);
             return;
         };
         let total = ip.blocks.len();

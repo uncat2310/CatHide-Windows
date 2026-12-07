@@ -133,7 +133,6 @@ function EffectControls(p: Props) {
         ariaLabel={p.effect === "solid" ? "纯色预设" : "打码强度"}
         title={p.effect === "solid" ? "纯色预设（黑 / 灰 / 白）" : "打码强度（小 / 中 / 大）"}
         segment={34}
-       
       />
     </div>
   );

@@ -6,8 +6,8 @@ const DELAY = 420;
 /**
  * App-wide tooltip for any element with `data-tip`: a small Acrylic label that fades in under
  * the element after a short hover, instead of the WebView's legacy system tooltip. glisse's
- * toolbar buttons name themselves with `title`; that moves to `data-tip` on the first hover, so
- * they get the same label and no system one.
+ * toolbar buttons name themselves with `title`; that moves to `data-tip` as soon as it is set,
+ * so they get the same label and no system one.
  */
 export function TooltipLayer() {
   const [tip, setTip] = useState<{ text: string; x: number; y: number; below: boolean } | null>(null);
@@ -20,12 +20,30 @@ export function TooltipLayer() {
       current.current = null;
       setTip(null);
     };
-    const over = (e: PointerEvent) => {
-      const titled = (e.target as Element | null)?.closest?.(".lg-toolbar-item[title]");
-      if (titled) {
-        titled.setAttribute("data-tip", titled.getAttribute("title")!);
-        titled.removeAttribute("title");
+    // A toolbar button's name moves to data-tip as soon as it is set (also when it changes while
+    // hovered, e.g. the theme button's), so no system tooltip shows; a shown label follows it.
+    const untitle = (el: Element) => {
+      el.setAttribute("data-tip", el.getAttribute("title")!);
+      el.removeAttribute("title");
+      if (el === current.current) setTip((t) => t && { ...t, text: el.getAttribute("data-tip")! });
+    };
+    document.querySelectorAll(".lg-toolbar-item[title]").forEach(untitle);
+    const titles = new MutationObserver((records) => {
+      for (const r of records) {
+        if (r.type === "attributes") {
+          const el = r.target as Element;
+          if (el.hasAttribute("title") && el.matches(".lg-toolbar-item")) untitle(el);
+        } else {
+          for (const n of r.addedNodes) {
+            if (!(n instanceof Element)) continue;
+            if (n.matches(".lg-toolbar-item[title]")) untitle(n);
+            n.querySelectorAll(".lg-toolbar-item[title]").forEach(untitle);
+          }
+        }
       }
+    });
+    titles.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["title"] });
+    const over = (e: PointerEvent) => {
       const el = (e.target as Element | null)?.closest?.("[data-tip]") ?? null;
       if (el === current.current) return;
       hide();
@@ -50,6 +68,7 @@ export function TooltipLayer() {
       window.removeEventListener("keydown", hide);
       window.removeEventListener("wheel", hide);
       window.removeEventListener("blur", hide);
+      titles.disconnect();
       clearTimeout(timer.current);
     };
   }, []);

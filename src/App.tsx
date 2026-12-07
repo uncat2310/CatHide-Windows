@@ -1176,7 +1176,7 @@ export default function App() {
       if (e.key === "\\") setComparing(false);
       if (held.delete(e.key) || e.key === "Shift") steer(e.shiftKey);
     };
-    const letGo = () => (held.clear(), engine.setKeyPan(0, 0, false));
+    const letGo = () => (held.clear(), engine.setKeyPan(0, 0, false), setComparing(false));
     window.addEventListener("keydown", keydown);
     window.addEventListener("keyup", keyup);
     window.addEventListener("blur", letGo);
