@@ -61,13 +61,13 @@ export function CropOverlay({ crop, rw, rh, ratio, onChange }: { crop: CropRect;
   );
 }
 
-const PRESETS: readonly SegmentOption<AspectPreset>[] = (Object.keys(ASPECT_TITLE) as AspectPreset[]).map((p) => ({ value: p, html: ASPECT_TITLE[p] }));
+const PRESETS: readonly SegmentOption<AspectPreset>[] = (Object.keys(ASPECT_TITLE) as AspectPreset[]).map((p) => ({ value: p, label: ASPECT_TITLE[p] }));
 
 /** Bottom bar while cropping (floatingCropPill). */
 export function CropPill(p: { draft: CropDraft; onPreset: (a: AspectPreset) => void; onRotate: () => void; onReset: () => void; onCancel: () => void; onApply: () => void }) {
   return (
     <Glass className="pill crop-pill" role="toolbar" aria-label="裁剪与旋转">
-      <SegmentedControl options={PRESETS} value={p.draft.preset} onChange={p.onPreset} ariaLabel="裁剪比例" width={238} />
+      <SegmentedControl options={PRESETS} value={p.draft.preset} onChange={p.onPreset} ariaLabel="裁剪比例" segment={50} />
       <Divider />
       <button className="pill-btn" onClick={p.onRotate} data-tip="顺时针旋转 90°">
         <RotateCw size={14} strokeWidth={2.1} />
