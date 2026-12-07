@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 const DELAY = 420;
 
 /**
- * App-wide tooltip for any element with `data-tip`: a small frosted label that fades in under
+ * App-wide tooltip for any element with `data-tip`: a small Acrylic label that fades in under
  * the element after a short hover, instead of the WebView's legacy system tooltip.
  */
 export function TooltipLayer() {

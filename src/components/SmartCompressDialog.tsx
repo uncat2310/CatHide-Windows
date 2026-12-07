@@ -1,7 +1,6 @@
 import { ArrowRight, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { contentTitle, formatBytes, formatReason, formatTitle, smartCompress, type CompressResult } from "../lib/compress";
-import { Glass } from "./Glass";
 
 const HALVE_KEY = "catHide.compressHalveSize";
 
@@ -67,7 +66,7 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <Glass className="dialog compress" radius={18} frost={0.8} role="dialog" aria-labelledby="compress-title">
+      <div className="dialog compress acrylic" role="dialog" aria-labelledby="compress-title">
         <h2 id="compress-title" className="compress-title">
           <Minimize2 size={16} strokeWidth={2.2} />
           智能压缩
@@ -123,7 +122,7 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
             </button>
           </div>
         </div>
-      </Glass>
+      </div>
     </div>
   );
 }

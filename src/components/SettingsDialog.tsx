@@ -8,7 +8,6 @@ import { Help } from "./Help";
 import { SnipKey } from "./SnipKey";
 import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { useSnipHotkey } from "../lib/snipHotkey";
-import { Glass } from "./Glass";
 import { Combo } from "./Combo";
 
 const REC_QUALITY = ["小文件 · 每分钟约 8 MB", "标准 · 每分钟约 19 MB", "清晰 · 60 帧 · 每分钟约 38 MB", "2K · 60 帧 · 每分钟约 60 MB", "2K · 120 帧 · 每分钟约 90 MB"];
@@ -33,8 +32,6 @@ interface Props {
   enhanced: EnhancedOcr;
   /** 退出猫猫藏藏 (asks first when edits are unexported). */
   onQuit: () => void;
-  /** No image open: a plain card reads better than glass with nothing behind it. */
-  plain?: boolean;
   /** Shows the welcome page again. */
   onWelcome?: () => void;
   /** Images with edits that were never exported (updating restarts the app). */
@@ -45,7 +42,7 @@ interface Props {
 }
 
 /** Settings (Ctrl+,): export metadata option and in-app shortcut customisation (ShortcutSettingsView). */
-export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onQuit, unsaved, focusUpdate, plain, onWelcome, onClose }: Props) {
+export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onQuit, unsaved, focusUpdate, onWelcome, onClose }: Props) {
   const prefs = useAppPrefs();
   const upd = useUpdate();
   const [confirmUpdate, setConfirmUpdate] = useState(false);
@@ -139,7 +136,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <Glass className="dialog settings soft-scroll" radius={20} frost={0.8} plain={plain} role="dialog" aria-labelledby="settings-title">
+      <div className="dialog settings soft-scroll acrylic" role="dialog" aria-labelledby="settings-title">
         <header className="settings-head">
           <h2 id="settings-title">设置</h2>
           {onWelcome && (
@@ -454,7 +451,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
             </div>
           </div>
         </section>
-      </Glass>
+      </div>
     </div>
   );
 }

@@ -1,6 +1,5 @@
 import { ClipboardPaste, Folder } from "lucide-react";
 import appIcon from "../assets/app-icon.png";
-import { Glass } from "./Glass";
 
 /** Home screen, laid out like emptyDropView in ContentView.swift. */
 export function EmptyState({ dropping, onOpen, onPaste }: { dropping: boolean; onOpen: () => void; onPaste: () => void }) {
@@ -12,18 +11,18 @@ export function EmptyState({ dropping, onOpen, onPaste }: { dropping: boolean; o
         <p>支持图片和 PDF，可以一次拖入多个文件或整个文件夹</p>
       </div>
       <div className="home-buttons">
-        <Glass className="glass-btn-wrap" plain>
+        <div className="glass-btn-wrap acrylic">
           <button className="glass-btn" onClick={onOpen}>
             <Folder size={14} strokeWidth={2} fill="currentColor" className="accent" />
             <span>打开文件…</span>
           </button>
-        </Glass>
-        <Glass className="glass-btn-wrap" plain>
+        </div>
+        <div className="glass-btn-wrap acrylic">
           <button className="glass-btn" onClick={onPaste}>
             <ClipboardPaste size={14} strokeWidth={2} className="muted" />
             <span>粘贴剪贴板</span>
           </button>
-        </Glass>
+        </div>
       </div>
     </div>
   );

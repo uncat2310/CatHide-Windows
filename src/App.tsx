@@ -8,7 +8,6 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { CropOverlay, CropPill, type CropDraft } from "./components/Crop";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { SuggestionLayer, SuggestPill, type SuggestState } from "./components/Suggestions";
-import { Glass } from "./components/Glass";
 import { MaskTools } from "./components/MaskTools";
 import { TooltipLayer } from "./components/Tooltip";
 import type { MaskCompositor } from "./engine/mask";
@@ -1297,12 +1296,12 @@ export default function App() {
 
             <div className={showDock ? "bottom with-strip" : hasImage ? "bottom" : "bottom empty"}>
               {toast && (
-                <Glass className="toast" role="status">
+                <div className="toast acrylic" role="status">
                   {toast}
-                </Glass>
+                </div>
               )}
               {newVersion && !settingsOpen && (
-                <Glass className="update-banner" plain={!hasImage} role="status">
+                <div className="update-banner acrylic" role="status">
                   <i className="update-icon" aria-hidden>
                     <ArrowDownToLine size={14} strokeWidth={2.2} />
                   </i>
@@ -1313,7 +1312,7 @@ export default function App() {
                   <button className="icon-btn" aria-label="稍后再说" data-tip="稍后再说" onClick={() => setNewVersion(null)}>
                     <X size={13} strokeWidth={2} />
                   </button>
-                </Glass>
+                </div>
               )}
               {hasImage && cropping && (
                 <CropPill
@@ -1440,7 +1439,7 @@ export default function App() {
                 onClose={() => closeInPlace(item.id)}
               />
             )}
-            {welcomeOpen && !settingsOpen && <WelcomeDialog plain={!hasImage} onClose={() => setWelcomeOpen(false)} />}
+            {welcomeOpen && !settingsOpen && <WelcomeDialog onClose={() => setWelcomeOpen(false)} />}
             {settingsOpen && <SettingsDialog
                 shortcuts={shortcuts}
                 stripExif={stripExif}
@@ -1449,7 +1448,6 @@ export default function App() {
                 onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
                 unsaved={unsaved}
                 focusUpdate={settingsFocus === "update"}
-                plain={!hasImage}
                 onWelcome={() => (setSettingsOpen(false), setWelcomeOpen(true))}
                 onClose={() => (setSettingsOpen(false), setSettingsFocus(null))}
               />}

@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useDismiss } from "./useDismiss";
 
 /**
- * Windows 11–style context menu: frosted panel rendered on the top layer (portal to <body>),
+ * Windows 11–style context menu: Acrylic panel rendered on the top layer (portal to <body>),
  * opened at the pointer and kept inside the window. Closes on outside click, Escape or blur.
  */
 export function ContextMenu({ x, y, onClose, children }: { x: number; y: number; onClose: () => void; children: ReactNode }) {

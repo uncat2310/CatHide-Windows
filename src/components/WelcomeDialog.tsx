@@ -2,7 +2,6 @@ import { Camera, EyeOff, Languages, Minimize2 } from "lucide-react";
 import { useEffect } from "react";
 import appIcon from "../assets/app-icon.png";
 import { useAppPrefs } from "../lib/appPrefs";
-import { Glass } from "./Glass";
 import { SnipKey } from "./SnipKey";
 
 const SEEN = "catHide.welcomeSeen.v1";
@@ -16,7 +15,7 @@ export function shouldWelcome() {
   }
 }
 
-export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: () => void }) {
+export function WelcomeDialog({ onClose }: { onClose: () => void }) {
   const prefs = useAppPrefs();
   const done = () => {
     try {
@@ -40,7 +39,7 @@ export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: ()
   ];
   return (
     <div className="scrim">
-      <Glass className="dialog welcome" radius={20} frost={0.8} plain={plain} role="dialog" aria-labelledby="welcome-title">
+      <div className="dialog welcome acrylic" role="dialog" aria-labelledby="welcome-title">
         <header className="welcome-head">
           <img src={appIcon} alt="" width={56} height={56} draggable={false} />
           <span>
@@ -80,7 +79,7 @@ export function WelcomeDialog({ plain, onClose }: { plain?: boolean; onClose: ()
             开始使用
           </button>
         </footer>
-      </Glass>
+      </div>
     </div>
   );
 }
