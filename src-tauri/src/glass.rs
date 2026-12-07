@@ -344,7 +344,7 @@ pub fn shadow_alpha(x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) -> u32 
     (t * t * 70.0) as u32
 }
 
-/// A layered window's pixels: the `w`×`h` glass panel (from `panel`) with a soft shadow in a
+/// A layered window's pixels: the `w`×`h` glass panel (from `acrylic`) with a soft shadow in a
 /// margin of `pad` around it. Premultiplied BGRA, (`w` + 2·`pad`) × (`h` + 2·`pad`).
 pub fn with_shadow(glass: &[u8], w: i32, h: i32, pad: i32, radius: f32, scale: f32) -> Vec<u8> {
     let (ww, wh) = (w + pad * 2, h + pad * 2);

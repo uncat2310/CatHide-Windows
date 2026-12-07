@@ -209,6 +209,7 @@ function EditTools(p: Props) {
       }}
       onPointerUp={(e) => held(e) && p.onCompare(false)}
       onPointerCancel={(e) => held(e) && p.onCompare(false)}
+      onLostPointerCapture={(e) => held(e) && p.onCompare(false)}
       items={[
         [
           { label: `撤销上一笔 (${p.sc("undo")})`, icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
