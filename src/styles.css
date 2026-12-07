@@ -27,17 +27,20 @@
   --caption-hover: rgba(0, 0, 0, 0.06);
   --halo: 0 0 1px rgba(255, 255, 255, 0.9), 0 0 6px rgba(255, 255, 255, 0.75);
   --menu-bg: rgba(249, 249, 251, 0.9);
-  /* Liquid glass, light: clear like the Mac's (what is behind, only slightly softened), a bright
-     rim that is strongest along the top, a faint inner glow along the edges, a hairline outline
-     and a wide, soft shadow. Shared by every CSS glass surface (dialogs over the home screen, the
-     划词 window, menus, lists, the update banner, the home buttons). */
-  --glass-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0.18) 55%, rgba(255, 255, 255, 0.26) 100%);
-  --glass-blur: blur(8px) saturate(1.5) brightness(1.04);
-  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(255, 255, 255, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.42), inset 0 0 22px rgba(255, 255, 255, 0.32);
+  /* The app's two glasses, one recipe each (the native windows draw the same two, glass.rs):
+     磨砂微透 (frosted): what is behind blurred until text turns into soft colour, under a veil of the
+       theme's colour that still lets it through; a light rim and a hairline outline. Every panel,
+       menu, list, tooltip and banner (--frost-*).
+     液态玻璃 (liquid): clear, what is behind only softened and brightened, bent at the rim where an
+       SVG displacement map is given (--lg); the main window's bars draw it in WebGL (FS_GLASS), the
+       windows without it (长截图, 划词) with --liquid-*. */
+  --liquid-blur: blur(2px) saturate(2) brightness(calc(1.12 - var(--dark) * 0.2));
+  --liquid-fill: linear-gradient(180deg, rgba(255, 255, 255, calc(0.24 - var(--dark) * 0.16)), rgba(255, 255, 255, calc(0.07 - var(--dark) * 0.05)));
+  --liquid-rim: inset 0 1px 0.5px rgba(255, 255, 255, calc(0.7 - var(--dark) * 0.25)), inset 0 -1px 0.5px rgba(255, 255, 255, 0.1), 0 0 0 0.5px rgba(0, 0, 0, calc(0.2 + var(--dark) * 0.08));
+  --frost-rim: inset 0 1px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(255, 255, 255, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.42), inset 0 0 22px rgba(255, 255, 255, 0.32);
   --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.1);
-  /* Panels of text (dialogs, settings, welcome): frosted rather than clear, easy to read. */
-  --glass-frost-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0.44) 100%);
-  --glass-frost-blur: blur(30px) saturate(1.8) brightness(1.04);
+  --frost-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0.44) 100%);
+  --frost-blur: blur(30px) saturate(1.8) brightness(1.04);
   --glass-shadow: 0 22px 56px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.07);
   --glass-shadow-sm: 0 10px 30px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.07);
   /* A layer of glass on glass (rows, choices), a raised glass button, a recessed well (inputs). */
@@ -77,12 +80,10 @@
     --caption-hover: rgba(255, 255, 255, 0.08);
     --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
     --menu-bg: rgba(44, 44, 48, 0.9);
-    --glass-fill: linear-gradient(180deg, rgba(64, 64, 70, 0.4) 0%, rgba(30, 30, 34, 0.46) 100%);
-    --glass-blur: blur(8px) saturate(1.4) brightness(0.9);
-    --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
+    --frost-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
     --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.55);
-    --glass-frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.6) 0%, rgba(30, 30, 34, 0.68) 100%);
-    --glass-frost-blur: blur(30px) saturate(1.6) brightness(0.92);
+    --frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.6) 0%, rgba(30, 30, 34, 0.68) 100%);
+    --frost-blur: blur(30px) saturate(1.6) brightness(0.92);
     --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
     --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
     --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
@@ -120,12 +121,10 @@
   --caption-hover: rgba(255, 255, 255, 0.08);
   --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
   --menu-bg: rgba(44, 44, 48, 0.9);
-  --glass-fill: linear-gradient(180deg, rgba(64, 64, 70, 0.4) 0%, rgba(30, 30, 34, 0.46) 100%);
-  --glass-blur: blur(8px) saturate(1.4) brightness(0.9);
-  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
+  --frost-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 22px rgba(255, 255, 255, 0.04);
   --glass-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.55);
-  --glass-frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.6) 0%, rgba(30, 30, 34, 0.68) 100%);
-  --glass-frost-blur: blur(30px) saturate(1.6) brightness(0.92);
+  --frost-fill: linear-gradient(180deg, rgba(52, 52, 58, 0.6) 0%, rgba(30, 30, 34, 0.68) 100%);
+  --frost-blur: blur(30px) saturate(1.6) brightness(0.92);
   --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
   --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
   --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
@@ -285,8 +284,7 @@ button:disabled { cursor: default; }
 .tooltip {
   position: fixed; z-index: 1100; transform: translateX(-50%); pointer-events: none; white-space: nowrap;
   padding: 5px 10px; border-radius: 8px; font: 500 12px/1.3 var(--ui); color: var(--tip-fg); background: var(--tip-bg);
-  -webkit-backdrop-filter: blur(16px) saturate(1.4); backdrop-filter: blur(16px) saturate(1.4);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16); animation: tip-in 0.16s ease-out both;
+  animation: tip-in 0.16s ease-out both;
 }
 .tooltip.above { transform: translate(-50%, -100%); animation-name: tip-in-up; }
 @keyframes tip-in { from { opacity: 0; translate: 0 -4px; } }
@@ -296,8 +294,6 @@ button:disabled { cursor: default; }
 .ctx-menu {
   position: fixed; z-index: 1000; min-width: 160px; padding: 4px; border-radius: 8px;
   background: var(--menu-bg); border: 1px solid var(--fg-08);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.1);
-  -webkit-backdrop-filter: blur(24px) saturate(1.6); backdrop-filter: blur(24px) saturate(1.6);
   animation: ctx-in 0.12s ease-out; font-family: var(--ui);
 }
 @keyframes ctx-in { from { opacity: 0; transform: translateY(4px); } }
@@ -330,18 +326,6 @@ button:disabled { cursor: default; }
   width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; flex: none; color: #fff;
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent), white 22%), var(--accent));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 1px 3px color-mix(in srgb, var(--accent) 45%, transparent);
-}
-/* Over the home screen (nothing for the WebGL glass to bend): the CSS glass of the dialogs. */
-.update-banner.plain {
-  background: var(--glass-fill);
-  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow-sm);
-}
-/* The home screen's buttons: the same glass, raised a little more. */
-.glass-btn-wrap.plain {
-  background: var(--glass-fill);
-  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow-sm);
 }
 .update-banner .btn.primary { border-radius: 999px; padding: 0 14px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 3px rgba(0, 0, 0, 0.18); }
 .update-banner .icon-btn { border-radius: 50%; }
@@ -877,23 +861,23 @@ button:disabled { cursor: default; }
    left, a light rim (brightest on top), a thin outline and a deep soft shadow. */
 .dialog.plain {
   border: 0;
-  background: var(--glass-frost-fill);
-  -webkit-backdrop-filter: var(--glass-frost-blur); backdrop-filter: var(--glass-frost-blur);
-  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow);
+  background: var(--frost-fill);
+  -webkit-backdrop-filter: var(--frost-blur); backdrop-filter: var(--frost-blur);
+  box-shadow: var(--frost-rim), var(--glass-edge), var(--glass-shadow);
 }
 
-/* Menus, drop-down lists, help bubbles and tooltips: the same liquid glass (what is behind blurred
-   and brightened, a sheen from the top left, a light rim, a soft shadow). Tooltips and help
-   bubbles keep their contrasting colour, as glass of the other tint. */
-.ctx-menu, .combo-list {
+/* Menus, drop-down lists, help bubbles and tooltips, and over the home screen (nothing for the
+   WebGL glass to bend) the update banner and the home buttons: the same frosted glass. Tooltips
+   and help bubbles keep their contrasting colour, as glass of the other tint. */
+.ctx-menu, .combo-list, .update-banner.plain, .glass-btn-wrap.plain {
   border: 0;
-  background: var(--glass-fill);
-  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-rim), var(--glass-edge), var(--glass-shadow-sm);
+  background: var(--frost-fill);
+  -webkit-backdrop-filter: var(--frost-blur); backdrop-filter: var(--frost-blur);
+  box-shadow: var(--frost-rim), var(--glass-edge), var(--glass-shadow-sm);
 }
 .tooltip, .help-pop {
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.02)), var(--tip-bg);
-  -webkit-backdrop-filter: blur(16px) saturate(1.5); backdrop-filter: blur(16px) saturate(1.5);
+  -webkit-backdrop-filter: var(--frost-blur); backdrop-filter: var(--frost-blur);
   box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.4), inset 0 0 0 0.6px rgba(255, 255, 255, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.22), 0 6px 18px rgba(0, 0, 0, 0.2);
 }
 
@@ -964,14 +948,14 @@ button:disabled { cursor: default; }
 
 /* 划词翻译 popup (its own small window) */
 html.popup-page, html.popup-page body, html.popup-page #root { background: transparent; height: auto; min-height: 0; overflow: hidden; }
-/* The window is see-through: a margin for the shadow around a rounded pane of liquid glass (made
+/* The window is see-through: a margin for the shadow around a rounded pane of frosted glass (made
    live from the screen behind it and drawn on .popup-glass), over a plain fill until it arrives. */
 html.popup-page body { padding: 14px; }
 .popup {
   position: relative; isolation: isolate;
   display: flex; flex-direction: column; gap: 9px; padding: 12px 14px 14px; font-size: 13px; color: var(--fg);
   border-radius: 16px; background: var(--surface);
-  box-shadow: var(--glass-rim), var(--glass-edge), 0 5px 14px rgba(15, 23, 42, calc(0.15 + var(--dark) * 0.2)), 0 1px 4px rgba(15, 23, 42, calc(0.08 + var(--dark) * 0.12));
+  box-shadow: var(--frost-rim), var(--glass-edge), 0 5px 14px rgba(15, 23, 42, calc(0.15 + var(--dark) * 0.2)), 0 1px 4px rgba(15, 23, 42, calc(0.08 + var(--dark) * 0.12));
 }
 .popup-glass { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; z-index: -1; pointer-events: none; display: none; }
 .popup.glassy .popup-glass { display: block; }
@@ -1006,16 +990,10 @@ html.popup-page body { padding: 14px; }
 .liquid-host { position: fixed; inset: 0; pointer-events: none; z-index: 60; }
 .liquid-lens {
   position: absolute; opacity: 0; z-index: 14; pointer-events: none;
-  background: rgba(255, 255, 255, calc(0.16 - var(--dark) * 0.1));
-  -webkit-backdrop-filter: blur(0.6px) saturate(1.8) brightness(calc(1.08 - var(--dark) * 0.02));
-  backdrop-filter: blur(0.6px) saturate(1.8) brightness(calc(1.08 - var(--dark) * 0.02));
-  box-shadow:
-    inset 0 1.2px 0.6px rgba(255, 255, 255, calc(0.95 - var(--dark) * 0.35)),
-    inset 0 -1px 1px rgba(255, 255, 255, calc(0.5 - var(--dark) * 0.25)),
-    inset 1.5px 0 1.5px rgba(255, 90, 120, 0.16),
-    inset -1.5px 0 1.5px rgba(80, 150, 255, 0.18),
-    0 0 0 0.6px rgba(0, 0, 0, calc(0.12 + var(--dark) * 0.2)),
-    0 6px 16px rgba(0, 0, 0, calc(0.16 + var(--dark) * 0.22));
+  background: var(--liquid-fill);
+  -webkit-backdrop-filter: var(--liquid-blur); backdrop-filter: var(--liquid-blur);
+  /* The liquid rim, with a faint colour fringe at the sides, and a soft shadow. */
+  box-shadow: var(--liquid-rim), inset 1.5px 0 1.5px rgba(255, 90, 120, 0.16), inset -1.5px 0 1.5px rgba(80, 150, 255, 0.18), 0 6px 16px rgba(0, 0, 0, calc(0.16 + var(--dark) * 0.22));
 }
 .popup footer, .inplace-bar footer { align-items: center; gap: 6px; }
 .popup-codes { display: grid; gap: 4px; }
@@ -1054,13 +1032,18 @@ html.long-page #root { height: 100%; }
 .long-seam::after { left: calc(50% + 54px); right: 0; background: repeating-linear-gradient(90deg, #ff5a52 0 8px, transparent 8px 14px); }
 .long-seam .liquid-btn { position: absolute; left: 50%; top: -14px; transform: translateX(-50%); }
 .long-seam .liquid-btn:hover { transform: translateX(-50%) scale(1.06); }
-/* Small liquid-glass button (same recipe as the tool bar). */
+/* Liquid glass in CSS (the 长截图 window's bar and buttons): the backdrop bent at the rim (SVG
+   displacement in --lg, from useLiquid), then the shared liquid recipe. */
+.long-pill.liquid, .liquid-btn {
+  -webkit-backdrop-filter: var(--lg,) var(--liquid-blur); backdrop-filter: var(--lg,) var(--liquid-blur);
+  background: var(--liquid-fill);
+}
+.long-pill.liquid { box-shadow: var(--liquid-rim), 0 14px 36px rgba(0, 0, 0, 0.3); }
+/* Small liquid-glass button. */
 .liquid-btn {
   height: 28px; padding: 0 12px; border-radius: 999px; border: 0; font: inherit; font-size: 12px; cursor: default; color: var(--fg);
   display: inline-flex; align-items: center; gap: 4px; isolation: isolate;
-  backdrop-filter: var(--lg,) blur(2px) saturate(2) brightness(calc(1.12 - var(--dark) * 0.2));
-  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.28 - var(--dark) * 0.18)), rgba(255, 255, 255, calc(0.08 - var(--dark) * 0.05)));
-  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, calc(0.7 - var(--dark) * 0.25)), inset 0 -1px 0.5px rgba(255, 255, 255, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.22), 0 4px 14px rgba(0, 0, 0, 0.22);
+  box-shadow: var(--liquid-rim), 0 4px 14px rgba(0, 0, 0, 0.22);
   text-shadow: 0 0 6px rgba(255, 255, 255, calc(0.6 - var(--dark) * 0.6)), 0 1px 2px rgba(0, 0, 0, calc(var(--dark) * 0.5));
   transition: transform 0.15s;
 }
@@ -1074,20 +1057,9 @@ html.long-page #root { height: 100%; }
 .long-edge:hover::before { opacity: 0.8; }
 .long-edge i { width: 44px; height: 6px; border-radius: 3px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.35); transition: width 0.15s; }
 .long-edge:hover i { width: 60px; }
-/* Liquid glass: the backdrop bends at the rim (SVG displacement), blurred and brightened. */
 .long-pill {
   position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 4;
   display: flex; align-items: center; gap: 2px; padding: 6px; border-radius: 999px; white-space: nowrap; isolation: isolate;
-}
-.long-pill.liquid {
-  backdrop-filter: var(--lg,) blur(3px) saturate(2) brightness(calc(1.12 - var(--dark) * 0.2));
-  background: linear-gradient(180deg, rgba(255, 255, 255, calc(0.22 - var(--dark) * 0.15)), rgba(255, 255, 255, calc(0.06 - var(--dark) * 0.04)));
-  /* The light rim all the way round (brightest on top), a thin dark outline, the shadow below. */
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, calc(0.7 - var(--dark) * 0.25)),
-    inset 0 -1px 0.5px rgba(255, 255, 255, 0.1),
-    0 0 0 0.5px rgba(0, 0, 0, 0.25),
-    0 14px 36px rgba(0, 0, 0, 0.3);
 }
 .long-pill small { padding: 0 10px 0 12px; color: var(--fg-78); font-variant-numeric: tabular-nums; text-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--dark) * 0.4)); }
 .long-pill .lp { height: 36px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; color: var(--fg); display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 13px; cursor: default; }
