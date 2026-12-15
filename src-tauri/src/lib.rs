@@ -8,6 +8,7 @@ mod erase;
 #[cfg(windows)]
 mod paddle;
 mod pdf;
+mod quick;
 #[cfg(windows)]
 mod elevate;
 #[cfg(windows)]
@@ -182,68 +183,11 @@ fn save_data(file: Option<PathBuf>, bytes: &[u8]) {
 /// Text and QR codes / barcodes in an image, for "自动识别". The page sends the pixels as the raw
 /// body (RGBA, top row first) with `x-width` / `x-height` headers; nothing leaves this computer.
 #[tauri::command]
-async fn detect_image(app: AppHandle, request: Request<'_>) -> Result<detect::Detection, String> {
+async fn detect_image(request: Request<'_>) -> Result<detect::Detection, String> {
     let (rgba, w, h) = rgba_of(&request)?;
     let mut bgra = rgba.clone();
     swap_rb(&mut bgra);
-    let enhanced = request.headers().get("x-enhanced").is_some_and(|v| v == "1").then(|| addon_dir(&app)).flatten();
-    tauri::async_runtime::spawn_blocking(move || detect::detect(&bgra, w, h, enhanced.as_deref())).await.map_err(|e| e.to_string())
-}
-
-/// Where the 增强识别 add-on lives (in the app's local data folder).
-fn addon_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_local_data_dir().ok().map(|d| d.join("ocr"))
-}
-
-#[derive(serde::Serialize)]
-struct AddonStatus {
-    installed: bool,
-    /// Download size in bytes.
-    size: u64,
-}
-
-#[tauri::command]
-fn enhanced_ocr_status(app: AppHandle) -> AddonStatus {
-    #[cfg(windows)]
-    {
-        let installed = addon_dir(&app).is_some_and(|d| paddle::installed(&d) && !d.join("remove-on-start").exists());
-        AddonStatus { installed, size: paddle::total_size() }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        AddonStatus { installed: false, size: 0 }
-    }
-}
-
-/// Download the add-on; "enhanced-progress" events carry [done, total] bytes.
-#[tauri::command]
-async fn enhanced_ocr_install(app: AppHandle) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let dir = addon_dir(&app).ok_or("找不到应用数据文件夹")?;
-        let _ = std::fs::remove_file(dir.join("remove-on-start"));
-        on_own_thread(move || paddle::install(&dir, |done, total| drop(app.emit("enhanced-progress", [done, total])))).await
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Err("这个平台暂不支持增强识别".into())
-    }
-}
-
-/// Delete the add-on; true when part of it can only go after a restart.
-#[tauri::command]
-fn enhanced_ocr_remove(app: AppHandle) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        paddle::remove(&addon_dir(&app).ok_or("找不到应用数据文件夹")?)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Ok(false)
-    }
+    tauri::async_runtime::spawn_blocking(move || detect::local(&bgra, w, h)).await.map_err(|e| e.to_string())
 }
 
 /// Opens a PDF the user chose; `"PASSWORD"` as the error means it needs a (different) password.
@@ -863,7 +807,7 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
         on_own_thread(move || {
             let mut bgra = rgba.clone();
             swap_rb(&mut bgra);
-            let lines = detect::read_lines(&bgra, w, h, translate::addon().as_deref());
+            let lines = detect::read_lines(&bgra, w, h, paddle::dir());
             let paras = translate::paragraphs_of(&lines);
             if paras.is_empty() {
                 return Err("图里没有识别到文字".to_string());
@@ -1662,11 +1606,16 @@ impl Prefs {
 
     /// The overlay's keys: the saved ones when they make sense, else the defaults.
     #[cfg(windows)]
-    fn snip_keys(&self) -> [u16; 6] {
-        match <[u16; 6]>::try_from(self.snip_keys.as_slice()) {
-            Ok(k) if valid_snip_keys(&k) => k,
-            _ => snip::KEY_DEFAULTS,
+    fn snip_keys(&self) -> [u16; 7] {
+        let mut k = snip::KEY_DEFAULTS;
+        if valid_snip_keys(&self.snip_keys) {
+            k.copy_from_slice(&self.snip_keys);
+        } else if self.snip_keys.len() == 6 && unique_letters(&self.snip_keys) {
+            // Upgrades keep all six assignments, including a custom A.
+            k[..6].copy_from_slice(&self.snip_keys);
+            k[6] = (b'A'..=b'Z').map(u16::from).find(|v| !k[..6].contains(v)).unwrap();
         }
+        k
     }
 }
 
@@ -1825,9 +1774,12 @@ fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countd
     prefs_state(&p)
 }
 
-/// Six different keys, each a letter or a digit.
 fn valid_snip_keys(k: &[u16]) -> bool {
-    k.len() == 6 && k.iter().all(|&v| (b'A' as u16..=b'Z' as u16).contains(&v) || (b'0' as u16..=b'9' as u16).contains(&v)) && k.iter().enumerate().all(|(i, v)| !k[..i].contains(v))
+    k.len() == 7 && unique_letters(k)
+}
+
+fn unique_letters(k: &[u16]) -> bool {
+    k.iter().all(|&v| (b'A' as u16..=b'Z' as u16).contains(&v) || (b'0' as u16..=b'9' as u16).contains(&v)) && k.iter().enumerate().all(|(i, v)| !k[..i].contains(v))
 }
 
 fn snip_keys_of(p: &Prefs) -> Vec<u16> {
@@ -1836,11 +1788,11 @@ fn snip_keys_of(p: &Prefs) -> Vec<u16> {
     #[allow(unreachable_code)]
     {
         let _ = p;
-        b"OTPLRE".iter().map(|&c| c as u16).collect()
+        b"OTPLREA".iter().map(|&c| c as u16).collect()
     }
 }
 
-/// The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修): six different
+/// The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修, 自动打码): seven different
 /// letters or digits; the defaults are not stored.
 #[tauri::command]
 fn set_snip_keys(app: AppHandle, keys: Vec<u16>) -> Result<PrefsState, String> {
@@ -1848,7 +1800,7 @@ fn set_snip_keys(app: AppHandle, keys: Vec<u16>) -> Result<PrefsState, String> {
         return Err("每个功能要用不同的一个字母或数字键".into());
     }
     let mut p = Prefs::load(&app);
-    p.snip_keys = if keys == b"OTPLRE".iter().map(|&c| c as u16).collect::<Vec<_>>() { Vec::new() } else { keys };
+    p.snip_keys = if keys == b"OTPLREA".iter().map(|&c| c as u16).collect::<Vec<_>>() { Vec::new() } else { keys };
     p.save(&app);
     p.apply(&app);
     Ok(prefs_state(&p))
@@ -2520,14 +2472,12 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, quick::quick_read, quick::quick_result, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
-            if let Some(dir) = addon_dir(app.handle()) {
-                paddle::remove_pending(&dir);
-                // An add-on from before the Korean model was part of it gets it now, quietly.
-                std::thread::spawn(move || paddle::complete(&dir));
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                paddle::init(dir.join("ocr"));
             }
             build_tray(app)?;
             #[cfg(windows)]
@@ -2556,7 +2506,6 @@ pub fn run() {
             #[cfg(windows)]
             {
                 translate::set_config(load_translate_config(app.handle()));
-                translate::set_addon_dir(addon_dir(app.handle()));
             }
             #[cfg(windows)]
             if test_only().is_err() && autostart::enabled() {
@@ -2603,6 +2552,16 @@ pub fn run() {
 
 #[cfg(all(test, windows))]
 mod screenshot_tests {
+    #[test]
+    fn preserves_previous_six_shortcuts_even_when_a_is_taken() {
+        let p = super::Prefs { snip_keys: b"ATPLRE".iter().copied().map(u16::from).collect(), ..Default::default() };
+        let keys = p.snip_keys();
+        assert_eq!(&keys[..6], p.snip_keys);
+        assert!(super::valid_snip_keys(&keys));
+        assert_eq!(keys[6], u16::from(b'B'));
+        assert_eq!(super::Prefs::default().snip_keys(), super::snip::KEY_DEFAULTS);
+    }
+
     use super::*;
 
     #[test]

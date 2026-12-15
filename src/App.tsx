@@ -39,8 +39,8 @@ import { decodePatches, fitAll, fontFor, setLive, translatedText, type Block, ty
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
-import { canDetect, findSensitive, suggestionStroke } from "./lib/sensitive";
-import { useEnhancedOcr } from "./lib/enhanced";
+import { canDetect, findSensitive } from "./lib/detection";
+import { suggestionStroke } from "./lib/sensitive";
 import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
@@ -169,7 +169,6 @@ export default function App() {
   /** PDFs waiting for a password, and whether they join the open list. */
   const [locked, setLocked] = useState<{ paths: string[]; append: boolean; error?: string } | null>(null);
   const shortcuts = useShortcuts();
-  const enhanced = useEnhancedOcr();
   const [stripExif, setStripExifState] = useState(() => {
     try {
       return localStorage.getItem(STRIP_EXIF_KEY) !== "false";
@@ -619,9 +618,9 @@ export default function App() {
     if (!item?.tex || !c || busy) return;
     setComparing(false);
     setCropping(null);
-    setBusy(enhanced.enabled ? "正在识别敏感信息（增强识别）…" : "正在识别敏感信息…");
+    setBusy("正在本机识别敏感信息…");
     try {
-      const { list, warning } = await findSensitive(c, item as ImageItem & { tex: WebGLTexture }, enhanced.enabled);
+      const { list, warning } = await findSensitive(c, item as ImageItem & { tex: WebGLTexture });
       if (list.length) setSuggest({ itemId: item.id, list, off: new Set() });
       if (warning) say(warning);
       else if (!list.length) say("没有找到手机号、地址、证件号等敏感信息");
@@ -630,7 +629,7 @@ export default function App() {
     } finally {
       setBusy(null);
     }
-  }, [item, busy, say, enhanced.enabled]);
+  }, [item, busy, say]);
   const cancelSuggest = useCallback(() => setSuggest(null), []);
 
   // 翻译: the current image / PDF page as it will be exported (masked, rotated, cropped — text
@@ -772,7 +771,7 @@ export default function App() {
       for (const p of others) {
         if (cancelBusy.current) break;
         setBusy(`正在识别其余页面 ${++done}/${others.length}…（Esc 停止）`);
-        const { list: found } = await withTex(p, (q) => findSensitive(c, q, enhanced.enabled));
+        const { list: found } = await withTex(p, (q) => findSensitive(c, q));
         const strokes = found.filter((s) => !skipped.has(s.kind)).map((s) => suggestionStroke(s, p, effect, granularity, group));
         if (strokes.length) added.set(p.id, strokes);
       }
@@ -785,7 +784,7 @@ export default function App() {
     const total = [...added.values()].reduce((n, l) => n + l.length, 0);
     const stopped = cancelBusy.current ? `已停止（识别了 ${done}/${others.length} 页），` : "";
     say(total ? `${stopped}在 ${added.size} 页中打码 ${total} 处，可以逐页检查` : `${stopped}其余页面没有找到敏感信息`);
-  }, [suggest, item, effect, granularity, commitStrokes, say, wholeDoc, entry, images, withTex, enhanced.enabled]);
+  }, [suggest, item, effect, granularity, commitStrokes, say, wholeDoc, entry, images, withTex]);
 
   // ---- crop & rotate (beginCrop / applyCrop / cancelCrop / rotateClockwiseInCrop) ----
   const beginCrop = useCallback(() => {
@@ -1449,7 +1448,6 @@ export default function App() {
                 shortcuts={shortcuts}
                 stripExif={stripExif}
                 onStripExif={setStripExif}
-                enhanced={enhanced}
                 onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
                 unsaved={unsaved}
                 focusUpdate={settingsFocus === "update"}

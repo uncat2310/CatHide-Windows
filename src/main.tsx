@@ -61,7 +61,9 @@ if (popup || long) {
   }
   void import("@tauri-apps/api/event").then(({ listen }) => listen<string>("ui-theme", (e) => apply(e.payload))).catch(() => undefined);
 }
-createRoot(document.getElementById("root")!).render(
+if (label?.startsWith("quick-mask-")) {
+  void import("./lib/quickMask");
+} else createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <Suspense fallback={null}>{popup ? <Popup /> : long ? <LongShot /> : <App />}</Suspense>
   </StrictMode>,

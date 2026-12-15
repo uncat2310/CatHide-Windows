@@ -1,167 +1,84 @@
 //! 增强识别: PaddleOCR PP-OCRv6 (det + rec, ONNX) for handwriting and hard text, run on this
-//! computer through ONNX Runtime. The runtime and models are an optional download (see
-//! `ADDON`), loaded at run time, so the app itself stays small. Pre- and post-processing follow
-//! RapidOCR's defaults (DB detection, CTC recognition).
+//! computer through ONNX Runtime. The hash-verified release components are bundled for offline use.
+//! Pre- and post-processing follow RapidOCR's defaults (DB detection, CTC recognition).
 
 use crate::detect::{Line, Rect, Word};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// The add-on files: name, download URL, size, SHA-256. Hosted on the CatHide-Windows release
-/// "ocr-v1"; the app only downloads these exact bytes.
-pub const ADDON: [(&str, &str, u64, &str); 3] = [
-    (
-        "onnxruntime.dll",
-        "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/onnxruntime.dll",
-        ADDON_DLL_SIZE,
-        ADDON_DLL_SHA,
-    ),
-    (
-        "det.onnx",
-        "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/PP-OCRv6_det_small.onnx",
-        ADDON_DET_SIZE,
-        ADDON_DET_SHA,
-    ),
-    (
-        "rec.onnx",
-        "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/PP-OCRv6_rec_small.onnx",
-        ADDON_REC_SIZE,
-        ADDON_REC_SHA,
-    ),
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn init(folder: PathBuf) {
+    let _ = DIR.set(folder);
+    // Prepare in the background. Only the first reader waits if it races setup.
+    std::thread::spawn(dir);
+}
+
+pub fn dir() -> Option<&'static Path> {
+    let path = DIR.get()?.as_path();
+    READY.get_or_init(|| prepare_files(path).is_ok()).then_some(path)
+}
+
+const PACKED: [&[u8]; 4] = [
+    include_bytes!("../ocr-assets/onnxruntime.dll.deflate"),
+    include_bytes!("../ocr-assets/det.onnx.deflate"),
+    include_bytes!("../ocr-assets/rec.onnx.deflate"),
+    include_bytes!("../ocr-assets/ko.onnx.deflate"),
 ];
-/// PaddleOCR's Korean recognizer (PP-OCRv5 mobile, RapidOCR's ONNX export), for rows the main
-/// model can't read. Part of the add-on; not required, so an older install keeps working.
-pub const KOREAN: (&str, &str, u64, &str) = (
-    "ko.onnx",
-    "https://github.com/uncat2310/CatHide-Windows/releases/download/ocr-v1/korean_PP-OCRv5_rec_mobile.onnx",
-    13_488_748,
-    "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b",
-);
 
-pub fn korean_installed(dir: &Path) -> bool {
-    std::fs::metadata(dir.join(KOREAN.0)).map(|m| m.len() == KOREAN.2).unwrap_or(false)
-}
-
-// ONNX Runtime 1.32.0 (Microsoft-signed, from the onnxruntime 1.32.0 package) and RapidOCR's
-// ONNX export of PaddleOCR PP-OCRv6 small.
-const ADDON_DLL_SIZE: u64 = 22_668_640;
-const ADDON_DLL_SHA: &str = "443c0065fcdba17618ddef05050308f4b471893c5c7da0337d6957c9073ad8a7";
-const ADDON_DET_SIZE: u64 = 9_929_594;
-const ADDON_DET_SHA: &str = "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f";
-const ADDON_REC_SIZE: u64 = 21_234_383;
-const ADDON_REC_SHA: &str = "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884";
-
-pub fn installed(dir: &Path) -> bool {
-    ADDON.iter().all(|(name, _, size, _)| std::fs::metadata(dir.join(name)).map(|m| m.len() == *size).unwrap_or(false))
-}
-
-pub fn total_size() -> u64 {
-    ADDON.iter().map(|a| a.2).sum::<u64>() + KOREAN.2
-}
-
-/// Download the add-on into `dir`, checking every file's size and SHA-256 before it is used.
-/// `progress(done, total)` is called as bytes arrive.
-pub fn install(dir: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
-    download(dir, &[ADDON[0], ADDON[1], ADDON[2], KOREAN], progress)
-}
-
-/// Adds the Korean recognizer to an add-on installed before it was part of it (quietly, at
-/// start); used from the next reading on.
-pub fn complete(dir: &Path) {
-    if installed(dir) && !korean_installed(dir) && download(dir, &[KOREAN], |_, _| {}).is_ok() {
-        unload();
-    }
-}
-
-fn download(dir: &Path, files: &[(&str, &str, u64, &str)], progress: impl Fn(u64, u64)) -> Result<(), String> {
+/// Check existing installations once per launch. Repair via a verified sibling file so a
+/// crash or full disk cannot expose a partially extracted runtime to the next reader.
+pub fn prepare_files(dir: &Path) -> std::io::Result<()> {
     use sha2::{Digest, Sha256};
-    use std::io::Write;
-    use windows::core::HSTRING;
-    use windows::Foundation::Uri;
-    use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
-    use windows::Web::Http::HttpClient;
-    unsafe {
-        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
-    }
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
-    let total: u64 = files.iter().map(|f| f.2).sum();
-    let mut done = 0u64;
-    // Report about every megabyte: thousands of tiny progress events would swamp the page.
-    let mut reported = 0u64;
-    let mut report = |now: u64| {
-        if now == total || now >= reported + (1 << 20) {
-            reported = now;
-            progress(now, total);
-        }
-    };
-    let net = |e: windows::core::Error| format!("下载失败，请检查网络后重试（{}）", e.message());
-    let client = HttpClient::new().map_err(net)?;
-    for &(name, url, size, sha) in files {
-        let target = dir.join(name);
-        if std::fs::metadata(&target).map(|m| m.len() == size).unwrap_or(false) {
-            done += size;
-            report(done);
-            continue;
-        }
-        let part = dir.join(format!("{name}.part"));
-        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    use std::io::{Error, Read};
+    let manifest: [[&str; 3]; 4] = serde_json::from_str(include_str!("../ocr.json"))?;
+    std::fs::create_dir_all(dir)?;
+    let valid = |file: &Path, expected: &str| -> bool {
+        let Ok(mut f) = std::fs::File::open(file) else { return false };
         let mut hash = Sha256::new();
-        let mut got_bytes = 0u64;
-        let input = client.GetInputStreamAsync(&Uri::CreateUri(&HSTRING::from(url)).map_err(net)?).map_err(net)?.join().map_err(net)?;
-        loop {
-            let buf = Buffer::Create(1 << 20).map_err(net)?;
-            let got = input.ReadAsync(&buf, 1 << 20, InputStreamOptions::Partial).map_err(net)?.join().map_err(net)?;
-            let n = got.Length().map_err(net)?;
-            if n == 0 {
-                break;
-            }
-            let mut bytes = vec![0u8; n as usize];
-            DataReader::FromBuffer(&got).map_err(net)?.ReadBytes(&mut bytes).map_err(net)?;
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
-            hash.update(&bytes);
-            got_bytes += n as u64;
-            if got_bytes > size {
-                break; // more than the file should be: fails the check below
-            }
-            report(done + got_bytes.min(size));
+        std::io::copy(&mut f, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == expected
+    };
+    for ([name, _, sha], packed) in manifest.into_iter().zip(PACKED) {
+        let path = dir.join(name);
+        if valid(&path, sha) { continue; }
+        let mut data = Vec::new();
+        flate2::read::DeflateDecoder::new(packed).take(32 << 20).read_to_end(&mut data)?;
+        if format!("{:x}", Sha256::digest(&data)) != sha {
+            return Err(Error::other("识别组件校验失败"));
         }
-        drop(file);
-        let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if got_bytes != size || digest != sha {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("{name} 校验失败（文件不完整或被改动），请重试"));
+        write_component(&path, &data)?;
+    }
+    for (name, bytes) in [
+        ("NOTICE.txt", include_bytes!("../ocr-licenses/NOTICE.txt").as_slice()),
+        ("Apache-2.0.txt", include_bytes!("../ocr-licenses/Apache-2.0.txt").as_slice()),
+        ("LICENSE-onnxruntime.txt", include_bytes!("../ocr-licenses/LICENSE-onnxruntime.txt").as_slice()),
+        ("ThirdPartyNotices-onnxruntime.txt", include_bytes!("../ocr-licenses/ThirdPartyNotices-onnxruntime.txt").as_slice()),
+    ] {
+        let path = dir.join(name);
+        if std::fs::read(&path).as_deref().ok() != Some(bytes) {
+            write_component(&path, bytes)?;
         }
-        std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
-        done += size;
     }
     Ok(())
 }
 
-/// Delete the add-on. The runtime DLL stays loaded once used, so it may only go on next start
-/// (`remove_pending`).
-pub fn remove(dir: &Path) -> Result<bool, String> {
-    unload();
-    let mut pending = false;
-    for name in ADDON.iter().map(|a| a.0).chain([KOREAN.0]) {
-        let f = dir.join(name);
-        if f.exists() && std::fs::remove_file(&f).is_err() {
-            pending = true;
-        }
-    }
-    if pending {
-        std::fs::write(dir.join("remove-on-start"), b"").map_err(|e| e.to_string())?;
-    }
-    Ok(pending)
+fn write_component(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let part = path.with_added_extension(format!("{}-{stamp}.part", std::process::id()));
+    let mut f = std::fs::File::create_new(&part)?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.and_then(|_| std::fs::rename(&part, path));
+    if result.is_err() { let _ = std::fs::remove_file(part); }
+    result
 }
 
-/// Finish a removal that had to wait for a restart.
-pub fn remove_pending(dir: &Path) {
-    if dir.join("remove-on-start").exists() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+fn korean_installed(dir: &Path) -> bool {
+    dir.join("ko.onnx").is_file()
 }
 
-// ---------------------------------------------------------------------------------------------
 // Engine
 
 struct Engine {
@@ -209,7 +126,7 @@ fn load(dir: &Path) -> Result<Engine, String> {
     };
     let chars = classes(&rec)?;
     // A broken Korean file only costs Korean: the rest still works.
-    let ko = korean_installed(dir).then(|| session(dir.join(KOREAN.0)).ok()).flatten().and_then(|s| classes(&s).ok().map(|c| (s, c)));
+    let ko = korean_installed(dir).then(|| session(dir.join("ko.onnx")).ok()).flatten().and_then(|s| classes(&s).ok().map(|c| (s, c)));
     Ok(Engine { det, rec, chars, ko })
 }
 
@@ -218,7 +135,7 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 6)
 }
 
-/// Drop the loaded models (before deleting the add-on, or when unused for a while).
+/// Drop the loaded models (when unused for a while).
 pub fn unload() {
     *ENGINE.lock().unwrap() = None;
 }
@@ -731,4 +648,26 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
         }
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_setup_reuses_valid_files_and_repairs_same_size_corruption() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("cathide-ocr-fixture-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir(&dir).unwrap();
+        prepare_files(&dir).unwrap();
+        let runtime = dir.join("onnxruntime.dll");
+        let before = runtime.metadata().unwrap().modified().unwrap();
+        let model = dir.join("det.onnx");
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&model).unwrap().write_all(&[bytes[0] ^ 1]).unwrap();
+        prepare_files(&dir).unwrap();
+        assert_eq!(runtime.metadata().unwrap().modified().unwrap(), before);
+        assert!(std::fs::read(&model).unwrap() == bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

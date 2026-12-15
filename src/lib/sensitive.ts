@@ -1,8 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import type { MaskCompositor } from "../engine/mask";
 import type { ImageItem } from "./images";
 import type { Effect, Granularity } from "./model";
-import { inTauri } from "./platform";
 import type { Stroke } from "./strokes";
 
 // 自动识别: OCR words and QR codes / barcodes come from Windows (detect.rs, all on this computer);
@@ -42,49 +39,42 @@ export interface Suggestion {
   rect: Rect;
 }
 
-interface Detection {
+export interface Detection {
   lines: { words: { text: string; rect: Rect }[] }[];
   codes: { kind: "qr" | "barcode"; rect: Rect }[];
   language: string | null;
   enhanced_error: string | null;
 }
 
-declare global {
-  interface Window {
-    /** Dev builds in a browser: stand-in for the Windows OCR command. */
-    __cathideDetect?: (w: number, h: number) => Promise<Detection>;
-  }
+export function suggestions(found: Detection): Suggestion[] {
+  return dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
 }
 
-export const canDetect = inTauri || import.meta.env.DEV;
+function margin(s: Suggestion) {
+  // A recognizer often stops a few pixels short of the first/last glyph.
+  const y = s.kind === "code" ? 3 : Math.max(2, s.rect.h * 0.18);
+  const x = s.kind === "code" ? 3 : Math.max(4, s.rect.h * 0.38);
+  return { x, y };
+}
 
-/**
- * Read the image (unmasked, at texture size) and return what looks sensitive. `enhanced` also
- * reads it with PaddleOCR (增强识别); `warning` says when that part failed.
- */
-export async function findSensitive(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, enhanced = false): Promise<{ list: Suggestion[]; warning: string | null }> {
-  const w = item.texWidth;
-  const h = item.texHeight;
-  let found: Detection;
-  if (inTauri) {
-    const px = c.renderFull(item, []);
-    found = await invoke<Detection>("detect_image", px, { headers: { "x-width": String(w), "x-height": String(h), "x-enhanced": enhanced ? "1" : "0" } });
-    if (!found.language && !found.codes.length) throw new Error("这台电脑没有可用的文字识别语言，请在 Windows 设置 → 时间和语言 → 语言中添加中文或英文");
-  } else if (import.meta.env.DEV && window.__cathideDetect) found = await window.__cathideDetect(w, h);
-  else throw new Error("自动识别需要在 Windows 版中使用");
-  const list = dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
-  return { list, warning: found.enhanced_error ? `增强识别没有运行：${found.enhanced_error}` : null };
+/** Cover fractional OCR bounds outwards, including the same margin as the editor. */
+export function quickBoxes(found: Detection) {
+  return suggestions(found).map((s) => {
+    const { x, y, w, h } = s.rect;
+    const pad = margin(s);
+    return [Math.floor(x - pad.x), Math.floor(y - pad.y), Math.ceil(x + w + pad.x), Math.ceil(y + h + pad.y)];
+  });
 }
 
 /** Rectangle stroke covering a suggestion, with a little margin, in original pixels. */
 export function suggestionStroke(s: Suggestion, item: ImageItem, effect: Effect, granularity: Granularity, group: number): Stroke {
   const k = item.width / item.texWidth;
   const ky = item.height / item.texHeight;
-  const pad = s.kind === "code" ? 2 : Math.max(2, s.rect.h * 0.18);
-  const x0 = Math.max(0, (s.rect.x - pad) * k);
-  const y0 = Math.max(0, (s.rect.y - pad) * ky);
-  const x1 = Math.min(item.width, (s.rect.x + s.rect.w + pad) * k);
-  const y1 = Math.min(item.height, (s.rect.y + s.rect.h + pad) * ky);
+  const pad = margin(s);
+  const x0 = Math.max(0, (s.rect.x - pad.x) * k);
+  const y0 = Math.max(0, (s.rect.y - pad.y) * ky);
+  const x1 = Math.min(item.width, (s.rect.x + s.rect.w + pad.x) * k);
+  const y1 = Math.min(item.height, (s.rect.y + s.rect.h + pad.y) * ky);
   return { tool: "rectangle", diameter: 0, points: [], rect: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, effect, granularity, group };
 }
 

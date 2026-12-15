@@ -1,0 +1,8 @@
+CatHide Windows — local OCR components (ocr-v1)
+PaddleOCR PP-OCRv6 small detection and recognition, PP-OCRv5 Korean mobile
+https://github.com/PaddlePaddle/PaddleOCR
+RapidOCR ONNX exports https://github.com/RapidAI/RapidOCR
+Both projects are distributed under Apache-2.0. See Apache-2.0.txt.
+Microsoft ONNX Runtime 1.32.0 x64
+See LICENSE-onnxruntime.txt and ThirdPartyNotices-onnxruntime.txt.
+These components are packaged without model changes.

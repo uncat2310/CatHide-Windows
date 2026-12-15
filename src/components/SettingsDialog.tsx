@@ -1,6 +1,5 @@
 import { RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { formatMB, type EnhancedOcr } from "../lib/enhanced";
 import { actionTitle, comboFromEvent, formatCombo, snipCombo, type Action, type ShortcutStore } from "../lib/shortcuts";
 import { SNIP_KEY_DEFAULTS, SNIP_KEY_TITLES, useAppPrefs } from "../lib/appPrefs";
 import { TranslateSettings } from "./TranslateSettings";
@@ -29,7 +28,6 @@ interface Props {
   shortcuts: ShortcutStore;
   stripExif: boolean;
   onStripExif: (v: boolean) => void;
-  enhanced: EnhancedOcr;
   /** 退出猫猫藏藏 (asks first when edits are unexported). */
   onQuit: () => void;
   /** Shows the welcome page again. */
@@ -42,7 +40,7 @@ interface Props {
 }
 
 /** Settings (Ctrl+,): export metadata option and in-app shortcut customisation (ShortcutSettingsView). */
-export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, onQuit, unsaved, focusUpdate, onWelcome, onClose }: Props) {
+export function SettingsDialog({ shortcuts, stripExif, onStripExif, onQuit, unsaved, focusUpdate, onWelcome, onClose }: Props) {
   const prefs = useAppPrefs();
   const upd = useUpdate();
   const [confirmUpdate, setConfirmUpdate] = useState(false);
@@ -318,51 +316,11 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
           </section>
         )}
 
-        {enhanced.available && (
-          <section className="settings-sec">
-            <h3>自动识别</h3>
-            <div className="switch-row stacked">
-              <label className="switch-line">
-                <span>
-                  增强识别（手写、日文、韩文更准）
-                  <Help>
-                    用 PaddleOCR 模型在本机识别，手写字、日文、韩文和难认的文字都更准，图片不会上传。首次开启下载约 {formatMB(enhanced.size)} 组件，每张图多花 2 秒左右。
-                  </Help>
-                </span>
-                <input
-                  type="checkbox"
-                  role="switch"
-                  checked={enhanced.enabled || !!enhanced.progress}
-                  disabled={!!enhanced.progress}
-                  onChange={(e) => enhanced.setEnabled(e.target.checked)}
-                />
-              </label>
-              {enhanced.progress && (
-                <div className="dl" role="progressbar" aria-valuemin={0} aria-valuemax={enhanced.progress[1]} aria-valuenow={enhanced.progress[0]}>
-                  <i style={{ width: `${(100 * enhanced.progress[0]) / Math.max(1, enhanced.progress[1])}%` }} />
-                  <small>
-                    正在下载 {formatMB(enhanced.progress[0])} / {formatMB(enhanced.progress[1])}
-                  </small>
-                </div>
-              )}
-              {enhanced.installed && !enhanced.progress && (
-                <div className="addon">
-                  <small>组件已安装（{formatMB(enhanced.size)}）</small>
-                  <button className="btn small" onClick={enhanced.remove}>
-                    删除组件
-                  </button>
-                </div>
-              )}
-              {enhanced.message && <small className="warn">{enhanced.message}</small>}
-            </div>
-          </section>
-        )}
-
         <section className="settings-sec">
           <div className="sec-head">
             <h3>
               快捷键
-              <Help>只有主要功能可以改。「功能按键」是按截图快捷键后在截图界面里直接按的键；其中识别文字、翻译、自动识别打码在猫猫藏藏里编辑图片时也能用，识别文字和翻译两处共用同一个键。点按键后按下新的键，Esc 取消。其他操作（涂抹 B、框选 R、橡皮擦 E、导出 Ctrl+S、复制 Ctrl+C、撤销 Ctrl+Z 等）用固定按键。</Help>
+              <Help>只有主要功能可以改。「功能按键」是按截图快捷键后在截图界面里直接按的键；识别文字和翻译与精修共用按键，自动打码可在截图和精修中分别设置。自动打码使用内置 PaddleOCR 和 Windows 本地识别，图片不会上传。点按键后按下新的键，Esc 取消。其他操作（涂抹 B、框选 R、橡皮擦 E、导出 Ctrl+S、复制 Ctrl+C、撤销 Ctrl+Z 等）用固定按键。</Help>
             </h3>
             <button
               className="btn small"
@@ -382,7 +340,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               <div className="sc-card">
                 <SnipKey>
                   截图 / 录屏
-                  <Help>{`在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 ${snipKey(0)} 识别文字、按 ${snipKey(1)} 把译文直接替换到截图里，按 ${snipKey(4)} 录屏，按 ${snipKey(5)} 送进这里精修（这些按键可以在下面「功能按键」里改）。`}</Help>
+                  <Help>{`在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 ${snipKey(6)} 在本机自动打码，检查后按 Enter 复制，按 ${snipKey(0)} 识别文字、按 ${snipKey(1)} 把译文直接替换到截图里，按 ${snipKey(4)} 录屏，按 ${snipKey(5)} 送进这里精修（这些按键可以在下面「功能按键」里改）。`}</Help>
                 </SnipKey>
                 <SnipKey kind="select">
                   划词翻译
@@ -441,7 +399,7 @@ export function SettingsDialog({ shortcuts, stripExif, onStripExif, enhanced, on
               </>
             )}
             <div className="sc-row">
-              <span>{actionTitle("autoDetect")}</span>
+              <span>{actionTitle("autoDetect")}（精修）</span>
               <button className={recording === "autoDetect" ? "kbd recording" : "kbd"} onClick={() => (setNote(null), setSnipNote(null), setSnipRec(null), setRecording(recording === "autoDetect" ? null : "autoDetect"))} aria-label={`自动识别打码：${shortcuts.label("autoDetect")}，点击修改`}>
                 {recording === "autoDetect" ? "按下新的快捷键…" : shortcuts.label("autoDetect")}
               </button>
