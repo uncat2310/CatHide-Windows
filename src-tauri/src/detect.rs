@@ -42,6 +42,27 @@ pub struct Detection {
     pub enhanced_error: Option<String>,
 }
 
+/// Windows OCR and barcode detection run alongside the local neural reader.
+pub fn local(bgra: &[u8], width: u32, height: u32) -> Detection {
+    #[cfg(windows)]
+    {
+        std::thread::scope(|scope| {
+            let extra = scope.spawn(|| {
+                let dir = crate::paddle::dir().ok_or_else(|| "本地组件不可用，请检查磁盘空间和写入权限后重启".to_string())?;
+                crate::paddle::recognize(dir, bgra, width, height)
+            });
+            let mut result = detect(bgra, width, height, None);
+            match extra.join().unwrap_or_else(|_| Err("本地增强识别出错".to_string())) {
+                Ok(lines) => result.lines.extend(lines),
+                Err(e) => result.enhanced_error = Some(e),
+            }
+            result
+        })
+    }
+    #[cfg(not(windows))]
+    detect(bgra, width, height, None)
+}
+
 /// `bgra`: top row first, 4 bytes per pixel. `enhanced`: the 增强识别 add-on folder, to also
 /// read the image with PaddleOCR (handwriting); its lines are added to Windows OCR's.
 pub fn detect(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::path::Path>) -> Detection {

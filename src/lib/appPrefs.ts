@@ -48,9 +48,9 @@ export interface AppPrefs {
 
 export type PrefName = "tray" | "autostart" | "autoUpdate";
 
-/** O T P L R E: 识别文字, 翻译, 贴图, 长截图, 录屏, 精修. */
-export const SNIP_KEY_DEFAULTS = [..."OTPLRE"].map((c) => c.charCodeAt(0));
-export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "送进猫猫藏藏精修"];
+/** O T P L R E A: 识别文字, 翻译, 贴图, 长截图, 录屏, 精修, 自动打码. */
+export const SNIP_KEY_DEFAULTS = [..."OTPLREA"].map((c) => c.charCodeAt(0));
+export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "送进猫猫藏藏精修", "自动打码（截图）"];
 
 export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
 

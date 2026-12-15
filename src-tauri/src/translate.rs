@@ -38,17 +38,6 @@ impl Default for Config {
 }
 
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
-/// The 增强识别 add-on folder: when it is installed, text is read with PaddleOCR (detect.rs).
-static ADDON: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
-
-pub fn set_addon_dir(dir: Option<std::path::PathBuf>) {
-    *ADDON.write().unwrap() = dir;
-}
-
-/// The add-on folder, if the add-on is installed now.
-pub fn addon() -> Option<std::path::PathBuf> {
-    ADDON.read().unwrap().clone().filter(|d| crate::paddle::installed(d))
-}
 
 pub fn set_config(c: Config) {
     *CONFIG.write().unwrap() = Some(c);
@@ -492,9 +481,9 @@ pub fn read_picture(bgra: &[u8], width: u32, height: u32) -> Result<(String, Str
         let text = read_by_ai(bgra, width, height, &model)?;
         return Ok((text, format!("AI 识别（{model}）")));
     }
-    let dir = addon();
+    let dir = crate::paddle::dir();
     let who = if dir.is_some() { "PaddleOCR（本机）" } else { "Windows 文字识别（本机）" };
-    Ok((crate::detect::read_text(bgra, width, height, dir.as_deref()), who.into()))
+    Ok((crate::detect::read_text(bgra, width, height, dir), who.into()))
 }
 
 const AI_PROMPT: &str = "请识别图片中的所有文字，按阅读顺序原样输出：同一段落的文字接在一起，不同段落、列表项、对话气泡之间换行。只输出图片里的文字，不要翻译，不要解释，不要使用 Markdown。图片里没有文字时什么也不输出。";

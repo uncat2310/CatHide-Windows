@@ -9,3 +9,5 @@ Thumbs.db
 # machine-local settings
 .npmrc
 .claude/
+
+src-tauri/ocr-assets/

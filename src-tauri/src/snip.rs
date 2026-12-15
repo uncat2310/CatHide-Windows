@@ -1,7 +1,7 @@
 //! Snipaste-style screenshots, matching the Mac app: a global hotkey freezes the whole desktop,
 //! the user drags a region (or clicks a window), marks it up (画笔 / 箭头 / 模糊 / 橡皮擦), then
 //! copies, saves or sends it to the editor. Plain Win32 + GDI/GDI+ on its own thread, so it pops
-//! up instantly and costs nothing while idle — no WebView is involved.
+//! up instantly. Only automatic masking calls into the local rule engine.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -64,6 +64,7 @@ const WM_APP_SNIP: u32 = WM_APP + 1;
 const WM_APP_HOTKEY: u32 = WM_APP + 2;
 /// A 原位翻译 job reported progress.
 const WM_APP_INPLACE: u32 = WM_APP + 5;
+const WM_APP_MASK: u32 = WM_APP + 7;
 /// Register / change the 划词翻译 hotkey (id 2) on the hotkey thread.
 const WM_APP_HOTKEY2: u32 = WM_APP + 4;
 /// Stop using the administrator hotkey helper (see elevate.rs) and hold the hotkeys here again.
@@ -786,6 +787,7 @@ unsafe fn draw_arrow(g: &Gfx, a: P, b: P, argb: u32, scale: f32) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
     Tool(Tool),
+    Mask,
     Undo,
     Save,
     Edit,
@@ -799,27 +801,29 @@ enum Item {
 }
 
 /// The overlay's own keys, one letter or digit each (设置 → 截图与划词): 识别文字, 翻译, 贴图,
-/// 长截图, 录屏, 精修 — virtual-key codes, which for A–Z and 0–9 are the upper-case characters.
-pub const KEY_DEFAULTS: [u16; 6] = [b'O' as u16, b'T' as u16, b'P' as u16, b'L' as u16, b'R' as u16, b'E' as u16];
+/// 长截图, 录屏, 精修, 自动打码 — virtual-key codes, which for A–Z and 0–9 are the upper-case characters.
+pub const KEY_DEFAULTS: [u16; 7] = [b'O' as u16, b'T' as u16, b'P' as u16, b'L' as u16, b'R' as u16, b'E' as u16, b'A' as u16];
 const K_OCR: usize = 0;
 const K_TRANSLATE: usize = 1;
 const K_PIN: usize = 2;
 const K_LONG: usize = 3;
 const K_RECORD: usize = 4;
 const K_EDIT: usize = 5;
-static OVERLAY_KEYS: std::sync::Mutex<[u16; 6]> = std::sync::Mutex::new(KEY_DEFAULTS);
+const K_MASK: usize = 6;
+static OVERLAY_KEYS: std::sync::Mutex<[u16; 7]> = std::sync::Mutex::new(KEY_DEFAULTS);
 
-pub fn set_keys(keys: [u16; 6]) {
+pub fn set_keys(keys: [u16; 7]) {
     *OVERLAY_KEYS.lock().unwrap() = keys;
 }
 
-fn keys() -> [u16; 6] {
+fn keys() -> [u16; 7] {
     *OVERLAY_KEYS.lock().unwrap()
 }
 
 /// Which of the overlay's own keys a toolbar button has.
 fn key_of(item: Item) -> Option<usize> {
     match item {
+        Item::Mask => Some(K_MASK),
         Item::Ocr => Some(K_OCR),
         Item::Translate => Some(K_TRANSLATE),
         Item::Pin => Some(K_PIN),
@@ -840,9 +844,9 @@ fn tip_text(item: Item, tip: &str) -> String {
     tip.replacen(&format!("({})", KEY_DEFAULTS[k] as u8 as char), &format!("({now})"), 1)
 }
 
-/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 识别文字 翻译 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 自动打码 识别文字 翻译 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
-const SLOTS: [Option<(Item, u16, &str)>; 17] = [
+const SLOTS: [Option<(Item, u16, &str)>; 18] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头：拖动画出，或点两下定起点和终点后右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊")),
@@ -850,6 +854,7 @@ const SLOTS: [Option<(Item, u16, &str)>; 17] = [
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
+    Some((Item::Mask, 0xE72E, "自动打码 (A) · 本机识别，检查后按 Enter 复制")),
     Some((Item::Ocr, 0xE8C1, "识别文字 (O)")),
     Some((Item::Translate, 0xF2B7, "翻译 (T)：译文直接替换原文")),
     Some((Item::Pin, 0xE718, "贴图 (P)：钉在屏幕上")),
@@ -1021,7 +1026,7 @@ fn fits_for(dc: HDC, face: &str, blocks: &[crate::inplace::Block], translated: &
 pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Result<Vec<u8>, String> {
     let mut bgra = rgba.to_vec();
     crate::swap_rb(&mut bgra);
-    let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
+    let lines = crate::detect::read_lines(&bgra, w, h, crate::paddle::dir());
     let paras = crate::translate::paragraphs_of(&lines);
     if paras.is_empty() {
         return Err("没有识别到文字".into());
@@ -1065,6 +1070,83 @@ const LEFT: u8 = 1;
 const TOP: u8 = 2;
 const RIGHT: u8 = 4;
 const BOTTOM: u8 = 8;
+
+/// A single undoable privacy layer. The eraser and the editor cannot reveal its pixels.
+#[derive(Default)]
+enum Privacy {
+    #[default]
+    Off,
+    Reading(crate::quick::Scan),
+    Blocked(&'static str),
+    Covered { boxes: Vec<RECT>, after: usize, partial: bool },
+}
+
+impl Privacy {
+    fn active(&self) -> bool { !matches!(self, Self::Off) }
+
+    fn locked(&self) -> bool { matches!(self, Self::Reading(_) | Self::Blocked(_)) }
+
+    fn permits(&self, action: Action) -> bool {
+        // Long and Record start a fresh capture and cannot carry a frozen overlay's masks.
+        !self.locked() && !(self.active() && matches!(action, Action::Long | Action::Record))
+    }
+
+    fn complete(found: Result<crate::quick::Matches, &'static str>, sel: RECT, after: usize) -> Self {
+        let found = match found {
+            Ok(found) => found,
+            Err(reason) => return Self::Blocked(reason),
+        };
+        let mut boxes = Vec::with_capacity(found.boxes.len());
+        for [l, t, r, b] in found.boxes {
+            let rect = RECT {
+                left: sel.left + l.clamp(0, sel.right - sel.left),
+                top: sel.top + t.clamp(0, sel.bottom - sel.top),
+                right: sel.left + r.clamp(0, sel.right - sel.left),
+                bottom: sel.top + b.clamp(0, sel.bottom - sel.top),
+            };
+            if rect.left >= rect.right || rect.top >= rect.bottom {
+                return Self::Blocked("识别位置异常");
+            }
+            boxes.push(rect);
+        }
+        if boxes.is_empty() {
+            return Self::Blocked(if found.partial { "识别不完整，未打码" } else { "未发现敏感信息，未打码" });
+        }
+        Self::Covered { boxes, after, partial: found.partial }
+    }
+
+    fn label(&self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::Reading(_) => Some("正在本机识别…  Ctrl+Z 取消".into()),
+            Self::Blocked(reason) => Some(format!("{reason}  ·  Ctrl+Z 返回")),
+            Self::Covered { boxes, partial, .. } => {
+                let note = if *partial { "部分识别不可用，请核对" } else { "请核对" };
+                Some(format!("已打码 {} 处，{note}  ·  Enter 复制", boxes.len()))
+            }
+        }
+    }
+
+    fn undo(&mut self, marks: usize) -> bool {
+        if !self.active() || matches!(self, Self::Covered { after, .. } if marks > *after) {
+            return false;
+        }
+        *self = Self::Off;
+        true
+    }
+
+    /// Same opaque black pixels for the preview and every exported format (RGBA or BGRA).
+    fn cover(&self, pixels: &mut [u8], stride: i32, ox: i32, oy: i32) {
+        let Self::Covered { boxes, .. } = self else { return };
+        for r in boxes {
+            for y in r.top..r.bottom {
+                let i = (((y - oy) * stride + r.left - ox) * 4) as usize;
+                let len = ((r.right - r.left) * 4) as usize;
+                pixels[i..i + len].as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+            }
+        }
+    }
+}
 
 struct Overlay {
     w: i32,
@@ -1115,6 +1197,7 @@ struct Overlay {
 
     tool: Option<Tool>,
     marks: Vec<Mark>,
+    privacy: Privacy,
     /// The line being drawn right now.
     live: Option<Mark>,
     /// Arrow by clicks: first point set, waiting for the second.
@@ -1257,6 +1340,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             mouse,
             tool: None,
             marks: Vec::new(),
+            privacy: Privacy::Off,
             live: None,
             arrow_start: None,
             pending_arrow: None,
@@ -1443,7 +1527,7 @@ impl Overlay {
     }
 
     fn can_undo(&self) -> bool {
-        !self.marks.is_empty() || self.pending_arrow.is_some() || self.arrow_start.is_some()
+        self.privacy.active() || !self.marks.is_empty() || self.pending_arrow.is_some() || self.arrow_start.is_some()
     }
 
     fn dragging_anything(&self) -> bool {
@@ -1455,6 +1539,7 @@ impl Overlay {
     }
 
     fn reset_marks(&mut self) {
+        self.privacy = Privacy::Off;
         self.marks.clear();
         self.live = None;
         self.arrow_start = None;
@@ -1483,7 +1568,7 @@ impl Overlay {
             self.pending_arrow = None;
         } else if self.arrow_start.is_some() {
             self.arrow_start = None;
-        } else {
+        } else if !self.privacy.undo(self.marks.len()) {
             // Erasing also appends a stroke, so undo always removes just the last mark.
             self.marks.pop();
         }
@@ -1527,6 +1612,7 @@ impl Overlay {
 
     /// Copy / save / 精修: takes what is highlighted when nothing is selected yet.
     fn perform(&mut self, action: Action) {
+        if !self.privacy.permits(action) { return; }
         if self.sel.is_none() {
             self.sel = self.hover;
         }
@@ -1538,12 +1624,13 @@ impl Overlay {
 
     /// The selected pixels; marks burned in, except for 精修 where they travel as editable marks.
     unsafe fn output(&mut self, action: Action, r: RECT) -> Option<Shot> {
+        if !self.privacy.permits(action) { return None; }
         let r = clip(r, self.w, self.h);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         if w <= 0 || h <= 0 { return None; }
         let edit = action == Action::Edit;
         let here = self.inplace.as_ref().is_some_and(|ip| ip.sel == r);
-        let rgba = if matches!(action, Action::Long | Action::Record) {
+        let mut rgba = if matches!(action, Action::Long | Action::Record) {
             Vec::new()
         } else if !here && (edit || self.marks.is_empty()) {
             // No compositor needed: copy just the selected columns from the frozen DIB.
@@ -1566,6 +1653,7 @@ impl Overlay {
             GdiFlush().ok().ok()?;
             rgba_region(out.pixels(), w, RECT { left: 0, top: 0, right: w, bottom: h })
         };
+        self.privacy.cover(&mut rgba, w, r.left, r.top);
         let s = self.scale;
         let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];
         let marks = if edit {
@@ -1655,8 +1743,13 @@ impl Overlay {
             draw_marks(dc, 0, 0, sel, self.marks.iter().chain(&self.live), self.blur.as_ref(), self.scale);
         }
 
+        if matches!(self.privacy, Privacy::Covered { .. }) {
+            let _ = GdiFlush();
+            self.privacy.cover(self.back.pixels_mut(), w, 0, 0);
+        }
+
         // "1280 × 720" above the selection's top-left corner (inside it when there is no room).
-        let label = shown.map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top));
+        let label = self.privacy.label().or_else(|| shown.map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top)));
         let label_rect = label.as_ref().zip(shown).map(|(text, r)| {
             let size = self.text_size(dc, self.font, text);
             let (lw, lh) = (size.cx + self.px(14.0), size.cy + self.px(6.0));
@@ -1670,7 +1763,18 @@ impl Overlay {
         });
 
         // Tooltip box under the hovered button (above it near the screen's bottom).
-        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| (i, tip_text(s.0, s.2)))).zip(self.toolbar_rect).map(|((i, text), bar)| {
+        let tip = self.tip.and_then(|i| SLOTS[i].map(|s| {
+            let text = if self.privacy.locked() && !self.enabled(s.0) {
+                "自动打码尚未完成，按 Ctrl+Z 返回".into()
+            } else if self.privacy.active() && !self.enabled(s.0) {
+                "此操作会读取原图，请先撤销自动打码".into()
+            } else if matches!(self.privacy, Privacy::Covered { .. }) && s.0 == Item::Mask {
+                "已自动打码，按 Ctrl+Z 撤销".into()
+            } else {
+                tip_text(s.0, s.2)
+            };
+            (i, text)
+        })).zip(self.toolbar_rect).map(|((i, text), bar)| {
             let size = self.text_size(dc, self.font, &text);
             let (tw, th) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
             let slot = self.toolbar.iter().find(|t| t.2 == i).map(|t| t.0).unwrap_or(bar);
@@ -1721,7 +1825,7 @@ impl Overlay {
                 g.rect_outline(r.left as f32 - o, r.top as f32 - o, r.right as f32 + o, r.bottom as f32 + o, ACCENT, 1.5 * self.scale);
             }
             if let Some(r) = self.sel {
-                if !matches!(self.drag, Drag::Selecting(_)) && !self.marking() {
+                if !matches!(self.drag, Drag::Selecting(_)) && !self.marking() && !self.privacy.active() {
                     let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
                     let (l, t, rr, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
                     for (x, y) in [(l, t), (cx, t), (rr, t), (rr, cy), (rr, b), (cx, b), (l, b), (l, cy)] {
@@ -1738,8 +1842,8 @@ impl Overlay {
                             g.lines(&[P { x, y: r.top as f32 + 8.0 * self.scale }, P { x, y: r.bottom as f32 - 8.0 * self.scale }], if self.dark { 0x29FFFFFF } else { 0x26000000 }, 1.0);
                         }
                         Some(item) => {
-                            let selected = matches!(item, Item::Tool(t) if Some(*t) == self.tool);
-                            let disabled = *item == Item::Undo && !self.can_undo();
+                            let selected = self.selected(*item);
+                            let disabled = !self.enabled(*item);
                             let inset = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
                             if selected {
                                 g.round_rect(inset, 7.0 * self.scale, ACCENT, None);
@@ -1767,9 +1871,9 @@ impl Overlay {
             let old = SelectObject(dc, self.icons.into());
             for (r, item, i) in self.toolbar.clone() {
                 let (Some(item), Some(slot)) = (item, SLOTS[i]) else { continue };
-                let selected = matches!(item, Item::Tool(t) if Some(t) == self.tool);
+                let selected = self.selected(item);
                 let d = self.dark;
-                let color = if item == Item::Undo && !self.can_undo() {
+                let color = if !self.enabled(item) {
                     if d { rgb(98, 98, 98) } else { rgb(170, 170, 174) }
                 } else if selected {
                     rgb(255, 255, 255)
@@ -1802,6 +1906,45 @@ impl Overlay {
 
     // ----- input
 
+    fn selected(&self, item: Item) -> bool {
+        matches!(item, Item::Tool(t) if Some(t) == self.tool) || (item == Item::Mask && self.privacy.active())
+    }
+
+    fn enabled(&self, item: Item) -> bool {
+        match item {
+            Item::Cancel => true,
+            Item::Undo => self.can_undo(),
+            Item::Mask => !matches!(self.privacy, Privacy::Reading(_)),
+            Item::Record if crate::record::active() => true,
+            Item::Record | Item::Long | Item::Translate => !self.privacy.active(),
+            _ => !self.privacy.locked(),
+        }
+    }
+
+    fn start_mask(&mut self) {
+        let Some(sel) = self.sel else { return };
+        if !matches!(self.drag, Drag::None) || self.seg_drag || self.pressed.is_some() { return; }
+        if matches!(self.privacy, Privacy::Reading(_) | Privacy::Covered { .. }) { return; }
+        self.set_tool(None);
+        self.inplace = None;
+        self.comparing = false;
+        self.tip = None;
+        let (w, h) = (sel.right - sel.left, sel.bottom - sel.top);
+        if w < 2 || h < 2 { return; }
+        let bgra = unsafe { crop(self.src.pixels(), self.w, sel.left, sel.top, sel.right, sel.bottom) };
+        let handle = self.hwnd.0 as isize;
+        self.privacy = Privacy::Reading(crate::quick::start(bgra, w as u32, h as u32, move || unsafe {
+            let _ = PostMessageW(Some(HWND(handle as *mut _)), WM_APP_MASK, WPARAM(0), LPARAM(0));
+        }));
+    }
+
+    fn take_mask(&mut self) {
+        let (Privacy::Reading(scan), Some(sel)) = (&self.privacy, self.sel) else { return };
+        if let Ok(result) = scan.result.try_recv() {
+            self.privacy = Privacy::complete(result, sel, self.marks.len());
+        }
+    }
+
     fn toolbar_tapped(&mut self, item: Item) {
         match item {
             Item::Tool(t) => self.toggle(t),
@@ -1810,6 +1953,7 @@ impl Overlay {
             Item::Edit => self.perform(Action::Edit),
             Item::Cancel => self.finish(None),
             Item::Copy => self.perform(Action::Copy),
+            Item::Mask => self.start_mask(),
             Item::Ocr => self.perform(Action::Text),
             Item::Translate => self.start_inplace(),
             Item::Pin => self.perform(Action::Pin),
@@ -1825,6 +1969,7 @@ impl Overlay {
     /// 原位翻译 (T): reads the selection's paragraphs and translates them on a worker thread;
     /// the translations appear over the originals as they come (WM_APP_INPLACE). T again: off.
     fn start_inplace(&mut self) {
+        if self.privacy.active() { return; }
         if self.inplace.is_some() {
             self.inplace = None;
             return;
@@ -1860,7 +2005,7 @@ impl Overlay {
             let (w, h) = (shot.width, shot.height);
             let mut bgra = shot.rgba.clone();
             crate::swap_rb(&mut bgra);
-            let lines = crate::detect::read_lines(&bgra, w, h, crate::translate::addon().as_deref());
+            let lines = crate::detect::read_lines(&bgra, w, h, crate::paddle::dir());
             let paras = crate::translate::paragraphs_of(&lines);
             if paras.is_empty() {
                 return post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
@@ -2137,9 +2282,10 @@ impl Overlay {
         }
         self.tip = None;
         if let Some(i) = self.slot_at(p) {
-            self.pressed = Some(i);
+            self.pressed = SLOTS[i].filter(|slot| self.enabled(slot.0)).map(|_| i);
             return;
         }
+        if self.privacy.locked() { return; }
         if let (Some(tool), Some(sel)) = (self.tool, self.sel) {
             if self.edges(&sel, p) == 0 {
                 if !contains(&sel, p) {
@@ -2182,6 +2328,7 @@ impl Overlay {
             self.perform(Action::Copy);
             return;
         }
+        if self.privacy.active() { return; }
         let edges = self.sel.map(|s| self.edges(&s, p)).unwrap_or(0);
         self.drag = match self.sel {
             Some(orig) if edges != 0 => Drag::Resize { edges, orig },
@@ -2269,7 +2416,7 @@ impl Overlay {
         if let Some(i) = self.pressed.take() {
             if self.slot_at(p) == Some(i) {
                 if let Some((item, _, _)) = SLOTS[i] {
-                    if !(item == Item::Undo && !self.can_undo()) {
+                    if self.enabled(item) {
                         self.toolbar_tapped(item);
                     }
                 }
@@ -2338,6 +2485,7 @@ impl Overlay {
         if self.slot_at(p).is_some() {
             return IDC_ARROW;
         }
+        if self.privacy.active() { return if self.tool.is_some() { IDC_CROSS } else { IDC_ARROW }; }
         match self.drag {
             Drag::Move { .. } => return IDC_SIZEALL,
             Drag::Resize { edges, .. } => return edge_cursor(edges),
@@ -2370,7 +2518,7 @@ impl Overlay {
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
                 // Arrows nudge the selection; Shift moves 10 pt.
                 let Some(r) = self.sel else { return };
-                if !self.marks.is_empty() {
+                if self.privacy.active() || !self.marks.is_empty() {
                     return;
                 }
                 let step = if shift { self.px(10.0) } else { 1 };
@@ -2412,6 +2560,7 @@ impl Overlay {
             }
         } else if self.sel.is_some() {
             match k.iter().position(|&x| x == vk) {
+                Some(K_MASK) => self.start_mask(),
                 Some(K_EDIT) => self.perform(Action::Edit),
                 Some(K_OCR) => self.perform(Action::Text),
                 Some(K_TRANSLATE) => self.start_inplace(),
@@ -2523,8 +2672,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // A key an input method took first arrives as VK_PROCESSKEY: ask for the real one.
             let vk = if wp.0 as u16 == VK_PROCESSKEY.0 { windows::Win32::UI::Input::Ime::ImmGetVirtualKey(hwnd) as u16 } else { wp.0 as u16 };
-            with(|o| o.key(vk));
+            // Holding Enter while waiting for OCR must never confirm the eventual result.
+            if lp.0 & (1 << 30) == 0 || vk == b'Z' as u16 || matches!(VIRTUAL_KEY(vk), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+                with(|o| o.key(vk));
+            }
             redraw();
+        }
+        WM_APP_MASK => {
+            with(|o| o.take_mask());
+            redraw();
+            return LRESULT(0);
         }
         WM_APP_INPLACE => {
             with(|o| o.take_inplace());
@@ -2568,6 +2725,45 @@ fn rgba_region(px: &[u8], stride: i32, r: RECT) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_and_empty_masks_never_return_a_clean_shot() {
+        let sel = RECT { left: 1, top: 1, right: 5, bottom: 3 };
+        for result in [
+            Err("识别失败"),
+            Ok(crate::quick::Matches { boxes: vec![], partial: false }),
+            Ok(crate::quick::Matches { boxes: vec![[4, 0, 6, 1]], partial: true }),
+        ] {
+            let mut state = Privacy::complete(result, sel, 0);
+            for act in [Action::Copy, Action::Edit, Action::Save, Action::Pin, Action::Text, Action::Long, Action::Record] {
+                assert!(!state.permits(act));
+            }
+            assert!(state.undo(0));
+            assert!(state.permits(Action::Copy));
+        }
+    }
+
+    #[test]
+    fn masks_clip_to_the_selection_and_undo_as_one_step() {
+        let sel = RECT { left: 2, top: 1, right: 7, bottom: 4 };
+        let found = crate::quick::Matches { boxes: vec![[-5, -2, 2, 1], [3, 2, 99, 99]], partial: false };
+        let mut state = Privacy::complete(Ok(found), sel, 2);
+        assert!(!state.permits(Action::Record));
+        assert!(!state.permits(Action::Long));
+        let mut preview = vec![127; 9 * 5 * 4];
+        let mut output = vec![127; 5 * 3 * 4];
+        state.cover(&mut preview, 9, 0, 0);
+        state.cover(&mut output, 5, 2, 1);
+        assert_eq!(crop(&preview, 9, 2, 1, 7, 4), output);
+        let pixels = output.as_chunks::<4>().0;
+        for (idx, px) in pixels.iter().enumerate() {
+            let expected = if [0, 1, 13, 14].contains(&idx) { [0, 0, 0, 255] } else { [127; 4] };
+            assert_eq!(*px, expected);
+        }
+        assert!(!state.undo(3));
+        assert!(state.undo(2));
+        assert!(!state.active());
+    }
 
     #[test]
     fn narrow_display_does_not_invert_clamp_bounds() {

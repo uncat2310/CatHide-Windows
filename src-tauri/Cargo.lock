@@ -326,9 +326,10 @@ dependencies = [
 
 [[package]]
 name = "cathide"
-version = "3.4.6"
+version = "3.4.7"
 dependencies = [
  "exr",
+ "flate2",
  "image",
  "ort",
  "png",
