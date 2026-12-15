@@ -29,6 +29,7 @@ import {
   writePdf,
 } from "./lib/export";
 import type { Stroke } from "./lib/strokes";
+import { decodeCapture, originalCapture } from "./lib/capture";
 import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
 import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
@@ -93,34 +94,12 @@ function useStoredState<T extends string>(key: string, fallback: T, valid: (v: s
   return [value, set];
 }
 
-/** A mark drawn in the screenshot overlay, in the capture's pixels (snip.rs PixelMark). */
-interface CaptureMark {
-  kind: "pen" | "arrow" | "blur" | "eraser";
-  points: [number, number][];
-  width: number;
-}
-
-/**
- * A screenshot waiting on the Rust side (精修), as a file to load, and its quick marks as editor
- * strokes: undoable one by one, hidden while comparing with the original.
- */
+/** Read one atomic PNG + marks packet. A malformed packet must never silently lose redactions. */
 async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null> {
   const { invoke } = await import("@tauri-apps/api/core");
-  const png = await invoke<ArrayBuffer>("take_capture");
-  if (!png.byteLength) return null;
-  let marks: CaptureMark[] = [];
-  try {
-    marks = JSON.parse(await invoke<string>("take_capture_marks"));
-  } catch {
-    /* no marks */
-  }
-  const strokes: Stroke[] = marks.map((m) =>
-    m.kind === "blur"
-      ? { tool: "mosaic", diameter: m.width, points: m.points, effect: "blur", granularity: "medium" }
-      : m.kind === "eraser"
-        ? { tool: "eraser", diameter: m.width, points: m.points, effect: "mosaic", granularity: "medium" }
-        : { tool: m.kind, diameter: m.width, points: m.points, effect: "mosaic", granularity: "fine", color: "red" },
-  );
+  const packet = await invoke<ArrayBuffer>("take_capture");
+  if (!packet.byteLength) return null;
+  const { png, strokes } = decodeCapture(packet);
   return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes };
 }
 
@@ -350,6 +329,8 @@ export default function App() {
       const pics = r.items.filter((p) => !p.doc).length;
       if (docs) say(`已导入 ${[pics && `${pics} 张图片`, `${docs} 个 PDF（${r.items.length - pics} 页）`].filter(Boolean).join("、")}`);
       else if (r.items.length > 1) say(`已导入 ${r.items.length} 张图片`);
+      else if (r.items[0].capture && (r.items[0].texWidth !== r.items[0].width || r.items[0].texHeight !== r.items[0].height))
+        say("截图超出显卡限制，精修后将按 " + r.items[0].texWidth + " × " + r.items[0].texHeight + " 导出。未修改的 PNG 保留原尺寸。");
       else if (append) say(`已添加：${r.items[0].name}`);
     },
     [engine, say],
@@ -359,7 +340,7 @@ export default function App() {
     async (src: Pending, append: boolean, strokes?: Stroke[]) => {
       if (!engine) return;
       const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
-      if (strokes?.length && r.items[0]) r.items[0] = { ...r.items[0], strokes };
+      if (strokes && r.items[0]) r.items[0] = { ...r.items[0], capture: true, strokes };
       applyLoaded(r, append);
     },
     [engine, applyLoaded],
@@ -393,18 +374,39 @@ export default function App() {
     [images.length, load],
   );
 
-  // Files the app was launched with ("Open with" in Explorer).
-  const launched = useRef(false);
+  // Subscribe before draining, including on a cold start. Serialize imports so a slow decode
+  // cannot reorder shots or replace one with a launch file that finished loading later.
   useEffect(() => {
-    if (!engine || !inTauri || launched.current) return;
-    launched.current = true;
-    void import("@tauri-apps/api/core").then(async ({ invoke }) => {
-      const paths = await invoke<string[]>("launch_paths");
-      if (paths.length) void load({ kind: "paths", paths }, false);
-      const shot = await takeCapture();
-      if (shot) void load(shot.src, paths.length > 0, shot.strokes);
-    });
-  }, [engine, load]);
+    if (!engine || !inTauri) return;
+    let cancelled = false;
+    let off: (() => void) | undefined;
+    let pending = Promise.resolve();
+    const failed = (err: unknown) => say("导入失败：" + String(err));
+    const drain = () => {
+      pending = pending.then(async () => {
+        while (!cancelled) {
+          const shot = await takeCapture();
+          if (!shot) break;
+          await load(shot.src, true, shot.strokes);
+        }
+      }).catch(failed);
+    };
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      const stop = await listen("capture-ready", drain);
+      if (cancelled) return stop();
+      off = stop;
+      pending = pending.then(async () => {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const paths = await invoke<string[]>("launch_paths");
+        if (paths.length) await load({ kind: "paths", paths }, true);
+      }).catch(failed);
+      drain();
+    }).catch(failed);
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [engine, load, say]);
 
   const openImages = useCallback(async () => {
     if (!engine) return;
@@ -843,17 +845,24 @@ export default function App() {
     }
   }, [item, say, withTex]);
 
+  const encodeImage = useCallback(async (c: MaskCompositor, p: ImageItem, format: "png" | "jpeg", keepExif = false) => {
+    const original = originalCapture(p, format, !!inPlace[p.id]);
+    if (original) return new Uint8Array(await original.arrayBuffer());
+    const exif = keepExif ? await sourceExif(p) : null;
+    return withTex(p, (q) => renderAndEncode(c, q, format, exif));
+  }, [inPlace, sourceExif, withTex]);
+
   const copyResult = useCallback(async () => {
     const c = compositor.current;
     if (!item || !c) return;
     try {
-      const bytes = await withTex(item, (q) => renderAndEncode(c, q, "png"));
+      const bytes = await encodeImage(c, item, "png");
       await navigator.clipboard.write([new ClipboardItem({ "image/png": new Blob([bytes as BlobPart], { type: "image/png" }) })]);
       say("已复制打码结果");
     } catch (err) {
       say(`复制失败：${String(err)}`);
     }
-  }, [item, say, withTex]);
+  }, [item, say, encodeImage]);
 
   // ---- export (exportImage / batchExportModified) ----
   /** Encode a PDF's pages (in list order) into one image-only PDF at `path`. */
@@ -877,7 +886,7 @@ export default function App() {
     const c = compositor.current;
     if (!item || !c || busy) return;
     const pages = item.doc && entry ? images.slice(entry.start, entry.end) : [item];
-    const fmt = lastFormat();
+    const fmt = lastFormat(item);
     let format = fmt;
     let path: string | null = null;
     let asPdf = !!item.doc;
@@ -902,7 +911,7 @@ export default function App() {
     try {
       if (asPdf) await exportDoc(c, pages, path!, "正在导出");
       else {
-        const bytes = await withTex(item, async (q) => renderAndEncode(c, q, format, await sourceExif(item)));
+        const bytes = await encodeImage(c, item, format, true);
         if (path) await writeFile(path, bytes);
         else download(bytes, `${exportBaseName(item)}.${extOf(format)}`, format);
       }
@@ -913,19 +922,19 @@ export default function App() {
       setBusy(null);
     }
     const ids = new Set((asPdf ? pages : [item]).map((p) => p.id));
-    const after = images.map((p) => (ids.has(p.id) ? { ...p, exported: true } : p));
-    setImages(after);
+    // Preserve newly arrived screenshots and texture changes during asynchronous export.
+    setImages((prev) => prev.map((p) => (ids.has(p.id) ? { ...p, exported: true } : p)));
     if (!asPdf && item.doc) return say(`已导出第 ${curIndex - entry!.start + 1} 页`);
     // Then on to the next entry with something not exported yet.
     const n = entries.length;
     if (n > 1) {
-      const next = [...Array(n - 1)].map((_, k) => entries[(entryIndex + 1 + k) % n]).find((e) => after.slice(e.start, e.end).some((p) => !p.exported));
+      const next = [...Array(n - 1)].map((_, k) => entries[(entryIndex + 1 + k) % n]).find((e) => images.slice(e.start, e.end).some((p) => !ids.has(p.id) && !p.exported));
       if (next) {
         setCurrent(next.start);
         say(`已导出，已切换至下一个 (${entries.indexOf(next) + 1}/${n})`);
       } else say("已导出（本批已全部完成）");
     } else say(asPdf ? `已导出 PDF（${pages.length} 页）` : "已导出图片");
-  }, [item, busy, images, entries, entry, entryIndex, curIndex, say, sourceExif, withTex, exportDoc]);
+  }, [item, busy, images, entries, entry, entryIndex, curIndex, say, encodeImage, exportDoc]);
 
   /** Everything edited: images as image files, each edited PDF as one PDF (all its pages). */
   // ---- 智能压缩 ----
@@ -982,7 +991,6 @@ export default function App() {
     const docs = todo.filter((ps) => ps[0].doc).length;
     const pics = todo.length - docs;
     const what = [pics && `${pics} 张图片`, docs && `${docs} 个 PDF`].filter(Boolean).join("、");
-    const format = lastFormat();
     let dir: string | null = null;
     if (inTauri) {
       const { open } = await import("@tauri-apps/plugin-dialog");
@@ -998,7 +1006,8 @@ export default function App() {
         setBusy(`正在导出 ${k + 1}/${todo.length}…`);
         if (p.doc) await exportDoc(c, ps, await uniquePath(dir!, exportBaseName(p), "pdf"), `正在导出 ${k + 1}/${todo.length}：`);
         else {
-          const bytes = await withTex(p, async (q) => renderAndEncode(c, q, format, await sourceExif(p)));
+          const format = lastFormat(p);
+          const bytes = await encodeImage(c, p, format, true);
           if (dir) await writeFile(await uniquePath(dir, exportBaseName(p), extOf(format)), bytes);
           else download(bytes, `${exportBaseName(p)}.${extOf(format)}`, format);
         }
@@ -1011,7 +1020,7 @@ export default function App() {
       setImages((prev) => prev.map((p) => (done.has(p.id) ? { ...p, exported: true } : p)));
     }
     if (todo.every((ps) => done.has(ps[0].id))) say(`已批量导出 ${what}`);
-  }, [images, entries, item, busy, say, sourceExif, withTex, exportDoc]);
+  }, [images, entries, item, busy, say, encodeImage, exportDoc]);
 
   // ---- drag & drop ----
   useEffect(() => {
@@ -1032,20 +1041,17 @@ export default function App() {
           })
           .then((u) => (cancelled ? u() : (unlisten = u))),
       );
-      // Files from a second launch (e.g. "Open with" while CatHide sits in the tray), and
-      // screenshots sent to the editor (added to what is open, no question asked).
-      const unlistenMore: (() => void)[] = [];
-      import("@tauri-apps/api/event").then(({ listen }) =>
-        Promise.all([
-          listen<string[]>("open-paths", (e) => e.payload.length && incoming({ kind: "paths", paths: e.payload })),
-          // New screenshots are added to the list, never replacing what is open.
-          listen("capture-ready", () => void takeCapture().then((shot) => shot && load(shot.src, true, shot.strokes))),
-        ]).then((us) => (cancelled ? us.forEach((u) => u()) : unlistenMore.push(...us))),
-      );
+      // Files from a second launch while CatHide sits in the tray.
+      let offPaths: (() => void) | undefined;
+      void import("@tauri-apps/api/event").then(async ({ listen }) => {
+        const off = await listen<string[]>("open-paths", (e) => e.payload.length && incoming({ kind: "paths", paths: e.payload }));
+        if (cancelled) off();
+        else offPaths = off;
+      });
       return () => {
         cancelled = true;
         unlisten?.();
-        unlistenMore.forEach((u) => u());
+        offPaths?.();
       };
     }
     let depth = 0;

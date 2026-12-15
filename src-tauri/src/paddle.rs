@@ -245,15 +245,19 @@ fn touch() {
     });
 }
 
-/// Text lines in a BGRA image (top row first), in image pixels.
-pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Line>, String> {
+fn prepare(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<(std::sync::MutexGuard<'static, Option<Engine>>, Image), String> {
     let mut guard = ENGINE.lock().unwrap();
     if guard.is_none() {
         *guard = Some(load(dir)?);
     }
     touch();
+    Ok((guard, Image::from_bgra(bgra, width as usize, height as usize)))
+}
+
+/// Text lines in a BGRA image (top row first), in image pixels.
+pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Line>, String> {
+    let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
-    let img = Image::from_bgra(bgra, width as usize, height as usize);
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
     let read = read_boxes(&mut engine.rec, &engine.chars, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))?;
     Ok(read.into_iter().flatten().filter(|(_, score)| *score >= TEXT_SCORE).map(|(l, _)| l).collect())
@@ -262,13 +266,8 @@ pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec
 /// Where text is (detection only), as upright rectangles: for finding the rows to read, so a row
 /// the main model can't read at all (Korean) still gets read by the model that can.
 pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Rect>, String> {
-    let mut guard = ENGINE.lock().unwrap();
-    if guard.is_none() {
-        *guard = Some(load(dir)?);
-    }
-    touch();
+    let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
-    let img = Image::from_bgra(bgra, width as usize, height as usize);
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
     Ok(boxes
         .iter()
@@ -317,13 +316,8 @@ pub fn reads_korean(dir: &Path) -> bool {
 /// Each rectangle read as one line with the main (or `korean`) model: None where nothing was
 /// read, otherwise the line and its confidence. Korean when not installed: an error.
 fn read_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect], korean: bool) -> Result<Vec<Option<(Line, f32)>>, String> {
-    let mut guard = ENGINE.lock().unwrap();
-    if guard.is_none() {
-        *guard = Some(load(dir)?);
-    }
-    touch();
+    let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
-    let img = Image::from_bgra(bgra, width as usize, height as usize);
     let (w, h) = (width as f32, height as f32);
     let boxes: Vec<TextBox> = rects
         .iter()

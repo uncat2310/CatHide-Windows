@@ -79,11 +79,12 @@ export async function findSensitive(c: MaskCompositor, item: ImageItem & { tex: 
 /** Rectangle stroke covering a suggestion, with a little margin, in original pixels. */
 export function suggestionStroke(s: Suggestion, item: ImageItem, effect: Effect, granularity: Granularity, group: number): Stroke {
   const k = item.width / item.texWidth;
+  const ky = item.height / item.texHeight;
   const pad = s.kind === "code" ? 2 : Math.max(2, s.rect.h * 0.18);
   const x0 = Math.max(0, (s.rect.x - pad) * k);
-  const y0 = Math.max(0, (s.rect.y - pad) * k);
+  const y0 = Math.max(0, (s.rect.y - pad) * ky);
   const x1 = Math.min(item.width, (s.rect.x + s.rect.w + pad) * k);
-  const y1 = Math.min(item.height, (s.rect.y + s.rect.h + pad) * k);
+  const y1 = Math.min(item.height, (s.rect.y + s.rect.h + pad) * ky);
   return { tool: "rectangle", diameter: 0, points: [], rect: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, effect, granularity, group };
 }
 

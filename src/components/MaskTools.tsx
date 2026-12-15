@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useEngine } from "../engine/EngineContext";
+import { longDetail } from "../engine/longDetail";
+import { longBrush } from "../lib/long";
 import { MaskCompositor } from "../engine/mask";
 import type { ImageItem } from "../lib/images";
 import { inkPixels, isInkTool, type Effect, type Granularity, type InkColor, type InkWidth, type Tool } from "../lib/model";
@@ -71,7 +73,10 @@ export function MaskTools(p: Props) {
     c.setSource(item.tex, item.texWidth, item.texHeight, item.width, item.height);
     c.renderAll(item.strokes);
     shown.current = { id: item.id, strokes: item.strokes };
-    engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight, rot: p.rot, crop: p.crop });
+    const tall = item.height > item.width * 2.5;
+    engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight,
+      originalPerTexel: tall ? item.width / item.texWidth : 1, rot: p.rot, crop: p.crop });
+    return longDetail(engine.renderer, item, c, show);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, p.item?.id, !!p.item?.tex]);
 
@@ -105,12 +110,17 @@ export function MaskTools(p: Props) {
       if (!item) return null;
       const q = engine.viewToImage(e.clientX, e.clientY);
       const k = item.width / item.texWidth;
-      return [q.x * k, q.y * k];
+      return [q.x * k, q.y * (item.height / item.texHeight)];
     };
-    const ringSize = () => {
-      const { item, brushSize } = latest.current;
-      if (!item) return 0;
-      return (brushDiameter(brushSize, item.width, item.height) * (item.texWidth / item.width)) * engine.view.zoom;
+    const zoom = (item: ImageItem) => engine.view.zoom * item.texWidth / item.width;
+    const diameter = (item: ImageItem) => {
+      const { tool, inkWidth, brushSize } = latest.current;
+      const ink = isInkTool(tool);
+      if (item.height > item.width * 2.5) {
+        const size = ink ? inkPixels(inkWidth, 1000, 1000) : brushSize;
+        return longBrush(size, zoom(item));
+      }
+      return ink ? inkPixels(inkWidth, item.width, item.height) : brushDiameter(brushSize, item.width, item.height);
     };
     const placeRing = (e: PointerEvent | null) => {
       const el = ring.current;
@@ -120,7 +130,7 @@ export function MaskTools(p: Props) {
         el.style.opacity = "0";
         return;
       }
-      const d = Math.max(6, ringSize());
+      const d = Math.max(6, diameter(item) * zoom(item));
       el.style.opacity = "1";
       el.style.width = el.style.height = `${d}px`;
       el.style.transform = `translate(${e.clientX - d / 2}px, ${e.clientY - d / 2}px)`;
@@ -139,10 +149,10 @@ export function MaskTools(p: Props) {
 
     engine.setTool({
       down(e) {
-        const { item, tool, effect, granularity, brushSize, inkColor, inkWidth, disabled } = latest.current;
+        const { item, tool, effect, granularity, inkColor, disabled } = latest.current;
         const pt = toImage(e);
         if (!item || !pt || disabled) return false;
-        const d = isInkTool(tool) ? inkPixels(inkWidth, item.width, item.height) : brushDiameter(brushSize, item.width, item.height);
+        const d = diameter(item);
         const pad = tool === "rectangle" ? 0 : d / 2;
         if (pt[0] < -pad || pt[1] < -pad || pt[0] > item.width + pad || pt[1] > item.height + pad) return false;
         if (tool === "arrow") {
@@ -193,7 +203,8 @@ export function MaskTools(p: Props) {
         const next = [...latest.current.item!.strokes, s];
         if (c.canCommitLive(s)) {
           c.renderLive(s);
-          c.commitLive();
+          c.commitLive(next);
+          show();
         } else {
           // Ink has to stay above all masking: rebuild the whole stack.
           c.renderAll(next);

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { MaskCompositor } from "../engine/mask";
+import { preferredFormat } from "./capture";
 import { rotatedSize } from "./crop";
 import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
@@ -49,7 +50,7 @@ function store(key: string, v: string) {
     /* not persisted */
   }
 }
-export const lastFormat = (): ExportFormat => (load(FORMAT_KEY) === "jpeg" ? "jpeg" : "png");
+export const lastFormat = (item: ImageItem): ExportFormat => preferredFormat(item.capture, load(FORMAT_KEY));
 export const rememberFormat = (f: ExportFormat) => store(FORMAT_KEY, f);
 export const lastDir = (item?: ImageItem) => load(DIR_KEY) || (item?.path ? dirOf(item.path) : null);
 export const rememberDir = (d: string) => store(DIR_KEY, d);
@@ -88,6 +89,10 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
   const cy = Math.round(item.crop.y * rh);
   const cw = Math.max(1, Math.min(rw - cx, Math.round(item.crop.w * rw)));
   const ch = Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)));
+  if (!white && item.rotation === 0 && cx === 0 && cy === 0 && cw === w && ch === h) {
+    if (inPlace) bakeInPlace(full, item.id);
+    return full;
+  }
   const out = new OffscreenCanvas(cw, ch);
   const g = out.getContext("2d")!;
   if (white) {

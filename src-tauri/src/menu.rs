@@ -69,12 +69,7 @@ pub unsafe fn pick(owner: Option<HWND>, at: POINT, entries: Vec<Entry>) -> Optio
     };
     RegisterClassExW(&class);
     let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = GetMonitorInfoW(monitor, &mut info);
-    let work = info.rcWork;
-    let mut dpi = (96u32, 96u32);
-    let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(monitor, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
-    let s = dpi.0 as f32 / 96.0;
+    let (work, s) = crate::glass::monitor_work_area(monitor);
     let mut rows = Vec::with_capacity(entries.len());
     let mut y = INSET * s;
     for e in &entries {

@@ -17,7 +17,7 @@ pub type Hand = Arc<dyn Fn(&[u8], u32, u32) + Send + Sync>;
 
 struct Pin {
     /// The picture, RGBA.
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
     w: i32,
     h: i32,
     zoom: f32,
@@ -59,7 +59,7 @@ pub fn show(rgba: Vec<u8>, w: u32, h: u32, at: (i32, i32), copy: Hand, save: Han
         let (dw, dh) = ((w as f32 * zoom) as i32, (h as f32 * zoom) as i32);
         let x = at.0.clamp(work.left, (work.right - dw).max(work.left));
         let y = at.1.clamp(work.top, (work.bottom - dh).max(work.top));
-        PIN.with(|p| *p.borrow_mut() = Some(Pin { rgba, w: w as i32, h: h as i32, zoom, alpha: 255, copy, save }));
+        PIN.with(|p| *p.borrow_mut() = Some(Pin { rgba: Arc::new(rgba), w: w as i32, h: h as i32, zoom, alpha: 255, copy, save }));
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("CatHidePin"), w!("猫猫藏藏贴图"), WS_POPUP, x, y, dw.max(8), dh.max(8), None, None, Some(instance.into()), None) else {
             return;
         };
@@ -82,6 +82,8 @@ unsafe fn render(hwnd: HWND, anchor: Option<(POINT, f32)>) {
         let p = p.borrow();
         let Some(pin) = p.as_ref() else { return };
         let (dw, dh) = (((pin.w as f32 * pin.zoom).round() as i32).max(8), ((pin.h as f32 * pin.zoom).round() as i32).max(8));
+        // Large multi-monitor pins can exceed the signed DIB byte range at high zoom.
+        if dw.checked_mul(dh).and_then(|n| n.checked_mul(4)).is_none() { return; }
         let mut rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rect);
         let mut pos = POINT { x: rect.left, y: rect.top };

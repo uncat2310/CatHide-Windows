@@ -16,6 +16,8 @@ export interface SceneImage {
   /** Texture size, unrotated. */
   width: number;
   height: number;
+  /** Ratio for sharp long screenshots with a smaller GPU overview. */
+  originalPerTexel?: number;
   /** Clockwise quarter turns applied when showing. */
   rot: Rotation;
   /** Visible part of the rotated image, normalised. */
