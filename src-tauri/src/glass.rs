@@ -7,6 +7,18 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[cfg(windows)]
+pub unsafe fn monitor_work_area(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> (windows::Win32::Foundation::RECT, f32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    let work = info.rcWork;
+    let mut dpi = (96u32, 96u32);
+    let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(monitor, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
+    let s = dpi.0 as f32 / 96.0;
+    (work, s)
+}
+
 /// 0 = follow Windows, 1 = light, 2 = dark (the app's own setting, sent from the page).
 static THEME: AtomicU8 = AtomicU8::new(0);
 
@@ -402,19 +414,11 @@ mod tests {
             let (ox, oy) = (100usize, 72usize);
             let g = super::acrylic(&back, bw, bh, ox, oy, w, h, 38.0, 2.0, dark);
             let mut out = back.clone();
-            for y in 0..h {
-                for x in 0..w {
-                    let s = (y * w + x) * 4;
-                    let a = g[s + 3] as u32;
-                    let d = ((y + oy) * bw + x + ox) * 4;
-                    for c in 0..3 {
-                        out[d + c] = (g[s + c] as u32 + out[d + c] as u32 * (255 - a) / 255) as u8;
-                    }
-                }
-            }
-            let rgba: Vec<u8> = out.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-            let png = crate::encode_png(bw as u32, bh as u32, &rgba).unwrap();
-            std::fs::write(format!("E:/Projects/CatHide-Windows/.tools/shots/r2/glass-native-{}.png", if dark { "dark" } else { "light" }), png).unwrap();
+            super::over(&mut out, bw as i32, bh as i32, &g, ox as i32, oy as i32, w as i32, h as i32);
+            assert_eq!(&out[..oy*bw*4], &back[..oy*bw*4]);
+            assert_ne!(out, back);
+            let mid = ((oy+h/2)*bw+ox+w/2)*4;
+            assert_eq!(out[mid] < 128, dark);
         }
     }
 }

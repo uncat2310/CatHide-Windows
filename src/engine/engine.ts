@@ -1,3 +1,4 @@
+import { readingScale } from "../lib/long";
 import { GlassRenderer } from "./renderer";
 import { clamp, stepSprings } from "./spring";
 import { rotatedSize, rotatedToSource, sourceToRotated, type CropRect, type Rotation } from "../lib/crop";
@@ -228,8 +229,7 @@ export class GlassEngine {
 
   private longScale() {
     const [iw] = visibleSize(this.image!);
-    const availW = Math.max(80, Math.min(this.canvas.clientWidth - 48, 1100));
-    return Math.min(availW / Math.max(1, iw), MAX_FIT);
+    return readingScale(this.canvas.clientWidth, iw, this.image?.originalPerTexel ?? 1);
   }
 
   /** One frame of fitSmoothly: ease-out cubic over GLIDE_S, toward the fit for the current layout. */
@@ -256,7 +256,7 @@ export class GlassEngine {
     if (!this.image) return;
     this.glide = null;
     const v = this.view;
-    const z = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+    const z = clamp(zoom, MIN_ZOOM, MAX_ZOOM * (this.image.originalPerTexel ?? 1));
     v.x = cx - ((cx - v.x) * z) / v.zoom;
     v.y = cy - ((cy - v.y) * z) / v.zoom;
     v.zoom = z;

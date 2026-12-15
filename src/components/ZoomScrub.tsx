@@ -24,7 +24,7 @@ export function ZoomScrub() {
   const [pressed, setPressed] = useState<Zone | null>(null);
   // Where the lens stands, and whether it shows (it fades out where it was let go).
   const [lens, setLens] = useState({ x: 0, on: false });
-  useEffect(() => engine.onView((v) => setLabel(v.mode === "fit" ? "适应" : `${Math.round(v.zoom * 100)}%`)), [engine]);
+  useEffect(() => engine.onView((v) => setLabel(v.mode === "fit" ? "适应" : `${Math.round((v.zoom / (engine.image?.originalPerTexel ?? 1)) * 100)}%`)), [engine]);
 
   const zoneAt = (clientX: number): Zone => {
     const r = el.current!.getBoundingClientRect();

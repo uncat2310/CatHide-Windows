@@ -1,3 +1,5 @@
+import { useAppPrefs } from "../lib/appPrefs";
+import { kept, type Edit, type Range } from "../lib/long";
 import { Copy, Download, Minus, Pencil, Scissors, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -13,67 +15,65 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
   return invoke<T>(cmd, args);
 }
 
-type Range = [number, number];
-interface Edit {
-  top: number;
-  bottom: number;
-  cuts: Range[];
-}
-
-/** What is kept: [top, bottom] without the cuts, as whole-row ranges in order. */
-function kept({ top, bottom, cuts }: Edit): Range[] {
-  const out: Range[] = [];
-  let at = Math.round(top);
-  const end = Math.round(bottom);
-  for (const [ca, cb] of [...cuts].sort((x, y) => x[0] - y[0])) {
-    const a = Math.max(Math.round(ca), at), b = Math.min(Math.round(cb), end);
-    if (b <= at) continue;
-    if (a > at) out.push([at, a]);
-    at = Math.max(at, b);
-  }
-  if (end > at) out.push([at, end]);
-  return out;
-}
-
 type Drag = { kind: "top" | "bottom"; startY: number; start: number } | { kind: "cut"; from: number; to: number };
 
 export function LongShot() {
+  const { snipKeys } = useAppPrefs();
   const [url, setUrl] = useState<string | null>(null);
-  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  const [size, setSize] = useState<{ w: number; h: number; id: number } | null>(null);
   const [edit, setEdit] = useState<Edit>({ top: 0, bottom: 0, cuts: [] });
   const [history, setHistory] = useState<Edit[]>([]);
   const [cutting, setCutting] = useState(false);
   const [band, setBand] = useState<Range | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
   const [width, setWidth] = useState(600);
   const stage = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag | null>(null);
 
+  const request = useRef(0);
   const load = useCallback(async () => {
+    const token = ++request.current;
     try {
       // The full size first (positions are in its pixels), then a quick preview to show.
       const bytes = await invoke<ArrayBuffer>("long_image");
-      const head = new DataView(bytes, 0, 8);
+      if (token !== request.current) return;
+      const head = new DataView(bytes, 0, 16);
+      const length = head.getUint32(12, true);
+      const message = new TextDecoder().decode(new Uint8Array(bytes, 16, length));
       const w = head.getUint32(0, true), h = head.getUint32(4, true);
-      const blob = new Blob([bytes.slice(8)], { type: "image/png" });
-      setSize({ w, h });
+      const blob = new Blob([new Uint8Array(bytes, 16 + length)], { type: "image/png" });
+      drag.current = null;
+      setBand(null);
+      setSize({ w, h, id: head.getUint32(8, true) });
       setEdit({ top: 0, bottom: h, cuts: [] });
       setHistory([]);
-      setUrl((old) => (old && URL.revokeObjectURL(old), URL.createObjectURL(blob)));
-      setNote(null);
+      setUrl(URL.createObjectURL(blob));
+      setCutting(false);
+      scroller.current?.scrollTo(0, 0);
+      setNote(message || null);
     } catch (e) {
       // Made ahead while the page still scrolls: nothing to show yet.
-      if (!String(e).includes("没有长截图")) setNote(String(e));
+      if (token === request.current && !String(e).includes("没有长截图")) setNote(String(e));
     }
   }, []);
   useEffect(() => {
-    void load();
+    let cancelled = false;
     let off: (() => void) | undefined;
-    void import("@tauri-apps/api/event").then(async ({ listen }) => (off = await listen("long-ready", () => void load())));
-    return () => off?.();
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      const stop = await listen("long-ready", () => void load());
+      if (cancelled) return stop();
+      off = stop;
+      await load();
+    });
+    return () => {
+      cancelled = true;
+      request.current++;
+      off?.();
+    };
   }, [load]);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
 
   // Shown as wide as the window allows (never wider than the picture).
   useLayoutEffect(() => {
@@ -107,11 +107,10 @@ export function LongShot() {
     setEdit(next);
   };
   const undo = () => {
-    setHistory((h) => {
-      if (!h.length) return h;
-      setEdit(h[h.length - 1]);
-      return h.slice(0, -1);
-    });
+    if (history.length) {
+      setEdit(history[history.length - 1]);
+      setHistory(history.slice(0, -1));
+    }
   };
 
   useEffect(() => {
@@ -142,32 +141,52 @@ export function LongShot() {
         const [y0, y1] = [Math.min(d.from, d.to), Math.max(d.from, d.to)];
         if (y1 - y0 >= 4) {
           const a = Math.round(toImage(y0)), b = Math.round(toImage(y1));
-          if (b > a) commit({ ...edit, cuts: [...edit.cuts, [a, b]] });
+          if (b > a) {
+            const next = { ...edit, cuts: [...edit.cuts, [a, b] as Range] };
+            if (kept(next).length) commit(next);
+            else setNote("请至少保留一行图片");
+          }
         }
       }
     };
+    const cancel = () => {
+      drag.current = null;
+      setBand(null);
+    };
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     return () => {
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
   });
 
   const act = async (action: "copy" | "save" | "edit") => {
-    if (action === "edit") setBusy(true);
+    if (!size || busy || drag.current) return;
+    setBusy(action);
     try {
-      await invoke("long_action", { action, ranges: segs });
+      await invoke("long_action", { id: size.id, action, ranges: segs });
     } catch (e) {
       setNote(String(e));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      if (busy || drag.current) return;
       const ctrl = e.ctrlKey || e.metaKey;
-      if (ctrl && e.key.toLowerCase() === "z") (e.preventDefault(), undo());
+      // X is already the dedicated cut shortcut in this window.
+      const editKey = snipKeys[5] === 88 ? "e" : String.fromCharCode(snipKeys[5]).toLowerCase();
+      const letter = e.key === "Process" || e.isComposing ? e.code.replace(/^(Key|Digit)/, "").toLowerCase() : e.key.toLowerCase();
+      if (!ctrl && !e.altKey && !e.repeat && letter === editKey) {
+        e.preventDefault();
+        void act("edit");
+      } else if (ctrl && e.key.toLowerCase() === "z") (e.preventDefault(), undo());
       else if (ctrl && e.key.toLowerCase() === "c") void act("copy");
       else if (ctrl && e.key.toLowerCase() === "s") (e.preventDefault(), void act("save"));
       else if (e.key === "Escape" && cutting) setCutting(false);
@@ -225,7 +244,7 @@ export function LongShot() {
               <div
                 key={`${a}-${b}`}
                 className="long-seg"
-                style={{ height: (b - a) * k, backgroundImage: `url(${url})`, backgroundSize: `${width}px auto`, backgroundPosition: `0 ${-a * k}px` }}
+                style={{ height: (b - a) * k, backgroundImage: `url(${url})`, backgroundSize: `${width}px ${size.h * k}px`, backgroundPosition: `0 ${-a * k}px` }}
               />
             ))}
             {seams.map((s) => (
@@ -265,15 +284,15 @@ export function LongShot() {
           <Undo2 size={15} strokeWidth={1.9} />
         </button>
         <span className="lp-sep" />
-        <button className="lp" onClick={() => void act("edit")} data-tip="送进猫猫藏藏继续打码、标注">
+        <button className="lp" disabled={!size || !!busy} onClick={() => void act("edit")} data-tip="送进猫猫藏藏继续打码、标注">
           <Pencil size={15} strokeWidth={1.9} />
-          {busy ? "正在打开…" : "精修"}
+          {busy === "edit" ? "正在打开…" : "精修"}
         </button>
-        <button className="lp" onClick={() => void act("save")}>
+        <button className="lp" disabled={!size || !!busy} onClick={() => void act("save")}>
           <Download size={15} strokeWidth={1.9} />
           保存
         </button>
-        <button className="lp primary" onClick={() => void act("copy")}>
+        <button className="lp primary" disabled={!size || !!busy} onClick={() => void act("copy")}>
           <Copy size={15} strokeWidth={1.9} />
           复制
         </button>

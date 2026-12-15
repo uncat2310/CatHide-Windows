@@ -531,6 +531,15 @@ fn ai_image(bgra: &[u8], width: u32, height: u32) -> Result<serde_json::Value, S
     Ok(serde_json::json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png)) } }))
 }
 
+/// Shows the text so far, minus a reasoning model's <think>…</think> preamble.
+fn show_partial(so_far: &str, partial: &dyn Fn(&str)) {
+    let t = so_far.trim_start();
+    let visible = if t.starts_with("<think>") { t.find("</think>").map(|e| &t[e + "</think>".len()..]) } else { Some(t) };
+    if let Some(v) = visible.map(str::trim_start).filter(|v| !v.is_empty()) {
+        partial(v);
+    }
+}
+
 /// One request to the custom service's vision model with the picture and `prompt`; `partial`
 /// gets the answer so far (without a reasoning model's <think> preamble).
 fn ask_vision(image: serde_json::Value, prompt: &str, model: &str, thinking: bool, partial: &dyn Fn(&str)) -> Result<String, String> {
@@ -552,13 +561,7 @@ fn ask_vision(image: serde_json::Value, prompt: &str, model: &str, thinking: boo
             with[k] = v.clone();
         }
     }
-    let show = |so_far: &str| {
-        let t = so_far.trim_start();
-        let visible = if t.starts_with("<think>") { t.find("</think>").map(|e| &t[e + "</think>".len()..]) } else { Some(t) };
-        if let Some(v) = visible.map(str::trim_start).filter(|v| !v.is_empty()) {
-            partial(v);
-        }
-    };
+    let show = |text: &str| show_partial(text, partial);
     let key = load_key().filter(|k| !k.is_empty());
     let timeout = if thinking { Duration::from_secs(120) } else { Duration::from_secs(90) };
     let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)) {
@@ -840,14 +843,7 @@ fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::
             with[k] = v.clone();
         }
     }
-    // Shows the text so far, minus a reasoning model's <think>…</think> preamble.
-    let show = |so_far: &str| {
-        let t = so_far.trim_start();
-        let visible = if t.starts_with("<think>") { t.find("</think>").map(|e| &t[e + "</think>".len()..]) } else { Some(t) };
-        if let Some(v) = visible.map(str::trim_start).filter(|v| !v.is_empty()) {
-            partial(v);
-        }
-    };
+    let show = |text: &str| show_partial(text, partial);
     let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)) {
         // A service that doesn't know the thinking switch: once more without it.
         Err(Failure::Status(400, _)) if thinking.is_some() => request("POST", &url, Some(&body), key.as_deref(), timeout, Some(&show)),
@@ -1144,6 +1140,15 @@ pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect,
 
 #[cfg(test)]
 mod endpoint_tests {
+    #[test]
+    fn stream_suppresses_reasoning() {
+        let visible = std::cell::RefCell::new(Vec::new());
+        for chunk in [" ", "<think>partial", "<think>hidden</think>", " <think>hidden</think> text", " plain"] {
+            super::show_partial(chunk, &|s| visible.borrow_mut().push(s.to_owned()));
+        }
+        assert_eq!(*visible.borrow(), ["text", "plain"]);
+    }
+
     use super::endpoint;
 
     #[test]

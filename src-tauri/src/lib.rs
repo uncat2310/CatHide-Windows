@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -15,6 +16,8 @@ mod glass;
 mod inplace;
 #[cfg(windows)]
 mod long;
+#[cfg(windows)]
+mod stitch;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
@@ -144,7 +147,7 @@ fn header_u32(request: &Request<'_>, name: &str) -> Result<u32, String> {
 fn rgba_of<'a>(request: &'a Request<'_>) -> Result<(&'a Vec<u8>, u32, u32), String> {
     let (w, h) = (header_u32(request, "x-width")?, header_u32(request, "x-height")?);
     let InvokeBody::Raw(rgba) = request.body() else { return Err("图片数据格式不对".into()) };
-    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+    if w == 0 || h == 0 || (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
         return Err("图片尺寸和数据不符".into());
     }
     Ok((rgba, w, h))
@@ -293,10 +296,12 @@ fn write_pdf(request: Request) -> Result<(), String> {
     let mut at = 4 + meta_len;
     let mut out = Vec::with_capacity(pages.len());
     for p in &pages {
-        let jpeg = bytes.get(at..at + p.len).ok_or_else(bad)?;
-        at += p.len;
+        let end = at.checked_add(p.len).ok_or_else(bad)?;
+        let jpeg = bytes.get(at..end).ok_or_else(bad)?;
+        at = end;
         out.push(pdf::OutPage { jpeg, px_w: p.w, px_h: p.h, pt_w: p.pt_w, pt_h: p.pt_h });
     }
+    if out.is_empty() || at != bytes.len() { return Err(bad()); }
     std::fs::write(&path, pdf::write_image_pdf(&out)).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
 }
 
@@ -579,9 +584,7 @@ fn tray_menu(app: &AppHandle) {
     std::thread::spawn(move || {
         let picked = unsafe {
             let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let mut at = windows::Win32::Foundation::POINT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at);
-            menu::pick(None, at, entries)
+            menu::pick(None, cursor_position(), entries)
         };
         OPEN_NOW.store(false, std::sync::atomic::Ordering::Relaxed);
         let Some(id) = picked else { return };
@@ -742,6 +745,13 @@ fn translate_config() -> Result<TranslateState, String> {
     Err("这个平台暂不支持翻译".into())
 }
 
+#[cfg(windows)]
+fn store_translation(app: &AppHandle, c: translate::Config) -> TranslateState {
+    save_data(translate_file(app), &serde_json::to_vec(&c).unwrap_or_default());
+    translate::set_config(c);
+    translate_state()
+}
+
 /// Saves the service settings; `key`: None keeps the saved key, "" deletes it.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -754,9 +764,7 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
         if let Some(key) = key {
             translate::save_key(key.trim())?;
         }
-        save_data(translate_file(&app), &serde_json::to_vec(&c).unwrap_or_default());
-        translate::set_config(c);
-        Ok(translate_state())
+        Ok(store_translation(&app, c))
     }
     #[cfg(not(windows))]
     {
@@ -771,9 +779,7 @@ fn set_ai_ocr(app: AppHandle, on: bool) -> Result<TranslateState, String> {
     #[cfg(windows)]
     {
         let c = translate::Config { ai_ocr: on, ..translate::config() };
-        save_data(translate_file(&app), &serde_json::to_vec(&c).unwrap_or_default());
-        translate::set_config(c);
-        Ok(translate_state())
+        Ok(store_translation(&app, c))
     }
     #[cfg(not(windows))]
     {
@@ -922,22 +928,33 @@ fn auto_check(app: &AppHandle) {
     });
 }
 
-/// The last screenshot sent to the editor (PNG), until the page takes it.
-static CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
-/// Its quick marks (pen, arrow, mosaic in image pixels), JSON, taken with the picture.
-static CAPTURE_MARKS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// FIFO packets keep each screenshot and its editable redactions together, even on cold start.
+static CAPTURES: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
-/// The waiting screenshot as PNG bytes; empty when there is none.
-#[tauri::command]
-fn take_capture() -> Response {
-    Response::new(CAPTURE.lock().unwrap().take().unwrap_or_default())
+#[cfg(windows)]
+fn capture_packet(mut png: Vec<u8>, marks: &[snip::PixelMark]) -> Result<Vec<u8>, String> {
+    // Append the JSON and its little-endian length so the PNG need not be shifted.
+    let offset = png.len();
+    serde_json::to_writer(&mut png, marks).map_err(|e| e.to_string())?;
+    let len = u32::try_from(png.len() - offset).map_err(|_| "标注数据过大")?;
+    png.extend_from_slice(&len.to_le_bytes());
+    Ok(png)
 }
 
-/// The marks drawn on the waiting screenshot, as JSON ("[]" when none).
+#[cfg(windows)]
+fn send_capture(app: &AppHandle, png: Vec<u8>, marks: &[snip::PixelMark]) -> Result<(), String> {
+    let packet = capture_packet(png, marks)?;
+    CAPTURES.lock().unwrap().push_back(packet);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.emit("capture-ready", ());
+    }
+    open_main(app);
+    Ok(())
+}
+
 #[tauri::command]
-fn take_capture_marks() -> String {
-    let marks = std::mem::take(&mut *CAPTURE_MARKS.lock().unwrap());
-    if marks.is_empty() { "[]".into() } else { marks }
+fn take_capture() -> Response {
+    Response::new(CAPTURES.lock().unwrap().pop_front().unwrap_or_default())
 }
 
 /// Decodes the first RGB(A) layer of an OpenEXR file into an sRGB PNG, the way image editors
@@ -999,17 +1016,12 @@ fn shot_dir_file(app: &AppHandle) -> Option<PathBuf> {
 fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous: windows::Win32::Foundation::HWND) {
     match action {
         snip::Action::Edit => {
-            let Ok(png) = encode_png(shot.width, shot.height, &shot.rgba) else { return };
-            *CAPTURE_MARKS.lock().unwrap() = serde_json::to_string(&shot.marks).unwrap_or_default();
-            drop(shot);
-            *CAPTURE.lock().unwrap() = Some(png);
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.emit("capture-ready", ());
-            }
-            open_main(app);
+            let result = encode_png(shot.width, shot.height, &shot.rgba)
+                .and_then(|png| send_capture(app, png, &shot.marks));
+            report_shot_error(app, "打开截图失败", result);
         }
         snip::Action::Copy => {
-            let _ = clipboard_image(shot.width, shot.height, &shot.rgba);
+            report_shot_error(app, "复制截图失败", clipboard_image(shot.width, shot.height, &shot.rgba));
             snip::give_back_focus(previous);
         }
         snip::Action::Save => {
@@ -1019,13 +1031,14 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
         snip::Action::Text => ocr_popup(app, shot),
         snip::Action::Pin => {
             let save_app = app.clone();
+            let copy_app = app.clone();
             pin::show(
                 shot.rgba,
                 shot.width,
                 shot.height,
                 shot.origin,
-                std::sync::Arc::new(|rgba: &[u8], w: u32, h: u32| drop(clipboard_image(w, h, rgba))),
-                std::sync::Arc::new(move |rgba: &[u8], w: u32, h: u32| save_shot(&save_app, rgba, w, h)),
+                Arc::new(move |rgba, w, h| report_shot_error(&copy_app, "复制贴图失败", clipboard_image(w, h, rgba))),
+                Arc::new(move |rgba, w, h| save_shot(&save_app, rgba, w, h)),
             );
         }
         snip::Action::Long => {
@@ -1036,7 +1049,10 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             // hidden, so it is ready when the scrolling ends.
             let early = app.clone();
             std::thread::spawn(move || drop(long_window(&early)));
-            long::capture(area, move |rgba, w, h| show_long(&app, rgba, w, h));
+            long::capture(area, move |result| match result {
+                Ok((rgba, w, h, note)) => show_long(&app, rgba, w, h, note),
+                Err(e) => report_shot_error(&app, "长截图失败", Err(e.into())),
+            });
         }
         snip::Action::Record => {
             let area = windows::Win32::Foundation::RECT { left: shot.origin.0, top: shot.origin.1, right: shot.origin.0 + shot.width as i32, bottom: shot.origin.1 + shot.height as i32 };
@@ -1101,7 +1117,7 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
 
 /// Test instances only (CATHIDE_TEST_NO_KEY): records one of our windows (the main one, or the one
 /// labelled `window`; never the screen) for `seconds` at `quality`, with the system sound when
-/// `sound`, into .tools\shots\r2, and says how it went: seconds, bytes, picture size and the CPU
+/// `sound`, into the temporary folder, and says how it went: seconds, bytes, picture size and the CPU
 /// time the process used meanwhile.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -1112,7 +1128,7 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
         let label = window.unwrap_or_else(|| "main".into());
         let hwnd = app.get_webview_window(&label).and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).ok_or("没有这个窗口")?;
         return on_own_thread(move || {
-            let path = PathBuf::from(format!("E:/Projects/CatHide-Windows/.tools/shots/r2/rec-test-{quality}.mp4"));
+            let path = std::env::temp_dir().join(format!("cathide-test-{}-{quality}.mp4", std::process::id()));
             let cpu = || unsafe {
                 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
                 let (mut a, mut b, mut k, mut u) = Default::default();
@@ -1217,21 +1233,48 @@ fn browser_args(app: &AppHandle) -> Option<String> {
     app.config().app.windows.iter().find(|w| w.label == "main").and_then(|w| w.additional_browser_args.clone())
 }
 
-/// The last 长截图: RGBA, width, height, a quick preview PNG for its window (at most 1600 px
-/// wide), and the full-size PNG once it is ready (encoded in the background, for 精修).
+/// Keep one full-resolution source. The preview is also the original PNG when k == 1.
 struct LongShot {
-    rgba: Vec<u8>,
+    id: u32,
+    rgba: Arc<Vec<u8>>,
     w: u32,
     h: u32,
     preview: Vec<u8>,
-    full: Option<Vec<u8>>,
+    full_preview: bool,
+    note: &'static str,
 }
 
-static LONG: std::sync::Mutex<Option<LongShot>> = std::sync::Mutex::new(None);
+static LONG: std::sync::Mutex<Option<Arc<LongShot>>> = std::sync::Mutex::new(None);
+
+impl LongShot {
+    fn kept_rows(&self, ranges: &[(u32, u32)]) -> Result<(Arc<Vec<u8>>, u32), String> {
+        if ranges == [(0, self.h)] {
+            return Ok((self.rgba.clone(), self.h));
+        }
+        let mut end = 0;
+        let mut rows = 0;
+        for &(a, b) in ranges {
+            if a < end || a >= b || b > self.h { return Err("长截图裁剪范围无效".into()); }
+            rows += b - a;
+            end = b;
+        }
+        if rows == 0 { return Err("什么都没留下".into()); }
+        let row = self.w as usize * 4;
+        let mut out = Vec::new();
+        out.try_reserve_exact(rows as usize * row).map_err(|_| "裁剪长截图时可用内存不足")?;
+        for &(a, b) in ranges {
+            out.extend_from_slice(&self.rgba[a as usize * row..b as usize * row]);
+        }
+        Ok((Arc::new(out), rows))
+    }
+}
 
 /// The 长截图 window: made (hidden) while the page is still scrolling, so it shows at once.
 #[cfg(windows)]
 fn long_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    // Prewarming and completion may otherwise try to create the same window concurrently.
+    static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _creating = CREATING.lock().unwrap();
     if let Some(win) = app.get_webview_window("long") {
         return Some(win);
     }
@@ -1264,19 +1307,23 @@ fn long_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     Some(win)
 }
 
-/// Averages `k`×`k` blocks: a smaller copy for the preview.
-fn shrink(rgba: &[u8], w: u32, h: u32, k: u32) -> (Vec<u8>, u32, u32) {
-    if k <= 1 {
-        return (rgba.to_vec(), w, h);
-    }
-    let (ow, oh) = (w / k, h / k);
+/// Bound each axis independently: a very tall image still needs full horizontal detail.
+fn preview_steps(w: u32, h: u32) -> (u32, u32) {
+    (w.div_ceil(1600).max(1), h.div_ceil(12000).max(1))
+}
+fn shrink(rgba: &[u8], w: u32, h: u32, (kx, ky): (u32, u32)) -> (Vec<u8>, u32, u32) {
+    debug_assert!(kx > 1 || ky > 1);
+    let (ow, oh) = (w.div_ceil(kx), h.div_ceil(ky));
     let mut out = vec![0u8; (ow * oh * 4) as usize];
     for oy in 0..oh {
         for ox in 0..ow {
             let mut sum = [0u32; 4];
-            for y in oy * k..oy * k + k {
+            let x_end = ((ox + 1) * kx).min(w);
+            let y_end = ((oy + 1) * ky).min(h);
+            let count = (x_end - ox * kx) * (y_end - oy * ky);
+            for y in oy * ky..y_end {
                 let row = (y * w * 4) as usize;
-                for x in ox * k..ox * k + k {
+                for x in ox * kx..x_end {
                     let i = row + (x * 4) as usize;
                     for c in 0..4 {
                         sum[c] += rgba[i + c] as u32;
@@ -1285,48 +1332,51 @@ fn shrink(rgba: &[u8], w: u32, h: u32, k: u32) -> (Vec<u8>, u32, u32) {
             }
             let o = ((oy * ow + ox) * 4) as usize;
             for c in 0..4 {
-                out[o + c] = (sum[c] / (k * k)) as u8;
+                out[o + c] = (sum[c] / count) as u8;
             }
         }
     }
     (out, ow, oh)
 }
 
-/// Shows a new 长截图: a quick preview right away; the full-size PNG follows in the background.
+/// Only encode a second, full-size PNG if the user actually requests it.
 #[cfg(windows)]
-fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32) {
-    let k = w.div_ceil(1600).max(1);
-    let (small, sw, sh) = shrink(&rgba, w, h, k);
-    let preview = encode_png(sw, sh, &small).unwrap_or_default();
-    drop(small);
-    *LONG.lock().unwrap() = Some(LongShot { rgba, w, h, preview, full: None });
+fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32, note: &'static str) {
+    static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let steps = preview_steps(w, h);
+    let full_preview = steps == (1, 1);
+    let preview = if full_preview {
+        encode_png(w, h, &rgba)
+    } else {
+        let (small, sw, sh) = shrink(&rgba, w, h, steps);
+        encode_png(sw, sh, &small)
+    };
+    let preview = match preview {
+        Ok(png) => png,
+        Err(e) => return report_shot_error(app, "生成长截图失败", Err(e)),
+    };
     if let Some(win) = long_window(app) {
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *LONG.lock().unwrap() = Some(Arc::new(LongShot { id, rgba: Arc::new(rgba), w, h, preview, note, full_preview }));
         let _ = win.emit_to("long", "long-ready", ());
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    } else {
+        report_shot_error(app, "打开长截图失败", Err("无法创建长截图窗口".into()));
     }
-    std::thread::spawn(|| {
-        let (rgba, w, h) = {
-            let guard = LONG.lock().unwrap();
-            let Some(l) = guard.as_ref() else { return };
-            (l.rgba.clone(), l.w, l.h)
-        };
-        let full = encode_png(w, h, &rgba).ok();
-        if let Some(l) = LONG.lock().unwrap().as_mut().filter(|l| l.w == w && l.h == h) {
-            l.full = full;
-        }
-    });
 }
 
-/// The 长截图's size and its preview PNG (x-width / x-height: the full size).
+/// Little-endian width, height, snapshot ID, UTF-8 note length, then the note and preview PNG.
 #[tauri::command]
 fn long_image() -> Result<Response, String> {
-    let guard = LONG.lock().unwrap();
-    let l = guard.as_ref().ok_or("没有长截图")?;
-    let mut body = Vec::with_capacity(8 + l.preview.len());
+    let l = LONG.lock().unwrap().clone().ok_or("没有长截图")?;
+    let mut body = Vec::with_capacity(16 + l.note.len() + l.preview.len());
     body.extend_from_slice(&l.w.to_le_bytes());
     body.extend_from_slice(&l.h.to_le_bytes());
+    body.extend_from_slice(&l.id.to_le_bytes());
+    body.extend_from_slice(&(l.note.len() as u32).to_le_bytes());
+    body.extend_from_slice(l.note.as_bytes());
     body.extend_from_slice(&l.preview);
     Ok(Response::new(body))
 }
@@ -1340,7 +1390,7 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let rgba = rgba.clone();
-        std::thread::spawn(move || show_long(&app, rgba, w, h));
+        std::thread::spawn(move || show_long(&app, rgba, w, h, ""));
     }
     #[cfg(not(windows))]
     let _ = (app, rgba, w, h);
@@ -1348,52 +1398,37 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn long_action(app: AppHandle, window: tauri::WebviewWindow, action: String, ranges: Vec<(u32, u32)>) -> Result<(), String> {
-    // The rows kept (trimmed at the ends, stretches cut out of the middle), joined in order.
-    let (rgba, w, h, whole) = {
-        let guard = LONG.lock().unwrap();
-        let l = guard.as_ref().ok_or("没有长截图")?;
-        let (rgba, w, h) = (&l.rgba, &l.w, &l.h);
-        let ranges: Vec<(u32, u32)> = ranges.into_iter().map(|(a, b)| (a.min(*h), b.min(*h))).filter(|(a, b)| b > a).collect();
-        if ranges.is_empty() {
-            return Err("什么都没留下".into());
-        }
-        // Nothing changed: the full PNG, if it is ready, does for 精修.
-        let whole = (ranges.len() == 1 && ranges[0] == (0, *h)).then(|| l.full.clone()).flatten();
-        let row = (*w * 4) as usize;
-        let mut out = Vec::with_capacity(ranges.iter().map(|(a, b)| (b - a) as usize * row).sum());
-        for (a, b) in &ranges {
-            out.extend_from_slice(&rgba[*a as usize * row..*b as usize * row]);
-        }
-        let rows = ranges.iter().map(|(a, b)| b - a).sum::<u32>();
-        (out, *w, rows, whole)
-    };
+async fn long_action(app: AppHandle, window: tauri::WebviewWindow, id: u32, action: String, ranges: Vec<(u32, u32)>) -> Result<(), String> {
+    let shot = LONG.lock().unwrap().clone().filter(|l| l.id == id).ok_or("长截图已更新，请重试")?;
+    let (rgba, h) = shot.kept_rows(&ranges)?;
+    let w = shot.w;
     #[cfg(windows)]
     match action.as_str() {
-        "copy" => {
-            clipboard_image(w, h, &rgba)?;
-            let _ = window.close();
-        }
+        "copy" => clipboard_image(w, h, &rgba)?,
         "save" => {
-            std::thread::spawn(move || save_shot(&app, &rgba, w, h));
+            tauri::async_runtime::spawn_blocking(move || save_shot(&app, &rgba, w, h)).await.map_err(|e| e.to_string())?;
+            return Ok(());
         }
-        _ => {
-            let png = match whole {
-                Some(png) => png,
-                None => encode_png(w, h, &rgba)?,
-            };
-            *CAPTURE_MARKS.lock().unwrap() = "[]".into();
-            *CAPTURE.lock().unwrap() = Some(png);
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.emit("capture-ready", ());
-            }
-            open_main(&app);
-            let _ = window.close();
+        "edit" => {
+            let png = if h == shot.h && shot.full_preview { shot.preview.clone() } else { encode_png(w, h, &rgba)? };
+            send_capture(&app, png, &[])?;
         }
+        _ => return Err("不支持的长截图操作".into()),
     }
     #[cfg(not(windows))]
-    let _ = (app, window, action, rgba, w, h, whole);
+    let _ = (app, action, rgba, w, h);
+    if LONG.lock().unwrap().as_ref().is_some_and(|l| l.id == id) {
+        let _ = window.close();
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn report_shot_error(app: &AppHandle, title: &str, result: Result<(), String>) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    if let Err(e) = result {
+        app.dialog().message(e).title(title).kind(MessageDialogKind::Error).show(|_| {});
+    }
 }
 
 /// 保存 (and the pin's 另存为): a PNG where the user picks, starting in the folder used last.
@@ -1406,12 +1441,15 @@ fn save_shot(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
         dialog = dialog.set_directory(dir);
     }
     if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
-        if let Some(dir) = path.parent() {
-            save_data(shot_dir_file(app), dir.to_string_lossy().as_bytes());
+        let result = encode_png(width, height, rgba).and_then(|png| {
+            std::fs::write(&path, png).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+        });
+        if result.is_ok() {
+            if let Some(dir) = path.parent() {
+                save_data(shot_dir_file(app), dir.to_string_lossy().as_bytes());
+            }
         }
-        if let Ok(png) = encode_png(width, height, rgba) {
-            let _ = std::fs::write(path, png);
-        }
+        report_shot_error(app, "保存截图失败", result);
     }
 }
 
@@ -1472,6 +1510,12 @@ fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
 fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     const CF_DIB: u32 = 8;
     let png = encode_png(width, height, rgba)?;
+    let dib = clipboard_dib(width, height, rgba);
+    set_clipboard(vec![(Clip::Named("PNG"), png), (Clip::Id(CF_DIB), dib)])
+}
+
+#[cfg(windows)]
+fn clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let mut dib = Vec::with_capacity(40 + w * h * 4);
     for v in [40u32, width, height] {
@@ -1486,7 +1530,7 @@ fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
             dib.extend([px[2], px[1], px[0], 255]);
         }
     }
-    set_clipboard(vec![(Clip::Named("PNG"), png), (Clip::Id(CF_DIB), dib)])
+    dib
 }
 
 #[cfg(windows)]
@@ -1499,35 +1543,53 @@ enum Clip {
 #[cfg(windows)]
 fn set_clipboard(items: Vec<(Clip, Vec<u8>)>) -> Result<(), String> {
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    unsafe fn global(bytes: &[u8]) -> Result<HANDLE, String> {
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?;
-        let p = GlobalLock(h) as *mut u8;
-        if p.is_null() {
-            return Err("剪贴板内存不足".into());
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+    struct Block(HGLOBAL);
+    impl Drop for Block {
+        fn drop(&mut self) {
+            unsafe { let _ = GlobalFree(Some(self.0)); }
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        let _ = GlobalUnlock(h);
-        Ok(HANDLE(h.0))
     }
     unsafe {
-        OpenClipboard(None).map_err(|_| "剪贴板正被其他程序占用，请稍后再试".to_string())?;
+        // Prepare the data before emptying the clipboard or blocking other applications.
+        let mut prepared = Vec::with_capacity(items.len());
+        for (format, bytes) in items {
+            let id = match format {
+                Clip::Id(id) => id,
+                Clip::Named(name) => RegisterClipboardFormatW(&HSTRING::from(name)),
+            };
+            if id == 0 { return Err("无法注册剪贴板格式".into()); }
+            let block = Block(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?);
+            let p = GlobalLock(block.0) as *mut u8;
+            if p.is_null() { return Err("剪贴板内存不足".into()); }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(block.0);
+            prepared.push((id, block));
+        }
+        // The selection window has closed. Use a thread-local owner for EmptyClipboard.
+        let owner = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WINDOW_STYLE(0),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).map_err(|e| e.to_string())?;
         let result = (|| {
-            EmptyClipboard().map_err(|e| e.to_string())?;
-            for (format, bytes) in &items {
-                let id = match format {
-                    Clip::Id(id) => *id,
-                    Clip::Named(name) => RegisterClipboardFormatW(&HSTRING::from(*name)),
-                };
-                if id != 0 {
-                    SetClipboardData(id, Some(global(bytes)?)).map_err(|e| e.to_string())?;
-                }
+            for attempt in 0..6 {
+                if OpenClipboard(Some(owner)).is_ok() { break; }
+                if attempt == 5 { return Err("剪贴板正被其他程序占用，请稍后再试".into()); }
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
-            Ok(())
+            let result = (|| {
+                EmptyClipboard().map_err(|e| e.to_string())?;
+                for (id, block) in prepared {
+                    SetClipboardData(id, Some(HANDLE(block.0.0))).map_err(|e| e.to_string())?;
+                    std::mem::forget(block); // Ownership passed to Windows.
+                }
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            result
         })();
-        let _ = CloseClipboard();
+        let _ = DestroyWindow(owner);
         result
     }
 }
@@ -1923,28 +1985,43 @@ fn snip_hotkey(app: AppHandle) -> Option<HotkeyState> {
     }
 }
 
-/// Sets the hotkey. `save` false only pauses it (while the settings record a new one) or
-/// restores the saved one (`vk` = None).
-#[tauri::command]
-fn set_snip_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, save: bool) -> Option<HotkeyState> {
+fn change_shortcut(app: AppHandle, mods: u32, vk: Option<u32>, label: String, save: bool, selection: bool) -> Option<HotkeyState> {
     #[cfg(windows)]
     {
         let key = match vk {
             Some(vk) => Hotkey { mods, vk, label },
+            None if selection => Hotkey::load_selection(&app),
             None => Hotkey::load(&app),
         };
-        let ok = snip::set_hotkey(key.mods, key.vk);
+        let ok = if selection {
+            snip::set_selection_hotkey(key.mods, key.vk)
+        } else {
+            snip::set_hotkey(key.mods, key.vk)
+        };
         if save {
-            key.save(&app);
+            if selection {
+                key.save_selection(&app);
+            } else {
+                key.save(&app);
+            }
         }
-        show_hotkey(&app, &key, ok);
-        return Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || ok, label: key.label });
+        if !selection {
+            show_hotkey(&app, &key, ok);
+        }
+        Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || ok, label: key.label })
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(windows))]
     {
-        let _ = (app, mods, vk, label, save);
+        let _ = (app, mods, vk, label, save, selection);
         None
     }
+}
+
+/// Sets the hotkey. `save` false only pauses it (while the settings record a new one) or
+/// restores the saved one (`vk` = None).
+#[tauri::command]
+fn set_snip_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, save: bool) -> Option<HotkeyState> {
+    change_shortcut(app, mods, vk, label, save, false)
 }
 
 /// The 划词翻译 hotkey, as `snip_hotkey`.
@@ -1965,23 +2042,7 @@ fn select_hotkey(app: AppHandle) -> Option<HotkeyState> {
 /// Sets the 划词翻译 hotkey, as `set_snip_hotkey`.
 #[tauri::command]
 fn set_select_hotkey(app: AppHandle, mods: u32, vk: Option<u32>, label: String, save: bool) -> Option<HotkeyState> {
-    #[cfg(windows)]
-    {
-        let key = match vk {
-            Some(vk) => Hotkey { mods, vk, label },
-            None => Hotkey::load_selection(&app),
-        };
-        let ok = snip::set_selection_hotkey(key.mods, key.vk);
-        if save {
-            key.save_selection(&app);
-        }
-        return Some(HotkeyState { enabled: key.vk != 0, ok: key.vk == 0 || ok, label: key.label });
-    }
-    #[allow(unreachable_code)]
-    {
-        let _ = (app, mods, vk, label, save);
-        None
-    }
+    change_shortcut(app, mods, vk, label, save, true)
 }
 
 // ---- 划词翻译: the popup beside the mouse ----
@@ -2025,15 +2086,21 @@ fn ocr_popup(app: &AppHandle, shot: snip::Shot) {
     });
 }
 
-/// Shows the popup with `show` (beside the pointer when `place_it`).
 #[cfg(windows)]
-fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
+fn cursor_position() -> windows::Win32::Foundation::POINT {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut at = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut at);
     }
+    at
+}
+
+/// Shows the popup with `show` (beside the pointer when `place_it`).
+#[cfg(windows)]
+fn show_popup(app: &AppHandle, show: PopupShow, place_it: bool) {
+    let at = cursor_position();
     *POPUP_TEXT.lock().unwrap() = Some(show.clone());
     POPUP_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let w = match app.get_webview_window("popup") {
@@ -2091,19 +2158,15 @@ fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut at = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut at);
-        }
+        let at = cursor_position();
+        let copy_app = app.clone();
         pin::show(
             rgba.clone(),
             w,
             h,
             (at.x - (w as i32).min(600) / 2, at.y - (h as i32).min(400) / 2),
-            std::sync::Arc::new(|rgba: &[u8], w: u32, h: u32| drop(clipboard_image(w, h, rgba))),
-            std::sync::Arc::new(move |rgba: &[u8], w: u32, h: u32| save_shot(&app, rgba, w, h)),
+            Arc::new(move |rgba, w, h| report_shot_error(&copy_app, "复制贴图失败", clipboard_image(w, h, rgba))),
+            Arc::new(move |rgba, w, h| save_shot(&app, rgba, w, h)),
         );
         Ok(())
     }
@@ -2414,6 +2477,7 @@ async fn translate_text(window: tauri::WebviewWindow, text: String, job: u32, ta
 #[cfg(windows)]
 fn clean_webview_folder() {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    if test_only().is_ok() { return; }
     let dir = PathBuf::from(local).join("com.local.cathide").join("EBWebView");
     for sub in ["Subresource Filter", "Speech Recognition", "component_crx_cache", "BrowserMetrics", "Crashpad\\reports"] {
         let _ = std::fs::remove_dir_all(dir.join(sub));
@@ -2456,7 +2520,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, take_capture_marks, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, enhanced_ocr_status, enhanced_ocr_install, enhanced_ocr_remove, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -2468,7 +2532,8 @@ pub fn run() {
             build_tray(app)?;
             #[cfg(windows)]
             {
-                let key = Hotkey::load(app.handle());
+                let mut key = Hotkey::load(app.handle());
+                if test_only().is_ok() { key.vk = 0; }
                 let handle = app.handle().clone();
                 let ok = snip::start(key.mods, key.vk, move |action, shot, previous| handle_shot(&handle, action, shot, previous));
                 show_hotkey(app.handle(), &key, ok);
@@ -2479,8 +2544,8 @@ pub fn run() {
                 let handle = app.handle().clone();
                 snip::on_selection_hotkey(move || selection_popup(&handle));
                 let sel = Hotkey::load_selection(app.handle());
-                snip::set_selection_hotkey(sel.mods, sel.vk);
-                if Prefs::load(app.handle()).admin_ready() {
+                snip::set_selection_hotkey(sel.mods, if test_only().is_ok() { 0 } else { sel.vk });
+                if test_only().is_err() && Prefs::load(app.handle()).admin_ready() {
                     // It takes the hotkeys over when it is up.
                     std::thread::spawn(elevate::launch);
                 }
@@ -2494,7 +2559,7 @@ pub fn run() {
                 translate::set_addon_dir(addon_dir(app.handle()));
             }
             #[cfg(windows)]
-            if autostart::enabled() {
+            if test_only().is_err() && autostart::enabled() {
                 // Keep the entry pointing at this exe, wherever it has been moved.
                 let _ = autostart::set(true);
             }
@@ -2534,4 +2599,55 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(all(test, windows))]
+mod screenshot_tests {
+    use super::*;
+
+    #[test]
+    fn preview_includes_partial_edge_blocks() {
+        let mut rgba = [0; 36];
+        rgba[32..].copy_from_slice(&[1, 33, 250, 255]);
+        assert_eq!(preview_steps(97, 100000), (1, 9));
+        assert_eq!(preview_steps(3840, 1080), (3, 1));
+        let (preview, w, h) = shrink(&rgba, 3, 3, (2, 2));
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&preview[12..], &rgba[32..]);
+    }
+
+    #[test]
+    fn clipboard_bitmap_is_bottom_up_bgra() {
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        let dib = clipboard_dib(2, 2, &rgba);
+        assert_eq!(&dib[..16], &[40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32, 0]);
+        assert_eq!(&dib[40..], &[9, 8, 7, 255, 12, 11, 10, 255, 3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn editor_packet_keeps_png_and_redaction_together() {
+        let png = encode_png(1, 1, &[20, 30, 40, 255]).unwrap();
+        let mark = snip::PixelMark { kind: "blur", points: vec![[1.0, 2.0]], width: 15.0 };
+        let packet = capture_packet(png.clone(), &[mark]).unwrap();
+        let end = packet.len() - 4;
+        let start = end - u32::from_le_bytes(packet[end..].try_into().unwrap()) as usize;
+        assert_eq!(packet[..start], png);
+        let marks: serde_json::Value = serde_json::from_slice(&packet[start..end]).unwrap();
+        assert_eq!(marks[0]["kind"], "blur");
+        assert_eq!(marks[0]["points"][0][1], 2.0);
+    }
+
+    #[test]
+    fn long_shot_keeps_exact_rows_and_shares_the_uncut_source() {
+        let shot = LongShot { id: 1, rgba: Arc::new((0..60).collect()), w: 3, h: 5, preview: vec![], full_preview: false, note: "" };
+        let (all, h) = shot.kept_rows(&[(0, 5)]).unwrap();
+        assert_eq!(h, 5);
+        assert!(Arc::ptr_eq(&shot.rgba, &all));
+        let (cut, h) = shot.kept_rows(&[(1, 2), (3, 5)]).unwrap();
+        assert_eq!(h, 3);
+        assert_eq!(*cut, [all[12..24].to_vec(), all[36..60].to_vec()].concat());
+        for invalid in [vec![], vec![(0, 6)], vec![(1, 1)], vec![(0, 3), (2, 5)]] {
+            assert!(shot.kept_rows(&invalid).is_err());
+        }
+    }
 }

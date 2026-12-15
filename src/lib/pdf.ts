@@ -47,7 +47,8 @@ export function pagePixels(p: { w: number; h: number }, maxTexture: number): [nu
 /** One page as a bitmap of exactly w × h (sent across as PNG). */
 export async function renderPage(pdf: number, index: number, w: number, h: number): Promise<ImageBitmap> {
   const bytes = await invoke<ArrayBuffer>("pdf_render", { id: pdf, index, width: w, height: h });
-  return createImageBitmap(new Blob([bytes]));
+  // Windows may round the page by a pixel. Match the texture and stroke coordinate system.
+  return createImageBitmap(new Blob([bytes]), { resizeWidth: w, resizeHeight: h, resizeQuality: "high" });
 }
 
 export function closePdf(pdf: number) {

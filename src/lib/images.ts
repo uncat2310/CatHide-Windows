@@ -3,13 +3,15 @@ import type { GlassRenderer } from "../engine/renderer";
 import { inTauri } from "./platform";
 import { FULL_CROP, isFullCrop, type CropRect, type Rotation } from "./crop";
 import type { Stroke } from "./strokes";
-import { openPdf, pagePixels, PdfPasswordError, renderPage, type DocRef } from "./pdf";
+import { closePdf, openPdf, pagePixels, PdfPasswordError, renderPage, type DocRef } from "./pdf";
 
 export interface ImageItem {
   id: string;
   /** File name without extension; editable from the title capsule. */
   name: string;
   ext: string;
+  /** Original PNG supplied by the native screenshot tool, never an arbitrary file. */
+  capture?: boolean;
   /** Absolute path when opened from disk through Tauri. */
   path?: string;
   /** Original pixel size (the texture may be downscaled to fit the GPU). */
@@ -57,7 +59,10 @@ let docSeq = 0;
 /** Every page of a PDF as list items. Pages stay unrendered (tex null) until they are shown. */
 export async function loadPdf(renderer: GlassRenderer, path: string, password?: string): Promise<ImageItem[]> {
   const pdf = await openPdf(path, password);
-  if (!pdf.pages.length) throw new Error("PDF 没有页面");
+  if (!pdf.pages.length) {
+    closePdf(pdf.id);
+    throw new Error("PDF 没有页面");
+  }
   const docId = `doc-${++docSeq}`;
   const { name, ext } = splitName(baseName(path));
   const items = pdf.pages.map((pg, page): ImageItem => {
@@ -83,7 +88,12 @@ export async function loadPdf(renderer: GlassRenderer, path: string, password?: 
       doc: { id: docId, pdf: pdf.id, page, ptPerPx: ((pg.w * 72) / 96) / w },
     };
   });
-  items[0].thumb = await pageThumb(items[0]);
+  try {
+    items[0].thumb = await pageThumb(items[0]);
+  } catch (err) {
+    closePdf(pdf.id);
+    throw err;
+  }
   return items;
 }
 
@@ -138,8 +148,8 @@ async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, pat
     height,
     tex: null,
     source: blob,
-    texWidth: s === 1 ? width : Math.round(width * s),
-    texHeight: s === 1 ? height : Math.round(height * s),
+    texWidth: s === 1 ? width : Math.max(1, Math.round(width * s)),
+    texHeight: s === 1 ? height : Math.max(1, Math.round(height * s)),
     thumb,
     strokes: [],
     redo: [],
@@ -208,11 +218,15 @@ export async function loadClipboard(renderer: GlassRenderer): Promise<ImageItem 
     try {
       const { readImage } = await import("@tauri-apps/plugin-clipboard-manager");
       const img = await readImage();
-      const { width, height } = await img.size();
-      const rgba = await img.rgba();
-      const c = new OffscreenCanvas(width, height);
-      c.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
-      return await toItem(renderer, await c.convertToBlob({ type: "image/png" }), stampedName("粘贴的图片"));
+      try {
+        const { width, height } = await img.size();
+        const rgba = await img.rgba();
+        const c = new OffscreenCanvas(width, height);
+        c.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+        return await toItem(renderer, await c.convertToBlob({ type: "image/png" }), stampedName("粘贴的图片"));
+      } finally {
+        await img.close();
+      }
     } catch {
       return null;
     }
@@ -245,7 +259,7 @@ export function fitScale(width: number, height: number, max: number) {
 function shrinkToFit(bmp: ImageBitmap, max: number): ImageBitmap | OffscreenCanvas {
   const s = fitScale(bmp.width, bmp.height, max);
   if (s === 1) return bmp;
-  const c = new OffscreenCanvas(Math.round(bmp.width * s), Math.round(bmp.height * s));
+  const c = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * s)), Math.max(1, Math.round(bmp.height * s)));
   c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
   bmp.close();
   return c;
