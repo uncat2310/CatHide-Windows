@@ -504,17 +504,61 @@ button:disabled { cursor: default; }
 .pill-btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
 
 /* ================= settings ================= */
-.dialog.settings { width: min(560px, calc(100% - 48px)); max-height: calc(100% - 96px); overflow-y: auto; text-align: left; gap: 14px; padding: 18px 10px 20px; scrollbar-gutter: stable both-edges; }
-.settings-head { display: flex; align-items: center; justify-content: space-between; }
-.settings-head h2 { font-size: 16px; }
+.dialog.settings {
+  --settings-pad: 22px;
+  width: min(568px, calc(100% - 32px)); height: min(608px, calc(100% - 64px));
+  grid-template-rows: auto auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr);
+  padding: 14px 0 0; gap: 0; text-align: left; overflow: hidden;
+}
+.settings-head, .settings-tabs { display: flex; align-items: center; margin: 0 var(--settings-pad); }
+.settings-head h2 { flex: none; font-size: 18px; }
+.settings-head .icon-btn { margin-left: auto; }
+.settings-head .btn + .icon-btn { margin-left: 0; }
+.settings-tabs { gap: 6px; margin-top: 10px; border-bottom: 1px solid var(--fg-16); }
+.settings-tabs button {
+  position: relative; flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px;
+  height: 38px; background: none; color: var(--fg-78); border: 0; border-radius: 6px 6px 0 0; font: 500 13px var(--ui);
+}
+.settings-tabs button:focus-visible { outline-offset: -3px; }
+.settings-tabs button:hover { background: var(--fg-08); }
+.settings-tabs button:active { background: var(--fg-16); }
+.settings-tabs button[aria-selected="true"] { color: var(--fg); font-weight: 650; }
+.settings-tabs button[aria-selected="true"]::after {
+  content: ""; position: absolute; inset: auto 12% -1px; height: 3px; border-radius: 2px; background: var(--accent);
+}
+.settings-panel:not([hidden]) {
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 18px;
+  padding: 16px calc(var(--settings-pad) - 12px) 20px var(--settings-pad); scrollbar-gutter: stable; overscroll-behavior: contain;
+}
+.settings .sc-row .icon-btn:disabled, .settings .snip-key .icon-btn:disabled:not(:last-child) { visibility: hidden; }
+.settings .icon-btn { width: 30px; height: 30px; }
 .settings-sec { display: grid; gap: 8px; }
-.settings-sec h3 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--fg-65); }
+.settings-sec h3 { display: flex; align-items: center; margin: 0; font-size: 13px; font-weight: 650; color: var(--fg-88); }
 .sec-head { display: flex; align-items: center; justify-content: space-between; }
-/* A small caption above each group of shortcuts (全局 / 截图时 / 编辑图片时). */
-.settings-sec .sc-group { margin: 8px 0 -2px 4px; font-size: 11.5px; font-weight: 600; color: var(--fg-65); }
-.settings-sec .sec-head + .sc-group, .settings-sec .note + .sc-group { margin-top: 0; }
-.settings-sec .note { margin: 0; font-size: 12px; color: var(--fg-65); }
-.settings-sec .note { color: var(--accent); }
+.settings > .warn { padding: 8px var(--settings-pad); }
+.settings #panel-keys { gap: 12px; padding-block: 12px; }
+.settings #panel-keys .settings-sec { gap: 6px; }
+.settings .key-feedback { flex: 1; margin: 0 12px; font-size: 12px; line-height: 1.35; text-align: center; color: var(--fg-88); }
+.settings .key-feedback:empty { display: none; }
+.settings .sc-row { display: flex; align-items: center; gap: 4px; min-height: 37px; font-size: 13px; font-weight: 500; }
+.sc-row > span { flex: 1; min-width: 0; }
+.settings .sc-row + .sc-row { border-top: 1px solid var(--fg-08); }
+.settings .sc-row .icon-btn { margin-right: 34px; }
+.settings .sc-card .kbd { min-width: 106px; height: 28px; font-size: 13px; }
+.settings .sc-card .kbd.recording { color: var(--fg); }
+.settings .switch-row small { font-size: 12px; }
+.settings .switch-row small:not(.warn, .ok) { color: var(--fg-78); }
+.settings .switch-row .warn, .settings > .warn { color: color-mix(in srgb, var(--danger) 52%, var(--fg)); overflow-wrap: anywhere; }
+.settings .switch-row.tr-settings { background: none; box-shadow: none; padding: 0; gap: 16px; }
+.settings .tr-settings .tr-choice { gap: 10px; }
+.settings .tr-settings .tr-choice label { padding: 14px; }
+.settings .tr-settings .tr-fields { gap: 12px; }
+.settings .tr-settings input::placeholder { color: var(--fg-78); opacity: 1; }
+.settings .tr-settings .tr-row > span:first-child { color: var(--fg-78); }
+.settings .tr-settings .tr-choice b { font-size: 13px; }
+.settings .tr-settings .tr-actions { padding-top: 12px; border-top: 1px solid var(--fg-16); }
+.settings #panel-record .rec-pick { flex: 0 1 66%; }
+.settings #panel-record .switch-row > span:first-child { flex: none; }
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 12px; border-radius: 10px; background: var(--fg-08); font-size: 13px; font-weight: 500; }
 .switch-row small { display: block; margin-top: 3px; font-size: 11.5px; font-weight: 400; color: var(--fg-65); line-height: 1.45; }
 .switch-row input[role="switch"] {
@@ -526,9 +570,6 @@ button:disabled { cursor: default; }
 }
 .switch-row input[role="switch"]:checked { background: var(--accent); }
 .switch-row input[role="switch"]:checked::after { transform: translateX(16px); }
-.sc-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 22px; }
-.sc-row { display: flex; align-items: center; gap: 6px; min-height: 30px; font-size: 12.5px; }
-.sc-row > span { flex: 1; min-width: 0; }
 .kbd {
   min-width: 92px; height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--fg-16); background: var(--fg-08);
   font: 600 12px var(--ui); font-variant-numeric: tabular-nums; color: var(--fg); cursor: default;
@@ -539,7 +580,6 @@ button:disabled { cursor: default; }
 .icon-btn:hover:not(:disabled) { background: var(--fg-08); color: var(--fg); }
 .icon-btn:disabled { opacity: 0.3; }
 .btn.small { height: 26px; padding: 0 12px; font-size: 12px; border-radius: 7px; }
-@media (max-width: 640px) { .sc-list { grid-template-columns: 1fr; } }
 
 /* ================= 自动识别 ================= */
 .sg-layer { position: absolute; inset: 0; overflow: hidden; z-index: 2; pointer-events: none; }
@@ -753,11 +793,6 @@ button:disabled { cursor: default; }
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); animation: tip-in-up 0.14s ease-out; pointer-events: none; white-space: normal;
 }
 .help-pop.below { transform: translate(-50%, 0); animation-name: tip-in; }
-.sc-list.single { grid-template-columns: 1fr; max-width: 460px; }
-/* In 设置: a list of keys is one card like the rows around it, a hairline between keys. */
-.dialog .sc-list.single { max-width: none; gap: 0; padding: 4px 12px; border-radius: 12px; background: var(--glass-layer); box-shadow: var(--glass-layer-rim); }
-.dialog .sc-list.single .sc-row { min-height: 40px; font-size: 13px; font-weight: 500; }
-.dialog .sc-list.single .sc-row + .sc-row { border-top: 1px solid var(--fg-08); }
 .settings-sec h3 .help-q { width: 14px; height: 14px; font-size: 9.5px; }
 
 /* Acrylic (the recipe at the top): dialogs and panels with the deep shadow, the rest the small one.
@@ -782,9 +817,10 @@ button:disabled { cursor: default; }
   background: var(--glass-layer);
   box-shadow: var(--glass-layer-rim);
 }
-/* The global hotkeys as one card, like the key lists below them. */
+/* Group related settings on a single surface. */
 .dialog .sc-card { display: grid; padding: 0 12px; border-radius: 12px; background: var(--glass-layer); box-shadow: var(--glass-layer-rim); }
-.dialog .sc-card > .switch-row { padding: 10px 0; border-radius: 0; background: none; box-shadow: none; }
+.dialog .sc-card > .switch-row { padding: 9px 0; min-height: 46px; border-radius: 0; background: none; box-shadow: none; }
+.settings #panel-keys .sc-card > .switch-row { min-height: 40px; padding: 5px 0; }
 .dialog .sc-card > .switch-row + .switch-row { border-top: 1px solid var(--fg-08); }
 .dialog .tr-choice label.on { box-shadow: inset 0 0 0 1.5px var(--accent), var(--glass-layer-rim); }
 .dialog .btn:not(.primary):not(.danger-fill), .dialog .kbd, .popup .btn:not(.primary) {

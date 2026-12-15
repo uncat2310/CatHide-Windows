@@ -30,7 +30,7 @@ export function TranslateSettings() {
     const id = setTimeout(() => setConfirmDelete(false), 3000);
     return () => clearTimeout(id);
   }, [confirmDelete]);
-  // The saved service's models, read as soon as the settings open (and again after its address
+  // The saved service's models, read when the translation tab first opens (and again after its address
   // or key changed), so both model lists can be opened straight away.
   const savedUrl = t.cfg?.provider === "custom" ? t.cfg.baseUrl.trim() : "";
   const { models: listModels } = t;
@@ -124,12 +124,11 @@ export function TranslateSettings() {
 
   return (
     <section className="settings-sec">
-      <h3>翻译</h3>
-      <div className="switch-row stacked">
-        <span>
-          翻译服务
-          <Help>默认译成中文（中文原文译成英文），在翻译结果上可以换成英、日、韩。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</Help>
-        </span>
+      <h3>
+        翻译服务
+        <Help>默认译成中文（中文原文译成英文），在翻译结果上可以换成英、日、韩。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</Help>
+      </h3>
+      <div className="switch-row stacked tr-settings">
         <div className="tr-choice" role="radiogroup" aria-label="翻译服务">
           <label className={draft.provider === "bilibili" ? "on" : ""}>
             <input type="radio" name="tr-provider" checked={draft.provider === "bilibili"} onChange={() => pickProvider("bilibili")} />

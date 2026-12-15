@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { inTauri } from "./platform";
+import { migrateMaskKey, SNIP_KEY_DEFAULTS } from "./shortcuts";
 
 /** App-wide switches kept on the Rust side (Windows): they matter before any window exists. */
 export interface AppPrefs {
@@ -28,7 +29,7 @@ export interface AppPrefs {
   /** The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none. */
   recCursor: number;
   setRecord: (change: Partial<RecordPrefs>) => void;
-  /** The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修), as key codes (A–Z / 0–9). */
+  /** The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修, 自动打码), as key codes (A–Z / 0–9). */
   snipKeys: number[];
   setSnipKeys: (keys: number[]) => void;
   /** Where recordings are saved, and whether the user chose it. */
@@ -48,23 +49,38 @@ export interface AppPrefs {
 
 export type PrefName = "tray" | "autostart" | "autoUpdate";
 
-/** O T P L R E A: 识别文字, 翻译, 贴图, 长截图, 录屏, 精修, 自动打码. */
-export const SNIP_KEY_DEFAULTS = [..."OTPLREA"].map((c) => c.charCodeAt(0));
-export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "送进猫猫藏藏精修", "自动打码（截图）"];
-
 export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
 
 type State = Omit<AppPrefs, "available" | "message" | "set" | "adminBusy" | "adminMessage" | "setAdminHotkeys" | "setRecord" | "setSnipKeys" | "pickRecordDir" | "resetRecordDir" | "openRecordDir" | "recMessage">;
 
-export function useAppPrefs(): AppPrefs {
+export function useAppPrefs(migrateEditorKey = false): AppPrefs {
   const [state, setState] = useState<State | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [adminBusy, setAdminBusy] = useState(false);
   const [adminMessage, setAdminMessage] = useState<string | null>(null);
   useEffect(() => {
     if (!inTauri) return;
-    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<State>("app_prefs").then(setState, () => undefined));
-  }, []);
+    let active = true;
+    void import("@tauri-apps/api/core").then(async ({ invoke }) => {
+      let prefs = await invoke<State>("app_prefs");
+      if (!active) return;
+      if (migrateEditorKey) {
+        const storage = "catHide.customShortcuts.v1";
+        try {
+          const raw = localStorage.getItem(storage);
+          if (raw) {
+            const keys = migrateMaskKey(prefs.snipKeys, JSON.parse(raw)?.autoDetect);
+            if (keys !== prefs.snipKeys) prefs = await invoke<State>("set_snip_keys", { keys });
+            localStorage.removeItem(storage);
+          }
+        } catch {
+          // Storage can be unavailable. Keep the native mapping and retry on the next launch.
+        }
+      }
+      if (active) setState(prefs);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [migrateEditorKey]);
   const set = useCallback((name: PrefName, on: boolean) => {
     setState((s) => (s ? { ...s, [name]: on } : s));
     setMessage(null);
@@ -98,9 +114,10 @@ export function useAppPrefs(): AppPrefs {
     });
   }, []);
   const setSnipKeys = useCallback((keys: number[]) => {
-    setState((s) => (s ? { ...s, snipKeys: keys } : s));
-    window.dispatchEvent(new CustomEvent("cathide-snip-keys", { detail: keys }));
-    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<State>("set_snip_keys", { keys }).then(setState, () => undefined));
+    setMessage(null);
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<State>("set_snip_keys", { keys }).then(setState, (error) => setMessage(String(error))),
+    );
   }, []);
   const [recMessage, setRecMessage] = useState<string | null>(null);
   const recDirCall = useCallback((cmd: string) => {

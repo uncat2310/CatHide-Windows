@@ -23,6 +23,7 @@ export function SnipKey({ children, compact, kind = "snip" }: { children?: React
   useEffect(() => {
     if (!recording) return;
     const key = (e: KeyboardEvent) => {
+      if (e.key === "Tab") return record(false);
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape") return record(false);
@@ -49,7 +50,7 @@ export function SnipKey({ children, compact, kind = "snip" }: { children?: React
       <div className="switch-line">
         <span>{children}</span>
         <span className="snip-key">
-          <button className={recording ? "kbd recording" : "kbd"} onClick={() => record(!recording)} aria-label={`${kind === "snip" ? "截图" : "划词翻译"}快捷键：${snip.enabled ? snip.label : "未设置"}，点击修改`}>
+          <button className={recording ? "kbd recording" : "kbd"} onBlur={() => { if (recording) record(false); }} onClick={() => record(!recording)} aria-label={`${kind === "snip" ? "截图" : "划词翻译"}快捷键：${snip.enabled ? snip.label : "未设置"}，点击修改`}>
             {recording ? "按下新的快捷键…" : snip.enabled ? snip.label : "未设置"}
           </button>
           {!compact && (

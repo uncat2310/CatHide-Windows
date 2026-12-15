@@ -1,7 +1,7 @@
 import { Camera, EyeOff, Languages, Minimize2 } from "lucide-react";
 import { useEffect } from "react";
 import appIcon from "../assets/app-icon.png";
-import { useAppPrefs } from "../lib/appPrefs";
+import type { AppPrefs } from "../lib/appPrefs";
 import { SnipKey } from "./SnipKey";
 
 const SEEN = "catHide.welcomeSeen.v1";
@@ -15,8 +15,7 @@ export function shouldWelcome() {
   }
 }
 
-export function WelcomeDialog({ onClose }: { onClose: () => void }) {
-  const prefs = useAppPrefs();
+export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: () => void }) {
   const done = () => {
     try {
       localStorage.setItem(SEEN, "1");
