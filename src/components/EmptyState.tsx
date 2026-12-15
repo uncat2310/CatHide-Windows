@@ -7,20 +7,20 @@ export function EmptyState({ dropping, onOpen, onPaste }: { dropping: boolean; o
     <div className="home">
       <img className={dropping ? "home-icon drop" : "home-icon"} src={appIcon} alt="" width={84} height={84} draggable={false} />
       <div className="home-text">
-        <h1>{dropping ? "松开即可导入" : "拖放图片、PDF 或文件夹到此处开始打码"}</h1>
-        <p>支持图片和 PDF，可以一次拖入多个文件或整个文件夹</p>
+        <h1>{dropping ? "松开即可导入" : "拖入文件开始打码"}</h1>
+        <p>支持图片和 PDF，也可以一次拖入整个文件夹</p>
       </div>
       <div className="home-buttons">
         <div className="glass-btn-wrap acrylic">
           <button className="glass-btn" onClick={onOpen}>
             <Folder size={14} strokeWidth={2} fill="currentColor" className="accent" />
-            <span>打开文件…</span>
+            <span>打开文件</span><kbd>Ctrl+O</kbd>
           </button>
         </div>
         <div className="glass-btn-wrap acrylic">
           <button className="glass-btn" onClick={onPaste}>
             <ClipboardPaste size={14} strokeWidth={2} className="muted" />
-            <span>粘贴剪贴板</span>
+            <span>粘贴图片</span><kbd>Ctrl+V</kbd>
           </button>
         </div>
       </div>

@@ -204,7 +204,7 @@ export default function App() {
     });
     return out;
   }, [images]);
-  const entryIndex = Math.max(0, entries.findIndex((e) => curIndex >= e.start && curIndex < e.end));
+  const entryIndex = useMemo(() => Math.max(0, entries.findIndex(e => curIndex >= e.start && curIndex < e.end)), [entries, curIndex]);
   const entry = entries[entryIndex];
   const multi = entries.length > 1;
   /** The Dock shows once there is more than one image or page. */

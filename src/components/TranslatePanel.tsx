@@ -59,23 +59,19 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
           )}
         </div>
       )}
-      {view.kind === "error" && <p className="tp-error">{view.message}</p>}
+      {view.kind === "error" && <p className="tp-error tp-scroll soft-scroll" role="alert">{view.message}</p>}
       {view.kind === "done" && view.ocr && <EditableText key={view.result.text} text={view.result.text} onCopy={onCopy} />}
       {view.kind === "done" && !view.ocr && (
         <>
           <div className="tp-scroll soft-scroll">
-            {!view.ocr && (
-              <>
-                <p className="tp-original">{view.result.original}</p>
-                <hr />
-              </>
-            )}
+            <p className="tp-original">{view.result.original}</p>
+            <hr />
             <p className="tp-text">{view.result.text}</p>
           </div>
           <footer>
             <button className="btn small primary" onClick={() => onCopy(view.result.text)}>
               <Copy size={13} strokeWidth={2} />
-              {view.ocr ? "复制文字" : "复制译文"}
+              复制译文
             </button>
           </footer>
         </>
@@ -89,22 +85,28 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
   return invoke<T>(cmd, args);
 }
 
+// A reopened panel must not accept the previous panel's streaming translation.
+let nextTextJob = 1000;
+
 /** 识别文字's result: the text to correct by hand, then copy or translate (translation below). */
 function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) => void }) {
   const [value, setValue] = useState(text);
   const [tr, setTr] = useState<{ busy: boolean; text: string; target?: string; error?: string; lang: TargetLang } | null>(null);
-  const job = useRef(1000);
+  const job = useRef(0);
   useEffect(() => {
+    let gone = false;
     let off: (() => void) | undefined;
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
       off = await listen<{ job: number; text: string }>("translate-text-partial", (e) => {
         if (e.payload.job === job.current) setTr((t) => (t?.busy ? { ...t, text: e.payload.text } : t));
       });
+      if (gone) off();
     });
-    return () => off?.();
+    return () => { gone = true; off?.(); };
   }, []);
   const translate = async (target?: TargetLang) => {
-    const mine = ++job.current;
+    const mine = ++nextTextJob;
+    job.current = mine;
     setTr((t) => ({ busy: true, text: "", lang: target ?? t?.lang ?? "zh" }));
     try {
       const r = await invoke<{ text: string; target: string }>("translate_text", { text: value, job: mine, target: target ?? null });
@@ -115,10 +117,14 @@ function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) =
   };
   return (
     <>
-      <textarea className="tp-edit soft-scroll" value={value} onChange={(e) => setValue(e.target.value)} spellCheck={false} aria-label="识别出的文字（可以修改）" />
+      <textarea className="tp-edit soft-scroll" value={value} onChange={(e) => {
+        job.current = 0;
+        setValue(e.target.value);
+        setTr(null);
+      }} spellCheck={false} aria-label="识别出的文字（可以修改）" />
       {tr?.busy && !tr.text && <div className="tp-busy" aria-busy="true" />}
       {tr?.text && <p className="tp-text tp-scroll soft-scroll">{tr.text}</p>}
-      {tr?.error && <p className="tp-error">{tr.error}</p>}
+      {tr?.error && <p className="tp-error tp-scroll soft-scroll" role="alert">{tr.error}</p>}
       <footer>
         {tr && (
           <LangPicker value={tr.lang} onPick={(t) => void translate(t)} />

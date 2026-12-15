@@ -1,7 +1,7 @@
 import { useAppPrefs } from "../lib/appPrefs";
 import { kept, type Edit, type Range } from "../lib/long";
 import { Copy, Download, Minus, Pencil, Scissors, Undo2, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 /**
  * 长截图's own window, edited like a video: drag the picture's top or bottom edge to trim; with
@@ -87,7 +87,7 @@ export function LongShot() {
   }, [size]);
 
   const k = size ? width / size.w : 1;
-  const segs = size ? kept(edit) : [];
+  const segs = useMemo(() => size ? kept(edit) : [], [size, edit]);
   const total = segs.reduce((n, [a, b]) => n + b - a, 0);
 
   /** Picture row under a point of the stage (y from its top, as shown). */
@@ -163,7 +163,7 @@ export function LongShot() {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
-  });
+  }, [size, edit, segs, k]);
 
   const act = async (action: "copy" | "save" | "edit") => {
     if (!size || busy || drag.current) return;
@@ -176,14 +176,14 @@ export function LongShot() {
       setBusy(null);
     }
   };
+  // X is already the dedicated cut shortcut in this window.
+  const editKey = snipKeys[5] === 88 ? "E" : String.fromCharCode(snipKeys[5]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (busy || drag.current) return;
       const ctrl = e.ctrlKey || e.metaKey;
-      // X is already the dedicated cut shortcut in this window.
-      const editKey = snipKeys[5] === 88 ? "e" : String.fromCharCode(snipKeys[5]).toLowerCase();
       const letter = e.key === "Process" || e.isComposing ? e.code.replace(/^(Key|Digit)/, "").toLowerCase() : e.key.toLowerCase();
-      if (!ctrl && !e.altKey && !e.repeat && letter === editKey) {
+      if (!ctrl && !e.altKey && !e.repeat && letter === editKey.toLowerCase()) {
         e.preventDefault();
         void act("edit");
       } else if (ctrl && e.key.toLowerCase() === "z") (e.preventDefault(), undo());
@@ -194,15 +194,16 @@ export function LongShot() {
       else if (!ctrl && !e.altKey && scroller.current) {
         // Moving along the picture from the keyboard (Shift: further per press).
         const s = scroller.current;
+        const behavior = e.repeat || matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
         const step = e.shiftKey ? 260 : 80;
         const by: Record<string, number> = { ArrowDown: step, ArrowUp: -step, PageDown: s.clientHeight * 0.9, PageUp: -s.clientHeight * 0.9 };
-        if (e.key in by) (e.preventDefault(), s.scrollBy({ top: by[e.key], behavior: e.repeat ? "auto" : "smooth" }));
-        else if (e.key === "Home" || e.key === "End") (e.preventDefault(), s.scrollTo({ top: e.key === "Home" ? 0 : s.scrollHeight, behavior: "smooth" }));
+        if (e.key in by) (e.preventDefault(), s.scrollBy({ top: by[e.key], behavior }));
+        else if (e.key === "Home" || e.key === "End") (e.preventDefault(), s.scrollTo({ top: e.key === "Home" ? 0 : s.scrollHeight, behavior }));
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  });
+  }, [busy, cutting, editKey, history, size, segs]);
 
   // Where the seams are (as shown), and which cuts each one stands for.
   const seams: { y: number; gap: Range }[] = [];
@@ -266,7 +267,7 @@ export function LongShot() {
         )}
       </div>
       {note && (
-        <p className="long-note" onClick={() => setNote(null)}>
+        <p className="long-note" role="status" onClick={() => setNote(null)}>
           {note}
         </p>
       )}
@@ -284,17 +285,17 @@ export function LongShot() {
           <Undo2 size={15} strokeWidth={1.9} />
         </button>
         <span className="lp-sep" />
-        <button className="lp" disabled={!size || !!busy} onClick={() => void act("edit")} data-tip="送进猫猫藏藏继续打码、标注">
+        <button className="lp" disabled={!size || !!busy} onClick={() => void act("edit")} data-tip={`进入精修 (${editKey})`}>
           <Pencil size={15} strokeWidth={1.9} />
           {busy === "edit" ? "正在打开…" : "精修"}
         </button>
-        <button className="lp" disabled={!size || !!busy} onClick={() => void act("save")}>
+        <button className="lp" disabled={!size || !!busy} onClick={() => void act("save")} data-tip="保存 (Ctrl+S)">
           <Download size={15} strokeWidth={1.9} />
-          保存
+          {busy === "save" ? "保存中…" : "保存"}
         </button>
-        <button className="lp primary" disabled={!size || !!busy} onClick={() => void act("copy")}>
+        <button className="lp primary" disabled={!size || !!busy} onClick={() => void act("copy")} data-tip="复制 (Ctrl+C)">
           <Copy size={15} strokeWidth={1.9} />
-          复制
+          {busy === "copy" ? "复制中…" : "复制"}
         </button>
       </div>
     </div>
