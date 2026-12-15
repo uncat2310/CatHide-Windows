@@ -1565,8 +1565,7 @@ struct Prefs {
     rec_countdown: u32,
     /// The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none.
     rec_cursor: u8,
-    /// The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修) as virtual-key
-    /// codes; empty = the defaults O T P L R E.
+    /// Shared with the editor for OCR, translation and automatic masking. Empty = OTPLREA.
     snip_keys: Vec<u16>,
 }
 
@@ -1609,12 +1608,18 @@ impl Prefs {
     #[cfg(windows)]
     fn snip_keys(&self) -> [u16; 7] {
         let mut k = snip::KEY_DEFAULTS;
-        if valid_snip_keys(&self.snip_keys) {
-            k.copy_from_slice(&self.snip_keys);
-        } else if self.snip_keys.len() == 6 && unique_letters(&self.snip_keys) {
-            // Upgrades keep all six assignments, including a custom A.
-            k[..6].copy_from_slice(&self.snip_keys);
-            k[6] = (b'A'..=b'Z').map(u16::from).find(|v| !k[..6].contains(v)).unwrap();
+        let n = self.snip_keys.len();
+        if matches!(n, 6 | 7) && unique_letters(&self.snip_keys) {
+            k[..n].copy_from_slice(&self.snip_keys);
+            // An old overlay-only mask key may collide with a fixed editor tool. Repair
+            // just the conflicting slot; a six-key upgrade must also keep an occupied A.
+            for i in SHARED_KEYS {
+                if editor_tool(k[i]) || (i == 6 && n == 6 && k[..6].contains(&k[6])) {
+                    k[i] = std::iter::once(snip::KEY_DEFAULTS[i])
+                        .chain((b'A'..=b'Z').map(u16::from))
+                        .find(|v| !k.contains(v) && !editor_tool(*v)).unwrap();
+                }
+            }
         }
         k
     }
@@ -1675,7 +1680,7 @@ struct PrefsState {
     rec_countdown: u32,
     #[serde(rename = "recCursor")]
     rec_cursor: u8,
-    /// The screenshot overlay's keys (always six, A–Z / 0–9 codes).
+    /// The screenshot overlay's seven function keys (A–Z / 0–9 codes).
     #[serde(rename = "snipKeys")]
     snip_keys: Vec<u16>,
     version: String,
@@ -1775,8 +1780,14 @@ fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countd
     prefs_state(&p)
 }
 
+const SHARED_KEYS: [usize; 3] = [0, 1, 6];
+
+fn editor_tool(key: u16) -> bool {
+    b"BRE".map(u16::from).contains(&key)
+}
+
 fn valid_snip_keys(k: &[u16]) -> bool {
-    k.len() == 7 && unique_letters(k)
+    k.len() == 7 && unique_letters(k) && SHARED_KEYS.iter().all(|&i| !editor_tool(k[i]))
 }
 
 fn unique_letters(k: &[u16]) -> bool {
@@ -1803,6 +1814,9 @@ fn set_snip_keys(app: AppHandle, keys: Vec<u16>) -> Result<PrefsState, String> {
     let mut p = Prefs::load(&app);
     p.snip_keys = if keys == b"OTPLREA".iter().map(|&c| c as u16).collect::<Vec<_>>() { Vec::new() } else { keys };
     p.save(&app);
+    if Prefs::load(&app).snip_keys != p.snip_keys {
+        return Err("功能按键保存失败，请检查设置目录的写入权限".into());
+    }
     p.apply(&app);
     Ok(prefs_state(&p))
 }
@@ -2565,11 +2579,25 @@ mod screenshot_tests {
         let keys = p.snip_keys();
         assert_eq!(&keys[..6], p.snip_keys);
         assert!(super::valid_snip_keys(&keys));
-        assert_eq!(keys[6], u16::from(b'B'));
+        assert_eq!(keys[6], u16::from(b'C'));
         assert_eq!(super::Prefs::default().snip_keys(), super::snip::KEY_DEFAULTS);
     }
 
     use super::*;
+
+    #[test]
+    fn shared_mask_key_preserves_working_bindings_and_repairs_editor_collisions() {
+        let prefs = |codes: &[u8]| Prefs { snip_keys: codes.iter().copied().map(u16::from).collect(), ..Default::default() };
+        let old = prefs(b"OTPLREB");
+        assert!(!valid_snip_keys(&old.snip_keys));
+        assert_eq!(old.snip_keys(), snip::KEY_DEFAULTS);
+        let custom = prefs(b"OTPLRE7");
+        assert!(valid_snip_keys(&custom.snip_keys));
+        assert_eq!(custom.snip_keys().as_slice(), custom.snip_keys);
+        let occupied = prefs(b"OTPLRAB");
+        assert_eq!(&occupied.snip_keys()[..6], &occupied.snip_keys[..6]);
+        assert!(valid_snip_keys(&occupied.snip_keys()));
+    }
 
     #[test]
     fn preview_includes_partial_edge_blocks() {

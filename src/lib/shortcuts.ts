@@ -1,11 +1,3 @@
-import { useCallback, useEffect, useState } from "react";
-import { inTauri } from "./platform";
-
-// Same actions and defaults as AppShortcutAction in ShortcutPreferences.swift (⌘ → Ctrl).
-
-// One shortcut per main function; everything else is a click away. Only the main functions can be
-// changed: 识别文字 / 翻译 share the screenshot overlay's keys (settings → 快捷键), 自动识别 is set
-// here; the tools and the Ctrl combinations keep their usual keys.
 export type Action =
   | "toolMosaic" | "toolRectangle" | "toolEraser" | "autoDetect" | "ocrText" | "translate"
   | "openImage" | "exportCurrent" | "copyResult" | "pasteImage" | "undo" | "redo"
@@ -19,44 +11,32 @@ export interface Combo {
   alt?: boolean;
 }
 
-export const GROUPS = [
-  { id: "tools", title: "工具" },
-  { id: "file", title: "文件" },
-  { id: "edit", title: "编辑" },
-  { id: "view", title: "视图" },
-] as const;
+// Keys shared with the native selection toolbar use the same saved index in both modes.
+export const SNIP_KEY_DEFAULTS = [..."OTPLREA"].map((c) => c.charCodeAt(0));
+export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "进入精修", "自动打码"];
+const MASK_KEY = 6;
 
-/** `editable`: changed in settings (自动识别 only); `shared`: follows the screenshot key of that index. */
-export const ACTIONS: { id: Action; title: string; group: (typeof GROUPS)[number]["id"]; def: Combo; editable?: true; shared?: number }[] = [
-  { id: "toolMosaic", title: "涂抹打码", group: "tools", def: { key: "b" } },
-  { id: "toolRectangle", title: "框选打码", group: "tools", def: { key: "r" } },
-  { id: "toolEraser", title: "橡皮擦", group: "tools", def: { key: "e" } },
-  { id: "autoDetect", title: "自动识别打码", group: "tools", def: { key: "a" }, editable: true },
-  { id: "ocrText", title: "识别文字", group: "tools", def: { key: "o" }, shared: 0 },
-  { id: "translate", title: "翻译", group: "tools", def: { key: "t" }, shared: 1 },
-  { id: "openImage", title: "打开文件", group: "file", def: { key: "o", ctrl: true } },
-  { id: "exportCurrent", title: "导出当前文件", group: "file", def: { key: "s", ctrl: true } },
-  { id: "undo", title: "撤销", group: "edit", def: { key: "z", ctrl: true } },
-  { id: "redo", title: "重做", group: "edit", def: { key: "y", ctrl: true } },
-  { id: "copyResult", title: "复制结果", group: "edit", def: { key: "c", ctrl: true } },
-  { id: "pasteImage", title: "粘贴图片", group: "edit", def: { key: "v", ctrl: true } },
-  { id: "previousImage", title: "上一张 / 上一页", group: "view", def: { key: "arrowleft", ctrl: true } },
-  { id: "nextImage", title: "下一张 / 下一页", group: "view", def: { key: "arrowright", ctrl: true } },
-  { id: "zoomIn", title: "放大", group: "view", def: { key: "=", ctrl: true } },
-  { id: "zoomOut", title: "缩小", group: "view", def: { key: "-", ctrl: true } },
-  { id: "zoomFit", title: "适应窗口", group: "view", def: { key: "0", ctrl: true } },
+export const ACTIONS: { id: Action; title: string; def: Combo; shared?: number }[] = [
+  { id: "toolMosaic", title: "涂抹打码", def: { key: "b" } },
+  { id: "toolRectangle", title: "框选打码", def: { key: "r" } },
+  { id: "toolEraser", title: "橡皮擦", def: { key: "e" } },
+  { id: "autoDetect", title: "自动打码", def: { key: "a" }, shared: MASK_KEY },
+  { id: "ocrText", title: "识别文字", def: { key: "o" }, shared: 0 },
+  { id: "translate", title: "翻译", def: { key: "t" }, shared: 1 },
+  { id: "openImage", title: "打开文件", def: { key: "o", ctrl: true } },
+  { id: "exportCurrent", title: "导出当前文件", def: { key: "s", ctrl: true } },
+  { id: "undo", title: "撤销", def: { key: "z", ctrl: true } },
+  { id: "redo", title: "重做", def: { key: "y", ctrl: true } },
+  { id: "copyResult", title: "复制结果", def: { key: "c", ctrl: true } },
+  { id: "pasteImage", title: "粘贴图片", def: { key: "v", ctrl: true } },
+  { id: "previousImage", title: "上一张 / 上一页", def: { key: "arrowleft", ctrl: true } },
+  { id: "nextImage", title: "下一张 / 下一页", def: { key: "arrowright", ctrl: true } },
+  { id: "zoomIn", title: "放大", def: { key: "=", ctrl: true } },
+  { id: "zoomOut", title: "缩小", def: { key: "-", ctrl: true } },
+  { id: "zoomFit", title: "适应窗口", def: { key: "0", ctrl: true } },
 ];
 
-/** The shortcut settings offers to change here (the others follow the screenshot keys). */
-export const EDITABLE = ACTIONS.filter((a) => a.editable);
-const isEditable = (a: Action) => EDITABLE.some((x) => x.id === a);
-/** Settings tells the open windows when the screenshot keys change (they are kept on the Rust side). */
-export const SNIP_KEYS_EVENT = "cathide-snip-keys";
-/** A screenshot key (a Windows key code: A–Z, 0–9) as a shortcut. */
-export const snipCombo = (code: number): Combo => ({ key: String.fromCharCode(code).toLowerCase() });
-
-const STORAGE = "catHide.customShortcuts.v1";
-const DEFAULTS = Object.fromEntries(ACTIONS.map((a) => [a.id, a.def])) as Record<Action, Combo>;
+const snipCombo = (code: number): Combo => ({ key: String.fromCharCode(code).toLowerCase() });
 const MODIFIERS = new Set(["control", "shift", "alt", "meta", "os", "capslock", "tab", "escape"]);
 
 const sameCombo = (a: Combo, b: Combo) => a.key === b.key && !!a.ctrl === !!b.ctrl && !!a.shift === !!b.shift && !!a.alt === !!b.alt;
@@ -90,77 +70,42 @@ export function formatCombo(c: Combo) {
   return parts.join("+");
 }
 
-function load(): Partial<Record<Action, Combo>> {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE) || "{}");
-  } catch {
-    return {};
-  }
-}
-
-export interface ShortcutStore {
-  combo: (a: Action) => Combo;
-  /** Display string for tooltips, e.g. "Ctrl+S". */
-  label: (a: Action) => string;
-  /** Which other action already uses this combo in the editor, if any. */
-  owner: (c: Combo, except: Action[]) => Action | null;
-  /** Assign; refused (with the action that has it) when the combo is already in use. */
-  set: (a: Action, c: Combo) => Action | null;
-  reset: (a: Action) => void;
-  resetAll: () => void;
-  isCustom: (a: Action) => boolean;
-}
-
-export function useShortcuts(): ShortcutStore {
-  const [overrides, setOverrides] = useState(load);
-  // 识别文字 / 翻译: the screenshot overlay's keys, so both places use the same key.
-  const [shared, setShared] = useState<number[] | null>(null);
-  useEffect(() => {
-    if (!inTauri) return;
-    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<{ snipKeys?: number[] }>("app_prefs").then((p) => p?.snipKeys && setShared(p.snipKeys), () => undefined));
-    const on = (e: Event) => setShared((e as CustomEvent<number[]>).detail);
-    window.addEventListener(SNIP_KEYS_EVENT, on);
-    return () => window.removeEventListener(SNIP_KEYS_EVENT, on);
-  }, []);
-  const persist = useCallback((next: Partial<Record<Action, Combo>>) => {
-    setOverrides(next);
-    try {
-      localStorage.setItem(STORAGE, JSON.stringify(next));
-    } catch {
-      /* kept for this session only */
-    }
-  }, []);
-  const combo = useCallback(
-    (a: Action): Combo => {
-      const def = ACTIONS.find((x) => x.id === a)!;
-      if (def.shared !== undefined) return shared?.[def.shared] ? snipCombo(shared[def.shared]) : DEFAULTS[a];
-      if (isEditable(a)) return overrides[a] ?? DEFAULTS[a];
-      // A fixed shortcut steps aside if an older custom key took it.
-      const taken = EDITABLE.some((x) => sameCombo(overrides[x.id] ?? DEFAULTS[x.id], DEFAULTS[a]));
-      return taken ? { key: "" } : DEFAULTS[a];
-    },
-    [overrides, shared],
-  );
-  const owner = (c: Combo, except: Action[]) => ACTIONS.find((x) => !except.includes(x.id) && sameCombo(combo(x.id), c))?.id ?? null;
-
+export function editorShortcuts(keys: number[]) {
+  const combos = Object.fromEntries(ACTIONS.map(({ id, shared, def }) =>
+    [id, shared !== undefined && keys[shared] ? snipCombo(keys[shared]) : def],
+  )) as Record<Action, Combo>;
   return {
-    combo,
-    label: (a) => formatCombo(combo(a)),
-    owner,
-    isCustom: (a) => !!overrides[a] && !sameCombo(overrides[a]!, DEFAULTS[a]),
-    set: (a, c) => {
-      const taken = owner(c, [a]);
-      if (taken) return taken;
-      persist({ ...overrides, [a]: c });
-      return null;
-    },
-    reset: (a) => {
-      const next = { ...overrides };
-      delete next[a];
-      persist(next);
-    },
-    resetAll: () => persist({}),
+    combo: (id: Action) => combos[id],
+    label: (id: Action) => formatCombo(combos[id]),
   };
 }
 
-export const actionTitle = (a: Action) => ACTIONS.find((x) => x.id === a)!.title;
+/** Recording and restoring a single key both swap occupied assignments. Check the resulting
+ * mapping, because even changing a screenshot-only action can displace a shared one. */
+export function assignSnipKey(current: number[], index: number, code: number) {
+  const keys = [...current];
+  const other = keys.indexOf(code);
+  if (other >= 0) keys[other] = keys[index];
+  keys[index] = code;
+  const name = String.fromCharCode(code);
+  for (const { shared, title } of ACTIONS) {
+    if (shared === undefined) continue;
+    const fixed = ACTIONS.find((a) => a.shared === undefined && sameCombo(a.def, snipCombo(keys[shared])));
+    if (fixed) {
+      return { keys: null, note: `精修中 ${String.fromCharCode(keys[shared])} 已用于「${fixed.title}」，不能分给「${title}」` };
+    }
+  }
+  const note = other >= 0 && other !== index
+    ? `${name} 已分给「${SNIP_KEY_TITLES[index]}」，「${SNIP_KEY_TITLES[other]}」改用 ${String.fromCharCode(keys[other])}`
+    : null;
+  return { keys, note };
+}
+
+/** Before 3.4.9 the editor could override just its own automatic masking shortcut. */
+export function migrateMaskKey(current: number[], legacy?: Combo) {
+  if (current[MASK_KEY] !== SNIP_KEY_DEFAULTS[MASK_KEY] || !legacy || legacy.ctrl || legacy.shift || legacy.alt ||
+      typeof legacy.key !== "string" || !/^[A-Za-z0-9]$/.test(legacy.key)) return current;
+  const code = legacy.key.toUpperCase().charCodeAt(0);
+  if (current.includes(code)) return current;
+  return assignSnipKey(current, MASK_KEY, code).keys ?? current;
+}

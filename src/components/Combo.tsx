@@ -76,7 +76,9 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
   const label = (o: string) => (o === "" && emptyLabel !== undefined ? emptyLabel : o);
 
   return (
-    <div className={open ? "combo open" : "combo"} ref={box} onKeyDown={key}>
+    <div className={open ? "combo open" : "combo"} ref={box} onKeyDown={key}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}
+    >
       {editable ? (
         <input
           type="text"

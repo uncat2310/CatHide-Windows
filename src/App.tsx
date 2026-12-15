@@ -41,7 +41,8 @@ import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop
 import { extractExif } from "./lib/exif";
 import { canDetect, findSensitive } from "./lib/detection";
 import { suggestionStroke } from "./lib/sensitive";
-import { ACTIONS, matches, useShortcuts, type Action } from "./lib/shortcuts";
+import { ACTIONS, matches, editorShortcuts, type Action } from "./lib/shortcuts";
+import { useAppPrefs } from "./lib/appPrefs";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
@@ -168,7 +169,8 @@ export default function App() {
   const [suggest, setSuggest] = useState<SuggestState | null>(null);
   /** PDFs waiting for a password, and whether they join the open list. */
   const [locked, setLocked] = useState<{ paths: string[]; append: boolean; error?: string } | null>(null);
-  const shortcuts = useShortcuts();
+  const prefs = useAppPrefs(true);
+  const shortcuts = useMemo(() => editorShortcuts(prefs.snipKeys), [prefs.snipKeys]);
   const [stripExif, setStripExifState] = useState(() => {
     try {
       return localStorage.getItem(STRIP_EXIF_KEY) !== "false";
@@ -1443,9 +1445,9 @@ export default function App() {
                 onClose={() => closeInPlace(item.id)}
               />
             )}
-            {welcomeOpen && !settingsOpen && <WelcomeDialog onClose={() => setWelcomeOpen(false)} />}
+            {welcomeOpen && !settingsOpen && <WelcomeDialog prefs={prefs} onClose={() => setWelcomeOpen(false)} />}
             {settingsOpen && <SettingsDialog
-                shortcuts={shortcuts}
+                prefs={prefs}
                 stripExif={stripExif}
                 onStripExif={setStripExif}
                 onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
