@@ -8,6 +8,7 @@ mod erase;
 #[cfg(windows)]
 mod paddle;
 mod pdf;
+#[cfg(windows)]
 mod quick;
 #[cfg(windows)]
 mod elevate;
@@ -2025,12 +2026,18 @@ fn selection_popup(app: &AppHandle) {
 #[cfg(windows)]
 fn ocr_popup(app: &AppHandle, shot: snip::Shot) {
     show_popup(app, PopupShow { mode: "ocr", busy: true, ..Default::default() }, true);
+    let shown = POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
     let app = app.clone();
     std::thread::spawn(move || {
         let mut bgra = shot.rgba;
         swap_rb(&mut bgra);
-        let codes = detect::code_texts(&bgra, shot.width, shot.height);
-        let show = match translate::read_picture(&bgra, shot.width, shot.height) {
+        let (text, codes) = std::thread::scope(|scope| {
+            let codes = scope.spawn(|| detect::code_texts(&bgra, shot.width, shot.height));
+            let text = translate::read_picture(&bgra, shot.width, shot.height);
+            (text, codes.join().unwrap_or_default())
+        });
+        if POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed) != shown { return; }
+        let show = match text {
             Ok((text, provider)) => PopupShow { mode: "ocr", text: text.trim().to_string(), provider, codes, busy: false },
             Err(e) => PopupShow { mode: "ocr", text: String::new(), provider: e, codes, busy: false },
         };
@@ -2396,7 +2403,7 @@ fn popup_hide(window: tauri::WebviewWindow) {
     let _ = window.hide();
     // Kept a few minutes for the next selection (it opens at once), then closed: its WebView
     // holds tens of MB that an idle tray app should give back.
-    let shown = POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+    let shown = POPUP_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(300));
         if POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed) == shown && !window.is_visible().unwrap_or(true) {
@@ -2472,7 +2479,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, quick::quick_read, quick::quick_result, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

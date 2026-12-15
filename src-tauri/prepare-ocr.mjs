@@ -27,3 +27,14 @@ for (const [name, asset, sha] of assets) {
   if (digest(data) !== sha) throw new Error("Unexpected SHA-256 for " + asset);
   writeFileSync(packed, deflateRawSync(data, { level: 9 }));
 }
+
+// One rule set for WebView2 and the local screenshot worker. No runtime module loader.
+if (process.env.OUT_DIR) {
+  const ts = (await import("typescript")).default;
+  const rules = ts.transpileModule(readFileSync("../src/lib/sensitive.ts", "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const wrapper = "(function(exports){\n" + rules.outputText
+    + "\nreturn input => JSON.stringify(exports.quickBoxes(JSON.parse(input)));\n})({})";
+  writeFileSync(join(process.env.OUT_DIR, "rules.js"), wrapper);
+}

@@ -50,6 +50,8 @@ pub fn prepare_files(dir: &Path) -> std::io::Result<()> {
         write_component(&path, &data)?;
     }
     for (name, bytes) in [
+        ("QuickJS.txt", include_bytes!("../ocr-licenses/QuickJS.txt").as_slice()),
+        ("rquickjs.txt", include_bytes!("../ocr-licenses/rquickjs.txt").as_slice()),
         ("NOTICE.txt", include_bytes!("../ocr-licenses/NOTICE.txt").as_slice()),
         ("Apache-2.0.txt", include_bytes!("../ocr-licenses/Apache-2.0.txt").as_slice()),
         ("LICENSE-onnxruntime.txt", include_bytes!("../ocr-licenses/LICENSE-onnxruntime.txt").as_slice()),
@@ -88,6 +90,7 @@ struct Engine {
     chars: Vec<String>,
     /// The Korean recognizer and its classes, when installed.
     ko: Option<(ort::session::Session, Vec<String>)>,
+    last_use: std::time::Instant,
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -95,39 +98,43 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static RUNTIME: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 
 fn load(dir: &Path) -> Result<Engine, String> {
+    let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
+    let (rec, chars) = reader(dir.join("rec.onnx"))?;
+    Ok(Engine { det, rec, chars, ko: None, last_use: std::time::Instant::now() })
+}
+
+fn session(path: PathBuf) -> Result<ort::session::Session, String> {
     let env = {
         let mut rt = RUNTIME.lock().unwrap();
         if rt.is_none() {
-            let builder = ort::init_from(dir.join("onnxruntime.dll")).map_err(|e| format!("无法加载识别运行库：{e}"))?;
+            let builder = ort::init_from(path.with_file_name("onnxruntime.dll")).map_err(|e| format!("无法加载识别运行库：{e}"))?;
             *rt = Some(builder.with_name("cathide").with_telemetry(false).build().map_err(|e| e.to_string())?);
         }
         rt.clone().unwrap()
     };
     // No memory arena and no memory pattern: what a reading needs is handed back when it is done,
     // instead of the process keeping its peak (hundreds of MB after one large picture).
-    let session = |path: PathBuf| -> ort::Result<ort::session::Session> {
+    let build = || -> ort::Result<ort::session::Session> {
         let b = ort::session::Session::builder(&env)?;
         let b = b.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?;
         let mut b = b.with_memory_pattern(false)?;
         // A few threads, not one per core: on CPUs with slow efficiency cores (Intel Core Ultra and
         // other hybrids) a run spread over every core waits for the slowest; measured on a Core
         // Ultra 5 338H, 4–6 threads read twice as fast as the default.
-        b = b.with_intra_threads(threads())?;
+        // Do not compete with the editor or Windows OCR by spinning between model kernels.
+        b = b.with_intra_threads(threads())?.with_intra_op_spinning(false)?;
         b.commit_from_file(path)
     };
-    let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
-    let rec = session(dir.join("rec.onnx")).map_err(|e| format!("加载识别模型失败：{e}"))?;
-    let classes = |rec: &ort::session::Session| -> Result<Vec<String>, String> {
-        let keys = rec.metadata().ok().and_then(|m| m.custom("character")).ok_or("识别模型缺少字符表")?;
-        let mut chars = vec![String::new()];
-        chars.extend(keys.lines().map(String::from));
-        chars.push(" ".into());
-        Ok(chars)
-    };
-    let chars = classes(&rec)?;
-    // A broken Korean file only costs Korean: the rest still works.
-    let ko = korean_installed(dir).then(|| session(dir.join("ko.onnx")).ok()).flatten().and_then(|s| classes(&s).ok().map(|c| (s, c)));
-    Ok(Engine { det, rec, chars, ko })
+    build().map_err(|e| e.to_string())
+}
+
+fn reader(path: PathBuf) -> Result<(ort::session::Session, Vec<String>), String> {
+    let rec = session(path).map_err(|e| format!("加载识别模型失败：{e}"))?;
+    let keys = rec.metadata().ok().and_then(|m| m.custom("character")).ok_or("识别模型缺少字符表")?;
+    let mut chars = vec![String::new()];
+    chars.extend(keys.lines().map(String::from));
+    chars.push(" ".into());
+    Ok((rec, chars))
 }
 
 /// Threads for one model run: half the logical processors, 2 to 6.
@@ -137,38 +144,37 @@ fn threads() -> usize {
 
 /// Drop the loaded models (when unused for a while).
 pub fn unload() {
-    *ENGINE.lock().unwrap() = None;
+    // Closing the editor should not block its UI thread on an unrelated screenshot.
+    if let Ok(mut slot) = ENGINE.try_lock() {
+        let old = slot.take();
+        drop(slot);
+        drop(old);
+    }
 }
 
-/// When the models were last used: unused for two minutes, they are unloaded (loading them again
-/// takes well under a second), so an idle CatHide doesn't hold the recognizer's memory.
-static LAST_USE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-fn touch() {
-    *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
-    static WATCH: std::sync::Once = std::sync::Once::new();
-    WATCH.call_once(|| {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            let idle = LAST_USE.lock().unwrap().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(120));
-            if idle && ENGINE.lock().unwrap().is_some() {
-                unload();
-                *LAST_USE.lock().unwrap() = None;
-                unsafe {
-                    let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
-                }
-            }
-        });
-    });
-}
-
-fn prepare(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<(std::sync::MutexGuard<'static, Option<Engine>>, Image), String> {
+/// Check the last use under the engine lock. A long inference or new request must
+/// not race a separate timer's decision to unload and stall the next frame.
+fn prepare<'a>(dir: &Path, bgra: &'a [u8], width: u32, height: u32) -> Result<(std::sync::MutexGuard<'static, Option<Engine>>, Image<'a>), String> {
+    let img = Image::from_bgra(bgra, width as usize, height as usize)?;
     let mut guard = ENGINE.lock().unwrap();
     if guard.is_none() {
         *guard = Some(load(dir)?);
     }
-    touch();
-    Ok((guard, Image::from_bgra(bgra, width as usize, height as usize)))
+    guard.as_mut().unwrap().last_use = std::time::Instant::now();
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if let Ok(mut slot) = ENGINE.try_lock() {
+                if slot.as_ref().is_some_and(|e| e.last_use.elapsed().as_secs() >= 120) {
+                    let old = slot.take();
+                    drop(slot);
+                    drop(old);
+                }
+            }
+        });
+    });
+    Ok((guard, img))
 }
 
 /// Text lines in a BGRA image (top row first), in image pixels.
@@ -176,17 +182,21 @@ pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec
     let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
-    let read = read_boxes(&mut engine.rec, &engine.chars, &img, &boxes).map_err(|e| format!("文字识别失败：{e}"))?;
+    read_detected(engine, &img, &boxes)
+}
+
+fn read_detected(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> Result<Vec<Line>, String> {
+    let read = read_boxes(&mut engine.rec, &engine.chars, img, boxes).map_err(|e| format!("文字识别失败：{e}"))?;
     Ok(read.into_iter().flatten().filter(|(_, score)| *score >= TEXT_SCORE).map(|(l, _)| l).collect())
 }
 
 /// Where text is (detection only), as upright rectangles: for finding the rows to read, so a row
 /// the main model can't read at all (Korean) still gets read by the model that can.
-pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Rect>, String> {
+pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<(Vec<Rect>, Vec<TextBox>), String> {
     let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
     let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
-    Ok(boxes
+    let rects = boxes
         .iter()
         .map(|b| {
             let corner = |cx: f32, cy: f32| (b.o.0 + cx * b.ax.0 + cy * b.ay.0, b.o.1 + cx * b.ax.1 + cy * b.ay.1);
@@ -195,14 +205,22 @@ pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<
             let (x1, y1) = pts.iter().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
             Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
         })
-        .collect())
+        .collect();
+    Ok((rects, boxes))
+}
+
+/// Row recognition sometimes fails on vertical or fragmented text. Keep the original
+/// oriented boxes for the retry instead of running the identical detector twice.
+pub fn retry_boxes(dir: &Path, bgra: &[u8], width: u32, height: u32, boxes: &[TextBox]) -> Result<Vec<Line>, String> {
+    if boxes.is_empty() { return Ok(Vec::new()); }
+    let (mut guard, img) = prepare(dir, bgra, width, height)?;
+    read_detected(guard.as_mut().unwrap(), &img, boxes)
 }
 
 /// Reads the given upright rectangles, each as one line (no detection): used to read a whole
 /// row again after detection split it into overlapping pieces.
 pub fn recognize_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect]) -> Result<Vec<Line>, String> {
-    let main = read_rects(dir, bgra, width, height, rects, false)?;
-    let mut out: Vec<Option<(Line, f32)>> = main;
+    let mut out = read_rects(dir, bgra, width, height, rects, false)?;
     // Rows the main model isn't sure of: the Korean model reads them too, and wins where it reads
     // Hangul with more confidence (the main model doesn't know Hangul at all).
     let unsure: Vec<usize> = (0..rects.len()).filter(|&i| out[i].as_ref().is_none_or(|(_, s)| *s < 0.93)).collect();
@@ -247,7 +265,10 @@ fn read_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect], 
         })
         .collect();
     let (rec, chars) = if korean {
-        let (s, c) = engine.ko.as_mut().ok_or("没有安装韩文模型")?;
+        if engine.ko.is_none() {
+            engine.ko = Some(reader(dir.join("ko.onnx"))?);
+        }
+        let (s, c) = engine.ko.as_mut().unwrap();
         (s, c.as_slice())
     } else {
         (&mut engine.rec, engine.chars.as_slice())
@@ -256,18 +277,19 @@ fn read_rects(dir: &Path, bgra: &[u8], width: u32, height: u32, rects: &[Rect], 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Image helpers (3-channel BGR, u8)
-
-struct Image {
+// A borrowed BGRA view avoids an entire conversion for every detection and recognition pass.
+struct Image<'a> {
     w: usize,
     h: usize,
-    px: Vec<u8>,
+    px: &'a [u8],
 }
 
-impl Image {
-    fn from_bgra(bgra: &[u8], w: usize, h: usize) -> Self {
-        let px = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        Image { w, h, px }
+impl<'a> Image<'a> {
+    fn from_bgra(px: &'a [u8], w: usize, h: usize) -> Result<Self, String> {
+        if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(px.len()) {
+            return Err("识别图片尺寸无效".into());
+        }
+        Ok(Image { w, h, px })
     }
 
     /// Bilinear sample at (x, y) in pixel-centre coordinates, clamped at the edges.
@@ -277,7 +299,7 @@ impl Image {
         let (x0, y0) = (x.floor() as usize, y.floor() as usize);
         let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
         let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let at = |xx: usize, yy: usize, c: usize| self.px[(yy * self.w + xx) * 3 + c] as f32;
+        let at = |xx: usize, yy: usize, c: usize| self.px[(yy * self.w + xx) * 4 + c] as f32;
         let mut out = [0.0; 3];
         for (c, o) in out.iter_mut().enumerate() {
             let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
@@ -309,7 +331,7 @@ fn fill(out: &mut [f32], stride: usize, rows: usize, w: usize, h: usize, src: im
 /// A text box: origin corner, unit axes along and across the text (in image pixels) and the
 /// box size along them.
 #[derive(Clone, Copy)]
-struct TextBox {
+pub(crate) struct TextBox {
     o: (f32, f32),
     ax: (f32, f32),
     ay: (f32, f32),
@@ -324,6 +346,36 @@ const THRESH: f32 = 0.3;
 const BOX_THRESH: f32 = 0.5;
 const UNCLIP: f32 = 1.6;
 
+/// Separable coordinates, with exactly the same centre sampling and interpolation as Image::sample.
+fn resize_detection(img: &Image, data: &mut [f32], dw: usize, dh: usize, kx: f32, ky: f32) {
+    let axis = |i: usize, scale: f32, n: usize| {
+        let v = ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, (n - 1) as f32);
+        let a = v as usize;
+        (a, (a + 1).min(n - 1), v - a as f32)
+    };
+    let columns: Vec<_> = (0..dw).map(|x| axis(x, kx, img.w)).collect();
+    let px = img.px.as_chunks::<4>().0;
+    let (blue, rest) = data.split_at_mut(dw * dh);
+    let (green, red) = rest.split_at_mut(dw * dh);
+    for y in 0..dh {
+        let (a, b, fy) = axis(y, ky, img.h);
+        let top = &px[a * img.w..(a + 1) * img.w];
+        let bottom = &px[b * img.w..(b + 1) * img.w];
+        for (x, &(l, r, fx)) in columns.iter().enumerate() {
+            let (tl, tr, bl, br) = (top[l], top[r], bottom[l], bottom[r]);
+            let value = |c: usize| {
+                let u = tl[c] as f32 * (1.0 - fx) + tr[c] as f32 * fx;
+                let v = bl[c] as f32 * (1.0 - fx) + br[c] as f32 * fx;
+                (u * (1.0 - fy) + v * fy) / 127.5 - 1.0
+            };
+            let i = y * dw + x;
+            blue[i] = value(0);
+            green[i] = value(1);
+            red[i] = value(2);
+        }
+    }
+}
+
 fn detect(det: &mut ort::session::Session, img: &Image) -> ort::Result<Vec<TextBox>> {
     let (w, h) = (img.w as f32, img.h as f32);
     // RapidOCR: shrink to at most 2000 px, then grow the short side towards 736 — but at most
@@ -337,7 +389,7 @@ fn detect(det: &mut ort::session::Session, img: &Image) -> ort::Result<Vec<TextB
     let dh = (((h * ratio) / 32.0).round() as usize).max(1) * 32;
     let mut data = vec![0f32; 3 * dw * dh];
     let (kx, ky) = (w / dw as f32, h / dh as f32);
-    fill(&mut data, dw, dh, dw, dh, |u, v| ((u + 0.5) * kx - 0.5, (v + 0.5) * ky - 0.5), img);
+    resize_detection(img, &mut data, dw, dh, kx, ky);
     let input = ort::value::Tensor::from_array(([1usize, 3, dh, dw], data))?;
     let outputs = det.run(ort::inputs![input])?;
     let (_, prob) = outputs[0].try_extract_tensor::<f32>()?;
@@ -352,7 +404,7 @@ fn detect(det: &mut ort::session::Session, img: &Image) -> ort::Result<Vec<TextB
     }
 
     let mut boxes = Vec::new();
-    for points in components(&mask, dw, dh) {
+    for points in components(&mut mask, dw, dh) {
         let Some(r) = min_area_rect(&points) else { continue };
         if r.len_x.min(r.len_y) < 3.0 {
             continue;
@@ -389,18 +441,16 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// 8-connected regions of the mask; each as its outline points (left and right end of every run).
-fn components(mask: &[bool], w: usize, h: usize) -> Vec<Vec<(f32, f32)>> {
-    let mut label = vec![0u32; w * h];
+fn components(mask: &mut [bool], w: usize, h: usize) -> Vec<Vec<(f32, f32)>> {
     let mut out = Vec::new();
     let mut stack = Vec::new();
     for start in 0..w * h {
-        if !mask[start] || label[start] != 0 {
+        if !mask[start] {
             continue;
         }
-        let id = out.len() as u32 + 1;
         // Per-row min / max x of this region.
         let mut rows: std::collections::BTreeMap<usize, (usize, usize)> = Default::default();
-        label[start] = id;
+        mask[start] = false;
         stack.push(start);
         while let Some(i) = stack.pop() {
             let (x, y) = (i % w, i / w);
@@ -414,8 +464,8 @@ fn components(mask: &[bool], w: usize, h: usize) -> Vec<Vec<(f32, f32)>> {
                         continue;
                     }
                     let j = ny as usize * w + nx as usize;
-                    if mask[j] && label[j] == 0 {
-                        label[j] = id;
+                    if mask[j] {
+                        mask[j] = false;
                         stack.push(j);
                     }
                 }
@@ -653,6 +703,23 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detector_sampling_matches_reference_including_edges() {
+        for (w, h, dw, dh) in [(1, 1, 32, 32), (23, 17, 64, 32), (197, 243, 96, 128)] {
+            let raw: Vec<_> = (0..4 * w * h).map(|n| (n * 83 + n / 113) as u8).collect();
+            let img = Image::from_bgra(&raw, w, h).unwrap();
+            assert_eq!(raw.as_ptr(), img.px.as_ptr());
+            let (kx, ky) = (w as f32 / dw as f32, h as f32 / dh as f32);
+            let mut reference = vec![0.0; dw * dh * 3];
+            let mut actual = reference.clone();
+            fill(&mut reference, dw, dh, dw, dh, |u, v| ((u + 0.5) * kx - 0.5, (v + 0.5) * ky - 0.5), &img);
+            resize_detection(&img, &mut actual, dw, dh, kx, ky);
+            assert!(reference == actual);
+        }
+        assert!(Image::from_bgra(&[], 0, 0).is_err());
+        assert!(Image::from_bgra(&[0; 3], 1, 1).is_err());
+    }
 
     #[test]
     fn offline_setup_reuses_valid_files_and_repairs_same_size_corruption() {

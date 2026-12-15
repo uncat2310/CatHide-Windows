@@ -183,12 +183,16 @@ export function MaskTools(p: Props) {
         } else {
           const last = stroke.points[stroke.points.length - 1];
           if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) < Math.max(1, stroke.diameter * 0.06)) return;
-          stroke = { ...stroke, points: [...stroke.points, pt] };
+          // This point list belongs only to the ongoing gesture. The wrapper changes
+          // so long-detail rendering can detect new input without copying the whole line.
+          stroke.points.push(pt);
+          stroke = { ...stroke };
         }
         dirty = true;
       },
       up() {
         const s = stroke;
+        dirty = false;
         stroke = null;
         start = null;
         const c = latest.current.compositorRef.current;
@@ -199,10 +203,9 @@ export function MaskTools(p: Props) {
           show();
           return;
         }
-        dirty = false;
         const next = [...latest.current.item!.strokes, s];
         if (c.canCommitLive(s)) {
-          c.renderLive(s);
+          if (c.drawing !== s) c.renderLive(s);
           c.commitLive(next);
           show();
         } else {

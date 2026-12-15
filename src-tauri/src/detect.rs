@@ -98,14 +98,15 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
         .and_then(|dir| {
             // Rows from where text was detected (not from what was read: a row the main model
             // can't read at all still gets read by the Korean model), each read whole.
-            let found = crate::paddle::detect_rects(dir, bgra, width, height).ok()?;
+            let (found, original) = crate::paddle::detect_rects(dir, bgra, width, height).ok()?;
+            if found.is_empty() { return None; }
             // Vertical text (tall boxes) is read column by column; the rest row by row.
             let (tall, flat): (Vec<Rect>, Vec<Rect>) = found.into_iter().partition(|r| r.h >= 1.5 * r.w);
             let boxes: Vec<Line> = flat.into_iter().map(|rect| Line { words: vec![Word { text: "·".into(), rect, space_before: None }] }).collect();
             let mut rows = crate::translate::row_rects(&boxes);
             rows.extend(tall);
             let again = crate::paddle::recognize_rects(dir, bgra, width, height, &rows).ok();
-            again.filter(|l| !l.is_empty()).or_else(|| crate::paddle::recognize(dir, bgra, width, height).ok())
+            again.filter(|l| !l.is_empty()).or_else(|| crate::paddle::retry_boxes(dir, bgra, width, height, &original).ok())
         })
         .filter(|l| !l.is_empty());
     let paddle = read_by_paddle.is_some();
@@ -164,13 +165,17 @@ fn line_rect(l: &Line) -> Rect {
     Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
 }
 
-fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
-    let luma: Vec<u8> = bgra
+fn luminance(bgra: &[u8]) -> Vec<u8> {
+    bgra
         .as_chunks::<4>()
         .0
         .iter()
         .map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8)
-        .collect();
+        .collect()
+}
+
+fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
+    let luma = luminance(bgra);
     let mut out = decoded(luma.clone(), width, height);
     // QR codes that don't decode (blurred, cut off, stylised): their finder patterns still show.
     for rect in located_qr(luma, width, height) {
@@ -183,7 +188,7 @@ fn codes(bgra: &[u8], width: u32, height: u32) -> Vec<Code> {
 
 /// What the QR codes / barcodes in the picture say (for 识别文字: a link to open).
 pub fn code_texts(bgra: &[u8], width: u32, height: u32) -> Vec<String> {
-    let luma: Vec<u8> = bgra.as_chunks::<4>().0.iter().map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8).collect();
+    let luma = luminance(bgra);
     let Ok(found) = rxing::helpers::detect_multiple_in_luma(luma, width, height) else { return Vec::new() };
     let mut out: Vec<String> = found.iter().map(|r| r.getText().trim().to_string()).filter(|t| !t.is_empty()).collect();
     out.dedup();

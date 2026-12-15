@@ -123,6 +123,7 @@ export class MaskCompositor {
   private progs: Record<"copy" | "pixelate" | "blur" | "solid" | "blend" | "ink" | "stroke", Program>;
   private vao: WebGLVertexArrayObject;
   private buf: WebGLBuffer;
+  private vertices = new Float32Array(256);
   private empty: WebGLVertexArrayObject;
 
   // Current image
@@ -186,23 +187,31 @@ export class MaskCompositor {
     this.w = Math.max(1, Math.round(texW * s));
     this.h = Math.max(1, Math.round(texH * s));
     this.scaleY = this.h / sourceRows;
-    // Only the committed result stays allocated; the working buffers come and go (memory).
-    this.base = this.target(this.w, this.h);
+    // Unedited items display their mipmapped original. Allocate a composite on first edit.
   }
 
   /** Texture to show: the live composite while drawing, else the committed one. */
   get display(): WebGLTexture | null {
     if (!this.src) return null;
-    return (this.hasLive ? this.live : this.base)!.t;
+    return (this.hasLive ? this.live : this.base)?.t ?? this.src;
   }
 
   /** Re-render all committed strokes (after undo / redo / clear / switching image). */
   renderAll(strokes: Stroke[]) {
-    if (!this.src || !this.base) return;
+    if (!this.src) return;
     this.dropLive();
     this.free(this.under);
     this.under = null;
     this.strokes = strokes;
+    if (!strokes.length) {
+      this.free(this.base);
+      this.base = null;
+      this.ink = [];
+      for (const target of this.effects.values()) this.free(target);
+      this.effects.clear();
+      return;
+    }
+    this.base ??= this.target(this.w, this.h);
     const masks = strokes.filter((s) => !isInk(s));
     this.ink = inkLayer(strokes);
     const scratch = this.target(this.w, this.h);
@@ -220,10 +229,15 @@ export class MaskCompositor {
 
   /** Preview one in-progress stroke on top of the committed result (ink stays above masking). */
   renderLive(stroke: Stroke | null) {
-    if (!this.src || !this.base) return;
+    if (!this.src) return;
     if (!stroke) {
       this.dropLive();
       return;
+    }
+    if (!this.base) {
+      this.base = this.target(this.w, this.h);
+      const src = this.src;
+      this.pass(this.base, this.progs.copy, (u) => this.bind(0, src, u.uSrc));
     }
     this.drawing = stroke;
     this.mask ??= this.target(this.w, this.h, true);
@@ -284,6 +298,22 @@ export class MaskCompositor {
   renderFull(img: { tex: WebGLTexture; texWidth: number; texHeight: number; width: number; height: number }, strokes: Stroke[]): Uint8Array {
     const gl = this.gl;
     const { texWidth: texW, texHeight: texH } = img;
+    // OCR and ordinary exports need only the original RGBA8 texture. Read its level 0
+    // directly instead of allocating two full RGBA targets, an R8 mask and a copy pass.
+    if (!strokes.length) {
+      const f = gl.createFramebuffer();
+      if (!f) throw new Error("无法读取图片");
+      try {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, img.tex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error("无法读取图片");
+        const px = new Uint8Array(texW * texH * 4);
+        gl.readPixels(0, 0, texW, texH, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px;
+      } finally {
+        gl.deleteFramebuffer(f);
+      }
+    }
     const effects = new Map<string, Target>();
     const a = this.target(texW, texH);
     const b = this.target(texW, texH);
@@ -307,6 +337,11 @@ export class MaskCompositor {
 
   dispose() {
     this.disposeImage();
+    this.src = null;
+    for (const program of Object.values(this.progs)) this.gl.deleteProgram(program.p);
+    this.gl.deleteVertexArray(this.vao);
+    this.gl.deleteVertexArray(this.empty);
+    this.gl.deleteBuffer(this.buf);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -409,12 +444,20 @@ export class MaskCompositor {
   /** Rasterise strokes (in original px) into the mask at `scale`. */
   private strokeRunInto(m: Target, strokes: Stroke[], scale: number, scaleY = this.scaleY) {
     const gl = this.gl;
-    const data: number[] = [];
-    const seg = (a: [number, number], b: [number, number], r: number) => data.push(a[0] * scale, a[1] * scaleY, b[0] * scale, b[1] * scaleY, 0, 0, r, 0);
+    // Write into reusable storage instead of allocating a JS array + Float32Array every frame.
+    const count = strokes.reduce((n, s) => n + (s.rect ? 1 : s.tool === "arrow" ? 4 : Math.max(1, s.points.length - 1)), 0) * 8;
+    if (this.vertices.length < count) this.vertices = new Float32Array(Math.max(count, this.vertices.length * 2));
+    const data = this.vertices;
+    let used = 0;
+    const vertex = (x: number, y: number, u: number, v: number, a: number, b: number, radius: number, kind: number) => {
+      data[used++] = x; data[used++] = y; data[used++] = u; data[used++] = v;
+      data[used++] = a; data[used++] = b; data[used++] = radius; data[used++] = kind;
+    };
+    const seg = (a: [number, number], b: [number, number], r: number) => vertex(a[0] * scale, a[1] * scaleY, b[0] * scale, b[1] * scaleY, 0, 0, r, 0);
     for (const s of strokes) {
       if (s.rect) {
         const { x, y, w, h } = s.rect;
-        data.push(x * scale, y * scaleY, (x + w) * scale, (y + h) * scaleY, 0, 0, 0, 1);
+        vertex(x * scale, y * scaleY, (x + w) * scale, (y + h) * scaleY, 0, 0, 0, 1);
         continue;
       }
       const r = Math.max(0.5, (s.diameter * scale) / 2);
@@ -425,7 +468,7 @@ export class MaskCompositor {
         if (pts.length < 2 || Math.hypot(b[0] - a[0], b[1] - a[1]) <= 0.5) continue;
         const { base, heads } = arrowParts(a, b, s.diameter);
         seg(a, base, r);
-        for (const [p0, p1, p2] of heads) data.push(p0[0] * scale, p0[1] * scaleY, p1[0] * scale, p1[1] * scaleY, p2[0] * scale, p2[1] * scaleY, 0, 2);
+        for (const [p0, p1, p2] of heads) vertex(p0[0] * scale, p0[1] * scaleY, p1[0] * scale, p1[1] * scaleY, p2[0] * scale, p2[1] * scaleY, 0, 2);
         continue;
       }
       if (pts.length === 1) seg(pts[0], pts[0], r);
@@ -435,17 +478,17 @@ export class MaskCompositor {
     gl.viewport(0, 0, m.w, m.h);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (!data.length) return;
+    if (!used) return;
     const prog = this.progs.stroke;
     gl.useProgram(prog.p);
     gl.uniform2f(prog.u.uOut, m.w, m.h);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW, 0, used);
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.MAX);
     gl.blendFunc(gl.ONE, gl.ONE);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, data.length / 8);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, used / 8);
     gl.disable(gl.BLEND);
     gl.blendEquation(gl.FUNC_ADD);
     gl.bindVertexArray(this.empty);
