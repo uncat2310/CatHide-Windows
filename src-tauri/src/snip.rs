@@ -1932,6 +1932,7 @@ impl Overlay {
         let (w, h) = (sel.right - sel.left, sel.bottom - sel.top);
         if w < 2 || h < 2 { return; }
         let bgra = unsafe { crop(self.src.pixels(), self.w, sel.left, sel.top, sel.right, sel.bottom) };
+        unsafe { SetTimer(Some(self.hwnd), MASK_TIMER, 30_000, None); }
         let handle = self.hwnd.0 as isize;
         self.privacy = Privacy::Reading(crate::quick::start(bgra, w as u32, h as u32, move || unsafe {
             let _ = PostMessageW(Some(HWND(handle as *mut _)), WM_APP_MASK, WPARAM(0), LPARAM(0));
@@ -1941,6 +1942,7 @@ impl Overlay {
     fn take_mask(&mut self) {
         let (Privacy::Reading(scan), Some(sel)) = (&self.privacy, self.sel) else { return };
         if let Ok(result) = scan.result.try_recv() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), MASK_TIMER); }
             self.privacy = Privacy::complete(result, sel, self.marks.len());
         }
     }
@@ -2582,6 +2584,7 @@ fn edge_cursor(e: u8) -> PCWSTR {
     }
 }
 
+const MASK_TIMER: usize = 9;
 const TIP_TIMER: usize = 1;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2606,16 +2609,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(1);
         }
         WM_MOUSEMOVE => {
-            let before = with(|o| o.hovered).flatten();
-            with(|o| o.mouse_move(point(lp)));
-            let after = with(|o| o.hovered).flatten();
+            let Some((before, after, changed)) = with(|o| {
+                let (button, hover) = (o.hovered, o.hover);
+                o.mouse_move(point(lp));
+                // The pointer itself is drawn by Windows. While hovering a static selection,
+                // rebuilding and copying the entire virtual desktop changes no pixels.
+                let changed = hover != o.hover || button != o.hovered || o.dragging_anything()
+                    || o.arrow_start.is_some() || o.seg_drag;
+                (button, o.hovered, changed)
+            }) else { return LRESULT(0) };
             if after != before {
                 let _ = KillTimer(Some(hwnd), TIP_TIMER);
                 if after.is_some() {
                     SetTimer(Some(hwnd), TIP_TIMER, 600, None);
                 }
             }
+            if changed { redraw(); }
+        }
+        WM_TIMER if wp.0 == MASK_TIMER => {
+            let _ = KillTimer(Some(hwnd), MASK_TIMER);
+            with(|o| {
+                if matches!(o.privacy, Privacy::Reading(_)) {
+                    o.privacy = Privacy::Blocked("识别中断或超时");
+                }
+            });
             redraw();
+            return LRESULT(0);
         }
         WM_TIMER if wp.0 == TEST_TIMER => {
             let _ = KillTimer(Some(hwnd), TEST_TIMER);

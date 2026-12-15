@@ -247,9 +247,13 @@ Windows 首次构建会优先复用本机已校验的识别组件，缺少时从
 npm install
 npm run tauri dev                    # 开发运行
 npx tauri build --no-bundle          # 生成 src-tauri/target/release/cathide.exe
-node --test tests/*.test.mjs         # 截图导出和长图裁剪测试（Node.js 24）
+node --test tests/*.test.mjs         # 截图导出、长图裁剪与敏感信息规则（Node.js 24）
 cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets
+# 本机已安装中文 OCR 语言包并准备好本地模型时，可单独运行实机基准
+cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib local_ocr_benchmark -- --ignored --nocapture
 ```
+
+基准使用 tests/ocr 下的四张合成图片，覆盖浅色、深色、楷体和小字，含测试用二维码。默认从本机应用目录读取组件，或用 CATHIDE_OCR_DIR 指定组件目录。输出单位为微秒，包含首次模型加载。快捷打码一项统计提交本地任务到返回遮挡框，不含按键操作、窗口重绘和剪贴板写入。
 
 ## 致谢
 
@@ -258,6 +262,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets
 - [Tauri](https://tauri.app/)、[React](https://react.dev/)、[Vite](https://vite.dev/)、[TypeScript](https://www.typescriptlang.org/)：应用框架与界面
 - [Lucide](https://lucide.dev/)：图标
 - [glisse](https://glisse.kelvinzhang.com)：精修主界面的液态玻璃组件
+- [QuickJS](https://github.com/quickjs-ng/quickjs) 和 [rquickjs](https://github.com/DelSkayn/rquickjs) 在本机运行与精修共用的敏感信息规则，无需额外打开浏览器窗口。
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)：增强识别的文字检测与识别模型（含韩文模型）
 - [RapidOCR](https://github.com/RapidAI/RapidOCR)：PaddleOCR 模型的 ONNX 版本与处理流程参考
 - [ONNX Runtime](https://onnxruntime.ai/)：在本机运行识别模型

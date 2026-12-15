@@ -15,7 +15,8 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
   let top = 0, rows = 0;
   let committed: Stroke[] | null = null;
   let live: Stroke | null = null;
-  const painter = new MaskCompositor(renderer.gl);
+  let painter: MaskCompositor | null = null;
+  let canvas: OffscreenCanvas | null = null;
   const local = (s: Stroke): Stroke => ({
     ...s,
     points: s.points.map(([x, y]) => [x, y - top]),
@@ -38,20 +39,33 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
     if (range.last <= range.first || range.last - range.first > length) return null;
     if (!strip || range.first < top || range.last > top + rows) {
       const offset = Math.max(0, Math.min(height - length, Math.floor((range.first + range.last - length) / 2)));
-      const canvas = new OffscreenCanvas(width, length);
+      if (!canvas || canvas.height !== length) canvas = new OffscreenCanvas(width, length);
       const g = canvas.getContext("2d");
       if (!g) return null;
+      g.globalCompositeOperation = "copy";
       g.drawImage(bitmap, 0, offset, width, length, 0, 0, width, length);
-      if (strip) renderer.deleteTexture(strip);
-      strip = renderer.createImageTexture(canvas);
+      if (strip && rows === length) {
+        const gl = renderer.gl;
+        gl.bindTexture(gl.TEXTURE_2D, strip);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+        gl.generateMipmap(gl.TEXTURE_2D);
+      } else {
+        if (strip) renderer.deleteTexture(strip);
+        strip = renderer.createImageTexture(canvas);
+      }
       top = offset;
       rows = length;
-      painter.setSource(strip, width, rows, width, height, rows);
+      painter?.setSource(strip, width, rows, width, height, rows);
       committed = null;
       live = null;
     }
     let tex = strip;
     if (image.tex !== item.tex && (main.strokes.length || main.drawing)) {
+      if (!painter) {
+        painter = new MaskCompositor(renderer.gl);
+        painter.setSource(strip, width, rows, width, height, rows);
+      }
       if (committed !== main.strokes) {
         painter.renderAll(main.strokes.map(local));
         committed = main.strokes;
@@ -70,6 +84,7 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
     renderer.detail = undefined;
     bitmap?.close();
     if (strip) renderer.deleteTexture(strip);
-    painter.dispose();
+    painter?.dispose();
+    if (canvas) canvas.width = 0;
   };
 }

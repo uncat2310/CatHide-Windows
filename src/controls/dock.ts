@@ -34,7 +34,7 @@ interface Tile {
 export class DockController {
   /** Pointer position in the strip's content coordinates. */
   private x: number | null = null;
-  /** Pointer away and every tile back at rest: nothing to do until the pointer returns. */
+  /** Settled tiles need no layout work until a pointer or layout change. */
   private idle = false;
   /** While a context menu is open the arch stays at rest. */
   private frozen = false;
@@ -44,7 +44,7 @@ export class DockController {
   private off: (() => void)[] = [];
 
   constructor(
-    engine: GlassEngine,
+    private engine: GlassEngine,
     hoverArea: HTMLElement,
     private strip: HTMLElement,
     private onScrub: (index: number) => void,
@@ -55,25 +55,29 @@ export class DockController {
       if (this.frozen) return;
       if (e.pointerType !== "touch" || this.scrubbing) {
         this.x = toContent(e.clientX);
-        this.idle = false;
+        this.invalidate();
       }
       if (this.scrubbing) this.scrubTo(this.x!);
     });
     on(hoverArea, "pointerleave", () => {
-      if (!this.scrubbing) this.x = null;
+      if (!this.scrubbing) {
+        this.x = null;
+        this.invalidate();
+      }
     });
     on(strip, "pointerdown", (e) => {
       if (e.button > 0) return;
       e.preventDefault();
       strip.setPointerCapture(e.pointerId);
       this.scrubbing = true;
-      this.idle = false;
+      this.invalidate();
       this.x = toContent(e.clientX);
       this.scrubTo(this.x);
     });
     const end = (e: PointerEvent) => {
       if (!this.scrubbing) return;
       this.scrubbing = false;
+      this.invalidate();
       const r = hoverArea.getBoundingClientRect();
       const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top - 40 || e.clientY > r.bottom;
       if (e.type === "pointercancel" || e.pointerType === "touch" || outside) this.x = null;
@@ -86,22 +90,27 @@ export class DockController {
     // (A class change, e.g. a new current tile, only needs one more frame.)
     const mo = new MutationObserver((records) => {
       if (records.some((r) => r.type === "childList" || r.attributeName === "data-index")) this.stale = true;
-      this.idle = false;
+      this.invalidate();
     });
     mo.observe(strip, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "data-index"] });
     const ro = new ResizeObserver(() => {
       this.stale = true;
-      this.idle = false;
+      this.invalidate();
     });
     ro.observe(strip);
     this.off.push(() => mo.disconnect(), () => ro.disconnect());
     this.off.push(engine.addTicker(() => this.tick()));
   }
 
+  private invalidate() {
+    this.idle = false;
+    this.engine.wake();
+  }
+
   setFrozen(frozen: boolean) {
     this.frozen = frozen;
     if (frozen) this.x = null;
-    this.idle = false;
+    this.invalidate();
   }
 
   destroy() {
@@ -169,14 +178,17 @@ export class DockController {
       return d < 1 ? 1 + (MAX_SCALE - 1) * 0.5 * (1 + Math.cos(Math.PI * d)) : 1;
     });
     const extra = tiles.map((t, i) => t.width * (base[i] - 1));
+    // The influence radius only covers a few neighbours, even with hundreds of pages.
+    const active: number[] = [];
+    extra.forEach((width, i) => { if (width > 0) active.push(i); });
     const magnified = (p: number) => {
       let r = p;
-      for (let j = 0; j < tiles.length; j++) if (extra[j] > 0) r += extra[j] * Math.min(1, Math.max(0, (p - tiles[j].left) / tiles[j].width));
+      for (const j of active) r += extra[j] * Math.min(1, Math.max(0, (p - tiles[j].left) / tiles[j].width));
       return r;
     };
     const anchor = x == null ? 0 : magnified(x) - x;
 
-    let settled = x == null;
+    let settled = true;
     tiles.forEach((t, i) => {
       const c = t.left + t.width / 2;
       const shift = x == null ? 0 : magnified(c) - c - anchor;
@@ -213,5 +225,6 @@ export class DockController {
       }
     });
     if (settled) this.idle = true;
+    else this.engine.wake();
   }
 }

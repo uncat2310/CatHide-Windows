@@ -1,6 +1,6 @@
 [package]
 name = "cathide"
-version = "3.4.7"
+version = "3.4.8"
 description = "猫猫藏藏 CatHide - Windows 版图片打码工具"
 edition = "2021"
 
@@ -31,6 +31,7 @@ exr = { version = "1.74", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 sha2 = "0.10"
 flate2 = "1"
+rquickjs = { version = "0.11", default-features = false, features = ["std"] }
 # The WebView2 interface Tauri already uses, for its memory-saving mode while minimised.
 webview2-com = "0.39"
 # WinRT async status (already part of the windows crate's dependency tree).

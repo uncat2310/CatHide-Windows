@@ -37,20 +37,20 @@ export class GlassEngine {
   view: View = { x: 0, y: 0, zoom: 1, fit: 1, mode: "fit" };
   image: SceneImage | null = null;
   /** Opacity of the app background around the image (< 1 lets the Acrylic window backdrop show through). */
-  backdropAlpha = 1;
+  private alpha = 1;
+  get backdropAlpha() { return this.alpha; }
+  set backdropAlpha(value: number) {
+    if (value === this.alpha) return;
+    this.alpha = value;
+    this.force = true;
+  }
 
   private tickers = new Set<Ticker>();
   private viewListeners = new Set<ViewListener>();
   private theme: Theme;
-  private lastKey = "";
   private _force = true;
   private raf = 0;
   private last = performance.now();
-  /** Frames in a row in which nothing moved: after a second of that the loop stops asking for
-   * frames and only looks a few times a second (an idle window costs next to no CPU or GPU)
-   * until something happens. */
-  private quiet = 0;
-  private sleeping = 0;
   private bottomInset = 74;
   private glide: { from: View; p: number } | null = null;
   private cleanup: (() => void)[] = [];
@@ -72,27 +72,16 @@ export class GlassEngine {
     this.cleanup.push(() => ro.disconnect(), () => mo.disconnect(), () => mq.removeEventListener("change", onScheme));
     this.attachPanZoom();
 
+    // Inputs and scene changes request a single frame, coalescing multiple events.
+    // Animations schedule their successor, so idle windows need no DOM observer or timer.
     const loop = (now: number) => {
+      this.raf = 0;
       this.frame(now);
-      if (this.quiet > QUIET && !this._force) this.sleeping = window.setTimeout(() => ((this.sleeping = 0), (this.raf = requestAnimationFrame(loop))), IDLE_POLL);
-      else this.raf = requestAnimationFrame(loop);
     };
-    // Anything the user does, any animation or change to the page: back to every frame at once.
-    const wake = () => {
-      this.quiet = 0;
-      if (!this.sleeping) return;
-      clearTimeout(this.sleeping);
-      this.sleeping = 0;
-      this.last = performance.now();
-      this.raf = requestAnimationFrame(loop);
+    this.wake = () => {
+      if (!this.raf) this.raf = requestAnimationFrame(loop);
     };
-    const events = ["pointerdown", "pointermove", "pointerup", "wheel", "keydown", "keyup", "transitionrun", "animationstart", "focusin", "dragover", "drop"];
-    for (const t of events) window.addEventListener(t, wake, { capture: true, passive: true });
-    const changes = new MutationObserver(wake);
-    changes.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
-    this.cleanup.push(() => events.forEach((t) => window.removeEventListener(t, wake, { capture: true })), () => changes.disconnect());
-    this.wake = wake;
-    this.raf = requestAnimationFrame(loop);
+    this.wake();
   }
 
   /** Back to drawing every frame (something is about to change). */
@@ -109,13 +98,14 @@ export class GlassEngine {
 
   destroy() {
     cancelAnimationFrame(this.raf);
-    clearTimeout(this.sleeping);
+    this.wake = () => {};
     this.cleanup.forEach((f) => f());
   }
 
   // ---- registration ----
   addTicker(fn: Ticker) {
     this.tickers.add(fn);
+    this.wake();
     return () => void this.tickers.delete(fn);
   }
   onView(fn: ViewListener) {
@@ -202,6 +192,7 @@ export class GlassEngine {
   fitSmoothly() {
     if (!this.image || this.view.mode === "fit") return this.fit();
     this.glide = { from: { ...this.view }, p: 0 };
+    this.wake();
   }
 
   private fittedView(): View {
@@ -322,6 +313,7 @@ export class GlassEngine {
   }
 
   private emitView() {
+    this.force = true;
     for (const fn of this.viewListeners) fn(this.view);
   }
 
@@ -347,6 +339,7 @@ export class GlassEngine {
       if (e.button === 0 && !this.spaceDown && this.tool?.down(e)) {
         c.setPointerCapture(e.pointerId);
         drawing = true;
+        this.wake();
         return;
       }
       // Right / middle drag, or Space + left drag, moves the picture: one zoomed in, or a long
@@ -360,6 +353,7 @@ export class GlassEngine {
     const move = (e: PointerEvent) => {
       if (drawing) {
         this.tool?.move(e);
+        this.wake();
       } else if (pan) {
         this.panBy(e.clientX - pan.x, e.clientY - pan.y);
         pan = { x: e.clientX, y: e.clientY };
@@ -413,7 +407,7 @@ export class GlassEngine {
   }
 
   private frame(now: number) {
-    const dt = Math.min(0.05, (now - this.last) / 1000);
+    const dt = clamp((now - this.last) / 1000, 0, 0.05);
     this.last = now;
     const panning = this.keyPan.dx !== 0 || this.keyPan.dy !== 0;
     const moving = stepSprings(dt) || this.glide != null || panning;
@@ -421,22 +415,12 @@ export class GlassEngine {
     if (panning) this.stepKeyPan(dt);
     for (const t of this.tickers) t(dt);
 
-    const v = this.view;
-    const key = `${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zoom.toFixed(4)}|${this.backdropAlpha}`;
-    if (!this.force && key === this.lastKey) {
-      if (!moving) this.quiet++;
-      return;
-    }
-    this.quiet = 0;
-    this.lastKey = key;
+    if (moving) this.wake();
+    if (!this.force) return;
     this.force = false;
-    this.renderer.render({ image: this.image, view: v, theme: this.theme, backdropAlpha: this.backdropAlpha });
+    this.renderer.render({ image: this.image, view: this.view, theme: this.theme, backdropAlpha: this.backdropAlpha });
   }
 }
-
-/** Frames without change (about a second) before the loop rests, and how often it looks then (ms). */
-const QUIET = 60;
-const IDLE_POLL = 200;
 
 function rgb(v: string, fallback: string): [number, number, number] {
   const hex = (v.trim() || fallback).replace("#", "");
