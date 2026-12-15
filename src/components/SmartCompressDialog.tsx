@@ -21,24 +21,33 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
       return false;
     }
   });
-  const [results, setResults] = useState<Partial<Record<"full" | "half", CompressResult>>>({});
+  const [ready, setReady] = useState<{ key: string; result: CompressResult } | null>(null);
   const [size, setSize] = useState<[number, number] | null>(null);
   const [failed, setFailed] = useState(false);
   const canvas = useRef<Promise<OffscreenCanvas> | null>(null);
+  const jobs = useRef<Partial<Record<"full" | "half", Promise<CompressResult>>>>({});
   const key = halve ? "half" : "full";
-  const result = results[key];
+  const result = ready?.key === key ? ready.result : null;
 
   useEffect(() => {
-    if (results[key]) return;
     let live = true;
-    canvas.current ??= render();
-    canvas.current
-      .then(async (c) => {
-        if (live) setSize([c.width, c.height]);
-        const r = await smartCompress(c, halve);
-        if (live) setResults((m) => ({ ...m, [key]: r }));
-      })
-      .catch(() => live && setFailed(true));
+    setFailed(false);
+    canvas.current ??= render().then(c => {
+      setSize([c.width, c.height]);
+      return c;
+    });
+    // Rapidly switching sizes reuses each pending encode as well as the rendered source.
+    const source = canvas.current;
+    jobs.current[key] ??= source.then(c => smartCompress(c, halve));
+    void jobs.current[key].then(
+      result => { if (live) setReady({ key, result }); },
+      () => {
+        if (live) {
+          delete jobs.current[key];
+          setFailed(true);
+        }
+      },
+    );
     return () => {
       live = false;
     };
@@ -48,7 +57,7 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
-      else if (e.key === "Enter" && result) onCopy(result);
+      else if (e.key === "Enter" && result && !(e.target instanceof HTMLButtonElement) && !e.repeat) onCopy(result);
     };
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
@@ -66,14 +75,14 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog compress acrylic" role="dialog" aria-labelledby="compress-title">
+      <div className="dialog compress acrylic soft-scroll" role="dialog" aria-modal="true" aria-labelledby="compress-title">
         <h2 id="compress-title" className="compress-title">
           <Minimize2 size={16} strokeWidth={2.2} />
           智能压缩
         </h2>
 
         {result ? (
-          <div className="compress-summary">
+          <div className="compress-summary" role="status">
             <div className="compress-sizes">
               <span className="was">{formatBytes(result.originalBytes)}</span>
               <ArrowRight size={14} strokeWidth={2.2} />
@@ -93,23 +102,27 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
             <small>{formatReason(result.format, result.content)}</small>
           </div>
         ) : (
-          <div className="compress-summary working">{failed ? "这张图片无法压缩。" : <span className="spin-row">正在比较不同格式和质量…</span>}</div>
+          <div className="compress-summary working" role="status">{failed ? "这张图片无法压缩。" : <span className="spin-row">正在比较不同格式和质量…</span>}</div>
         )}
 
-        <label className="check-row">
-          <input type="checkbox" checked={halve} onChange={(e) => toggle(e.target.checked)} />
-          <span>
-            尺寸缩小一半
-            {size && (
-              <small>
-                {size[0]} × {size[1]} → {Math.floor(size[0] / 2)} × {Math.floor(size[1] / 2)}，高分屏截图发聊天时看起来差不多，体积明显更小
-              </small>
-            )}
-          </span>
-        </label>
+        {size && Math.min(...size) < 2 ? (
+          <small>图片的宽或高只有 1 像素，保留原尺寸。</small>
+        ) : (
+          <label className="check-row">
+            <input type="checkbox" checked={halve} onChange={(e) => toggle(e.target.checked)} />
+            <span>
+              尺寸缩小一半
+              {size && (
+                <small>
+                  {size[0]} × {size[1]} → {Math.floor(size[0] / 2)} × {Math.floor(size[1] / 2)} 像素
+                </small>
+              )}
+            </span>
+          </label>
+        )}
 
         <div className="compress-foot">
-          <small>打码会先合成到图片里，原文件不会被修改。</small>
+          <small>导出时合成打码，保留原文件。</small>
           <div className="dialog-buttons">
             <button className="btn" onClick={onClose}>
               取消

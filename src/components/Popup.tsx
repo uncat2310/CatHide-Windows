@@ -1,5 +1,5 @@
-import { Copy, Languages, Pin, PinOff, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Copy, Languages, Pin, PinOff, TextSelect, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { codeOfTarget, type TargetLang } from "../lib/translate";
 import { LangPicker } from "./LangPicker";
 
@@ -43,6 +43,8 @@ export function Popup() {
   /** 识别文字: reading, then the text to look over and edit; translating it switches to "translate". */
   const [ocr, setOcr] = useState<{ busy: boolean; provider: string; codes: string[] } | null>(null);
   const job = useRef(0);
+  const copiedTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
   const box = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(pinned);
   pinnedRef.current = pinned;
@@ -73,7 +75,10 @@ export function Popup() {
     const keep = (...fs: (() => void)[]) => fs.forEach((f) => (gone ? f() : off.push(f)));
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
+      let received = false;
       const take = (m: Show) => {
+        if (gone) return;
+        received = true;
         setCopied(false);
         // A button clicked last time keeps no focus ring into this showing.
         (document.activeElement as HTMLElement | null)?.blur?.();
@@ -97,7 +102,7 @@ export function Popup() {
         }),
       );
       const first = await invoke<Show | null>("popup_text");
-      if (first) take(first);
+      if (first && !received) take(first);
     })();
     return () => {
       gone = true;
@@ -123,24 +128,35 @@ export function Popup() {
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    const fit = () => void invoke("popup_resize", { height: Math.ceil(el.getBoundingClientRect().height) });
-    fit();
+    let lastHeight = 0;
+    const fit = () => {
+      const height = Math.max(120, Math.min(560, Math.ceil(el.getBoundingClientRect().height)));
+      if (height === lastHeight) return;
+      lastHeight = height;
+      void invoke("popup_resize", { height });
+    };
     const ro = new ResizeObserver(fit);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
+  // The source stays fixed while a translation streams in.
+  const rows = useMemo(() => {
+    const max = ocr ? 12 : 4;
+    return Math.min(max, Math.max(ocr ? 3 : 1, Math.ceil(original.length / 34), original.split("\n", max).length));
+  }, [original, ocr]);
   const shown = view.kind === "done" ? view.result.text : view.kind === "busy" ? view.text : "";
-  const copy = () =>
-    void navigator.clipboard.writeText(shown).then(() => {
+  const copy = (text: string) =>
+    void navigator.clipboard.writeText(text).then(() => {
+      window.clearTimeout(copiedTimer.current);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
+      copiedTimer.current = window.setTimeout(() => setCopied(false), 1200);
     });
 
   return (
     <div className="popup" ref={box}>
       <header data-tauri-drag-region>
-        <Languages size={14} strokeWidth={2} />
+        {ocr ? <TextSelect size={16} /> : <Languages size={16} />}
         <span data-tauri-drag-region>{ocr ? (ocr.busy ? "正在识别文字…" : "识别出的文字") : view.kind === "done" ? `翻译 → ${view.result.target}` : "翻译"}</span>
         {(ocr ? !ocr.busy && ocr.provider : view.kind === "done") && <small data-tauri-drag-region>{ocr ? ocr.provider : view.kind === "done" ? view.result.provider : ""}</small>}
         <button className="icon-btn" onClick={() => setPinned(!pinned)} aria-pressed={pinned} aria-label={pinned ? "取消固定" : "固定"} data-tip={pinned ? "取消固定" : "固定（点别处不关闭）"}>
@@ -152,9 +168,10 @@ export function Popup() {
       </header>
       <textarea
         className="popup-original soft-scroll"
+        aria-label={ocr ? "识别出的文字" : "翻译原文"}
         value={original}
-        rows={Math.min(ocr ? 12 : 4, Math.max(ocr ? 3 : 1, original.split("\n").length, Math.ceil(original.length / 34)))}
-        onChange={(e) => setOriginal(e.target.value)}
+        rows={rows}
+        onChange={(e) => { setOriginal(e.target.value); setCopied(false); }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
@@ -167,7 +184,7 @@ export function Popup() {
       />
       {((view.kind === "busy" && !view.text) || ocr?.busy) && <div className="tp-busy" aria-busy="true" />}
       {ocr && ocr.codes.length > 0 && (
-        <div className="popup-codes">
+        <div className="popup-codes soft-scroll">
           {ocr.codes.map((c) => (
             <div key={c} className="popup-code">
               <span title={c}>二维码：{c}</span>
@@ -190,18 +207,18 @@ export function Popup() {
             <Languages size={13} strokeWidth={2} />
             翻译
           </button>
-          <button className="btn small primary" disabled={!original.trim()} onClick={() => void navigator.clipboard.writeText(original).then(() => (setCopied(true), window.setTimeout(() => setCopied(false), 1200)))}>
+          <button className="btn small primary" disabled={!original.trim()} onClick={() => copy(original)}>
             <Copy size={13} strokeWidth={2} />
             {copied ? "已复制" : "复制文字"}
           </button>
         </footer>
       )}
       {shown && <p className="popup-text soft-scroll">{shown}</p>}
-      {view.kind === "error" && <p className="popup-error">{view.message}</p>}
+      {view.kind === "error" && <p className="popup-error soft-scroll" role="alert">{view.message}</p>}
       {!ocr && view.kind !== "idle" && (
         <footer>
           <LangPicker value={lang} onPick={(t) => void translate(original, t)} />
-          {view.kind === "done" && <button className="btn small primary" onClick={copy}>
+          {view.kind === "done" && <button className="btn small primary" onClick={() => copy(shown)}>
             <Copy size={13} strokeWidth={2} />
             {copied ? "已复制" : "复制译文"}
           </button>}

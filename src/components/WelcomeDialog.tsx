@@ -30,20 +30,21 @@ export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: ()
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   });
+  const [ocr, translate, , , , edit, mask] = prefs.snipKeys.map(code => String.fromCharCode(code));
   const features = [
-    { icon: <Camera size={17} strokeWidth={2} />, title: "按快捷键截图", text: "框选区域或点选窗口，回车复制；O 识别文字，T 翻译。" },
-    { icon: <EyeOff size={17} strokeWidth={2} />, title: "打码与自动识别", text: "拖入图片或 PDF，一键找出手机号、地址、二维码等。" },
-    { icon: <Languages size={17} strokeWidth={2} />, title: "识别文字与翻译", text: "文字在本机识别，默认用免费的翻译服务。" },
-    { icon: <Minimize2 size={17} strokeWidth={2} />, title: "智能压缩", text: "发图更小，看起来不变。" },
+    { icon: <Camera size={17} strokeWidth={2} />, title: "按快捷键截图", text: `框选区域或点选窗口，按 Enter 复制，按 ${edit} 进入精修。` },
+    { icon: <EyeOff size={17} strokeWidth={2} />, title: "打码与自动识别", text: `截图或精修时按 ${mask}，在本机查找手机号、地址和二维码等。` },
+    { icon: <Languages size={17} strokeWidth={2} />, title: "识别文字与翻译", text: `按 ${ocr} 提取文字，按 ${translate} 翻译。可在设置里更换翻译服务。` },
+    { icon: <Minimize2 size={17} strokeWidth={2} />, title: "智能压缩", text: "导出前比较文件大小和尺寸，选择是否缩小图片。" },
   ];
   return (
     <div className="scrim">
-      <div className="dialog welcome acrylic" role="dialog" aria-labelledby="welcome-title">
+      <div className="dialog welcome acrylic soft-scroll" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
         <header className="welcome-head">
           <img src={appIcon} alt="" width={56} height={56} draggable={false} />
           <span>
             <h2 id="welcome-title">欢迎使用猫猫藏藏</h2>
-            <small>截图、打码、识别文字，图片全部在本机处理。</small>
+            <small>截图和自动打码都在本机完成。</small>
           </span>
         </header>
         <ul className="welcome-features">
@@ -57,7 +58,7 @@ export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: ()
             </li>
           ))}
         </ul>
-        <div className="settings-sec">
+        <div className="sc-card">
           <SnipKey compact>截图 / 录屏快捷键</SnipKey>
           {prefs.available && (
             <>

@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronLeft, ChevronRight, FileX2, Images, Plus, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DockController } from "../controls/dock";
 import { useEngine } from "../engine/EngineContext";
 import { Glass } from "./Glass";
@@ -102,13 +102,13 @@ function Dock(p: Props) {
       return p.current < f || p.current >= f + size ? Math.max(0, Math.min(p.current - Math.floor(size / 2), n - size)) : f;
     });
   }, [p.current, size, n]);
-  const shown = p.tiles.slice(first, first + size);
+  const shown = useMemo(() => p.tiles.slice(first, first + size), [p.tiles, first, size]);
 
   const need = p.onNeedThumbs;
   useEffect(() => {
     const missing = shown.map((t, k) => (t.thumb ? -1 : first + k)).filter((i) => i >= 0);
     if (missing.length) need(missing);
-  });
+  }, [shown, first, need]);
 
   const ctxTile = ctx ? p.tiles[ctx.i] : null;
 
