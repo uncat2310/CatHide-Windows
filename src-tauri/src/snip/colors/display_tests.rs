@@ -304,3 +304,32 @@ fn reflow_preserves_existing_ink_and_hit_testing() {
         }
     }
 }
+
+#[test]
+fn color_shortcut_uses_key_position_even_if_mouse_move_is_pending() {
+    let left = rect(-960, -240, 960, 720);
+    let right = rect(0, 0, 1280, 800);
+    let mut o = mock(&[left, right]);
+    o.monitors[1].dpi = 192;
+    let previous = pt(1200, 760);
+    fill(&mut o, rect(previous.x, previous.y, 1, 1), color);
+    let last = local(&o, previous.x, previous.y);
+    o.mouse_move(last);
+    for r in [left, right] {
+        for x in [r.left, r.left + 1, r.right - 2, r.right - 1] {
+            for y in [r.top, r.top + 1, r.bottom - 2, r.bottom - 1] {
+                fill(&mut o, rect(x, y, 1, 1), color);
+                let packed = (y as u32 & 0xffff) << 16 | (x as u32 & 0xffff);
+                assert_eq!(
+                    o.shortcut_pixel(point(LPARAM(packed as isize))),
+                    color(x, y)
+                );
+            }
+        }
+    }
+    // Neither the gap above the primary screen nor an out-of-range point
+    // should turn into a clamped edge pixel.
+    for p in [pt(10, -20), pt(right.right, right.bottom)] {
+        assert_eq!(o.shortcut_pixel(p), color(previous.x, previous.y));
+    }
+}

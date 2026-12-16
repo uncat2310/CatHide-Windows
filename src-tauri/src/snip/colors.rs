@@ -83,6 +83,19 @@ impl Overlay {
         }
     }
 
+    fn shortcut_pixel(&self, screen: POINT) -> [u8; 3] {
+        let p = POINT {
+            x: screen.x - self.origin.x,
+            y: screen.y - self.origin.y,
+        };
+        let p = if self.monitors.iter().any(|m| contains(&m.rect, p)) {
+            p
+        } else {
+            self.mouse
+        };
+        self.pixel(p.x, p.y)
+    }
+
     pub(super) fn pick_color(&mut self) {
         if !matches!(self.drag, Drag::None)
             || self.pressed.is_some()
@@ -92,7 +105,10 @@ impl Overlay {
             return;
         }
         let Some(r) = self.sel else {
-            self.copy_color(value(self.pixel(self.mouse.x, self.mouse.y), 0));
+            // A key can arrive before the final WM_MOUSEMOVE. Use the position at
+            // key-down, not the previous move or a later live cursor position.
+            let screen = point(LPARAM(unsafe { GetMessagePos() } as isize));
+            self.copy_color(value(self.shortcut_pixel(screen), 0));
             return;
         };
         self.tip = None;
