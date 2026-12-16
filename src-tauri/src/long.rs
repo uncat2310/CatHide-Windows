@@ -26,7 +26,7 @@ static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 
 /// Captures `area` (virtual-screen pixels) scrolling down; `done` gets the stitched RGBA picture.
 pub fn capture(area: RECT, done: impl FnOnce(Capture) + Send + 'static) {
-    let activity = crate::Activity::start();
+    let Some(activity) = crate::GATE.start() else { return };
     // Prevent overlapping capture sessions from sharing a stop flag.
     if ACTIVE.swap(true, Ordering::AcqRel) { return done(Err("已有长截图正在进行")); }
     STOP.store(false, Ordering::Relaxed);

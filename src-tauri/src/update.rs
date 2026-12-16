@@ -8,6 +8,9 @@
 //! contacted, and nothing about the user is sent: a fixed User-Agent and the request itself.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+mod download;
+pub use download::{has_pending, prepare};
 
 const API: &str = "https://api.github.com/repos/uncat2310/CatHide-Windows/releases/latest";
 /// Pages the app may open in the browser.
@@ -29,6 +32,8 @@ pub struct Release {
     pub exe_size: u64,
     #[serde(skip)]
     sums_url: String,
+    #[serde(skip)]
+    checksum: Arc<OnceLock<String>>,
 }
 
 /// This build's version; `CATHIDE_FAKE_VERSION` pretends to be another one (used to test updating).
@@ -100,16 +105,43 @@ pub fn latest() -> Result<Release, String> {
         exe_url,
         exe_size: exe["size"].as_u64().unwrap_or(0),
         sums_url,
+        checksum: Arc::default(),
     })
 }
 
-/// A failed download or a cancelled restart must not leave a partial executable around.
-struct Pending(PathBuf);
+#[derive(Default)]
+pub struct Backoff(u8);
 
-impl Drop for Pending {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl Backoff {
+    pub fn next_delay(&mut self) -> u64 {
+        let delay = [5, 15, 30, 60, 120, 300][self.0 as usize];
+        self.0 = (self.0 + 1).min(5);
+        delay
     }
+
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.0 != 0
+    }
+}
+
+pub fn sleep(seconds: u64, retry: bool) {
+    use windows::Networking::Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler};
+    // Only subscribe while backing off. A network transition can wake us early,
+    // but we still retry on a timer when Windows reports no connectivity change.
+    let token = if retry {
+        let worker = std::thread::current();
+        let event = NetworkStatusChangedEventHandler::new(move |_| {
+            worker.unpark();
+            Ok(())
+        });
+        NetworkInformation::NetworkStatusChanged(&event).ok()
+    } else { None };
+    std::thread::park_timeout(std::time::Duration::from_secs(seconds));
+    if let Some(t) = token { let _ = NetworkInformation::RemoveNetworkStatusChanged(t); }
 }
 
 fn verify(done: u64, total: u64, actual: &str, expected: &str) -> Result<(), String> {
@@ -117,66 +149,6 @@ fn verify(done: u64, total: u64, actual: &str, expected: &str) -> Result<(), Str
         return Err("下载的文件校验失败（不完整或被改动），没有替换，请重试".into());
     }
     Ok(())
-}
-
-/// Only one update per process. Keep the path captured before the running file is renamed.
-pub fn install(release: &Release, progress: impl Fn(u64, u64), ready: impl FnOnce() -> Result<bool, String>) -> Result<(), String> {
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = INSTALL.try_lock().map_err(|_| "正在更新，请稍候")?;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-    use windows::core::HSTRING;
-    use windows::Foundation::Uri;
-    use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let client = client()?;
-    let sums = get_text(&client, &release.sums_url)?;
-    let expected = sums
-        .lines()
-        .find_map(|l| {
-            let mut it = l.split_whitespace();
-            let (hash, name) = (it.next()?, it.next()?);
-            (name.trim_start_matches('*') == EXE_ASSET).then(|| hash.to_ascii_lowercase())
-        })
-        .ok_or("校验文件里没有 CatHide.exe")?;
-
-    let part = exe.with_file_name(format!(".CatHide-{}.part", std::process::id()));
-    let file = std::fs::File::create_new(&part).map_err(|_| "NO_WRITE")?;
-    let part = Pending(part);
-    let mut file = file;
-    let mut hash = Sha256::new();
-    let total = release.exe_size;
-    let (mut done, mut reported) = (0u64, 0u64);
-    let input = client.GetInputStreamAsync(&Uri::CreateUri(&HSTRING::from(release.exe_url.as_str())).map_err(net)?).map_err(net)?.join().map_err(net)?;
-    let result = (|| {
-        loop {
-            let buf = Buffer::Create(1 << 18).map_err(net)?;
-            let got = input.ReadAsync(&buf, 1 << 18, InputStreamOptions::Partial).map_err(net)?.join().map_err(net)?;
-            let n = got.Length().map_err(net)?;
-            if n == 0 {
-                break;
-            }
-            let mut bytes = vec![0u8; n as usize];
-            DataReader::FromBuffer(&got).map_err(net)?.ReadBytes(&mut bytes).map_err(net)?;
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
-            hash.update(&bytes);
-            done += n as u64;
-            if done > total {
-                break; // more than the release says: fails the check below
-            }
-            if done >= reported + (1 << 19) || done == total {
-                reported = done;
-                progress(done.min(total), total);
-            }
-        }
-        Ok::<(), String>(())
-    })();
-    drop(file);
-    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    result?;
-    verify(done, total, &digest, &expected)?;
-    let tray = ready()?;
-    replace_and_launch(&exe, &part.0, || restart(&exe, tray))
 }
 
 fn replace_and_launch(exe: &Path, part: &Path, launch: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -282,14 +254,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cathide-swap-{}",std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let exe = dir.join("猫猫藏藏.exe");
-        let part = Pending(dir.join("new.part"));
+        let part = dir.join("new.part");
         std::fs::write(&exe, b"old").unwrap();
-        assert!(replace_and_launch(&exe, &part.0, || panic!()).is_err());
+        assert!(replace_and_launch(&exe, &part, || panic!()).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
-        std::fs::write(&part.0, b"new").unwrap();
-        assert!(replace_and_launch(&exe, &part.0, || Err("start failed".into())).is_err());
+        std::fs::write(&part, b"new").unwrap();
+        assert!(replace_and_launch(&exe, &part, || Err("start failed".into())).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
-        replace_and_launch(&exe, &part.0, || Ok(())).unwrap();
+        replace_and_launch(&exe, &part, || Ok(())).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"old");
         std::fs::remove_dir_all(dir).unwrap();

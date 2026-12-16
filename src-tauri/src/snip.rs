@@ -251,7 +251,8 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
             match msg.message {
                 WM_HOTKEY if msg.wParam.0 == 2 => {
                     if SELECTION.get().is_some() {
-                        std::thread::spawn(|| { let _guard = crate::Activity::start(); (SELECTION.get().unwrap())(); });
+                        let Some(activity) = crate::GATE.start() else { continue };
+                        std::thread::spawn(move || { let _guard = activity; (SELECTION.get().unwrap())(); });
                     }
                 }
                 WM_APP_HOTKEY2 => {
@@ -261,7 +262,7 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
                     }
                 }
                 WM_HOTKEY | WM_APP_SNIP => {
-                    let _guard = crate::Activity::start();
+                    let Some(_guard) = crate::GATE.start() else { continue };
                     let previous = GetForegroundWindow();
                     match run_overlay() {
                         Some((action, shot)) => handler(action, shot, previous),
