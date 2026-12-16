@@ -8,7 +8,7 @@ export function EmptyState({ dropping, onOpen, onPaste }: { dropping: boolean; o
       <img className={dropping ? "home-icon drop" : "home-icon"} src={appIcon} alt="" width={84} height={84} draggable={false} />
       <div className="home-text">
         <h1>{dropping ? "松开即可导入" : "拖入文件开始打码"}</h1>
-        <p>支持图片和 PDF，也可以一次拖入整个文件夹</p>
+        <p>支持图片、PDF 和文件夹</p>
       </div>
       <div className="home-buttons">
         <div className="glass-btn-wrap acrylic">

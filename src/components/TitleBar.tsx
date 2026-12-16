@@ -154,12 +154,10 @@ function themeItem(p: Props): ToolbarItem {
   return { label: themeTitle(p.theme), icon: <ThemeIcon theme={p.theme} />, onSelect: () => p.onTheme(THEME_NEXT[p.theme]) };
 }
 
-/** A menu item's two lines (and its shortcut), as the Mac app's ExportChooser. */
-function Item({ title, sub, kbd }: { title: string; sub: string; kbd?: string }) {
+function Item({ title, kbd }: { title: string; kbd?: string }) {
   return (
     <span className="mi">
       <b>{title}</b>
-      <small>{sub}</small>
       {kbd && <kbd>{kbd}</kbd>}
     </span>
   );
@@ -169,20 +167,20 @@ function Item({ title, sub, kbd }: { title: string; sub: string; kbd?: string })
 function ExportMenu(p: Props) {
   const items: MenuEntry[] = [
     {
-      label: <Item title={p.isPdf ? "导出当前 PDF…" : "导出当前图片…"} sub={`原分辨率，可选 PNG / JPEG${p.isPdf ? " / PDF" : ""}`} kbd={p.sc("exportCurrent")} />,
+      label: <Item title={p.isPdf ? "导出当前 PDF…" : "导出当前图片…"} kbd={p.sc("exportCurrent")} />,
       icon: p.isPdf ? <FileText /> : <ImageIcon />,
       onSelect: () => p.onExport(false),
     },
   ];
   if (p.multi)
     items.push({
-      label: <Item title="批量导出…" sub={p.batchCount ? `已修改的 ${p.batchCount} 个文件一次导出` : "还没有修改过的文件"} />,
+      label: <Item title={p.batchCount ? `批量导出（${p.batchCount}）…` : "批量导出…"} />,
       icon: <Layers />,
       disabled: !p.batchCount,
       onSelect: () => p.onExport(true),
     });
-  items.push("separator", { label: <Item title="智能压缩…" sub="自动选格式和质量，复制或保存更小的图" />, icon: <Minimize2 />, onSelect: p.onCompress });
-  if (p.onPin) items.push({ label: <Item title="贴到屏幕" sub="钉在最上层对照着看；拖动、滚轮缩放，双击关闭" />, icon: <Pin />, onSelect: p.onPin });
+  items.push("separator", { label: <Item title="智能压缩…" />, icon: <Minimize2 />, onSelect: p.onCompress });
+  if (p.onPin) items.push({ label: <Item title="贴到屏幕" />, icon: <Pin />, onSelect: p.onPin });
   return <Menu className="export-menu" aria-label="导出" icon={<Share {...ICON} />} align="start" items={items} />;
 }
 

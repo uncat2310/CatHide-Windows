@@ -33,6 +33,8 @@ mod snip;
 #[cfg(windows)]
 mod translate;
 #[cfg(windows)]
+mod table;
+#[cfg(windows)]
 mod update;
 
 const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr"];
@@ -341,7 +343,11 @@ fn open_main(app: &AppHandle) {
     }
     // Building a WebView from an event handler can deadlock on Windows; build it off the main thread.
     let app = app.clone();
+    #[cfg(windows)]
+    let activity = Activity::start();
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        let _guard = activity;
         let Some(conf) = app.config().app.windows.first().cloned() else { return };
         if let Ok(w) = tauri::WebviewWindowBuilder::from_config(&app, &conf).and_then(|b| b.build()) {
             watch_main(&w);
@@ -491,11 +497,11 @@ const TRAY_SETTINGS: usize = 6;
 
 /// 设置 was picked in the tray menu before the main window's page could hear it: the page asks
 /// once it is up (take_open_settings).
-static OPEN_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPEN_SETTINGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[tauri::command]
-fn take_open_settings() -> bool {
-    OPEN_SETTINGS.swap(false, std::sync::atomic::Ordering::Relaxed)
+fn take_open_settings() -> u8 {
+    OPEN_SETTINGS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(windows)]
@@ -527,6 +533,7 @@ fn tray_menu(app: &AppHandle) {
     let app = app.clone();
     // Its own thread: the menu runs a message loop of its own until something is picked.
     std::thread::spawn(move || {
+        let _guard = Activity::start();
         let picked = unsafe {
             let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             menu::pick(None, cursor_position(), entries)
@@ -535,10 +542,12 @@ fn tray_menu(app: &AppHandle) {
         let Some(id) = picked else { return };
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || match id {
-            TRAY_UPDATE => {
+            TRAY_UPDATE | TRAY_SETTINGS => {
+                // The tray may be the only window. Queue the action until the page listens.
+                OPEN_SETTINGS.store(if id == TRAY_UPDATE { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
                 open_main(&handle);
                 if let Some(w) = handle.get_webview_window("main") {
-                    let _ = w.emit("show-update", ());
+                    let _ = w.emit("show-settings", ());
                 }
             }
             TRAY_OPEN => open_main(&handle),
@@ -547,16 +556,6 @@ fn tray_menu(app: &AppHandle) {
                 let _ = open_record_dir(handle);
             }
             TRAY_QUIT => request_quit(&handle),
-            TRAY_SETTINGS => {
-                let ready = handle.get_webview_window("main").is_some();
-                if !ready {
-                    OPEN_SETTINGS.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                open_main(&handle);
-                if let Some(w) = handle.get_webview_window("main").filter(|_| ready) {
-                    let _ = w.emit("show-settings", ());
-                }
-            }
             _ => {}
         });
     });
@@ -606,10 +605,10 @@ async fn update_check(app: AppHandle) -> Result<UpdateCheck, String> {
     #[cfg(windows)]
     {
         let r = on_own_thread(update::latest).await?;
-        let mut p = Prefs::load(&app);
-        p.last_check = now_secs();
-        p.save(&app);
-        Ok(UpdateCheck { current: update::current(), release: remember_release(&app, &r) })
+        note_check(&app);
+        let release = remember_release(&app, &r);
+        if let Some(worker) = UPDATE_WORKER.get() { worker.unpark(); }
+        Ok(UpdateCheck { current: update::current(), release })
     }
     #[cfg(not(windows))]
     {
@@ -630,15 +629,12 @@ fn update_pending() -> UpdateCheck {
 /// 立即更新: download, verify, swap the exe and restart into it. "NO_WRITE" when the exe's folder
 /// can't be written (the page then offers the download page instead).
 #[tauri::command]
-async fn update_install(app: AppHandle) -> Result<(), String> {
+async fn update_install(app: AppHandle, confirmed: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
         let release = UPDATE.lock().unwrap().clone().ok_or("没有可用的新版本")?;
         let a = app.clone();
-        on_own_thread(move || update::install(&release, |done, total| drop(a.emit("update-progress", [done, total])))).await?;
-        // Back where the user was: with the window if it is open, else in the tray.
-        let tray = app.get_webview_window("main").is_none();
-        update::restart(tray)?;
+        on_own_thread(move || install_release(&a, &release, Some(confirmed))).await?;
         app.exit(0);
         Ok(())
     }
@@ -773,16 +769,16 @@ async fn translate_image(window: tauri::WebviewWindow, request: Request<'_>) -> 
                     return r;
                 }
             }
-            let (text, who) = translate::read_picture(&bgra, w, h)?;
-            if text.trim().is_empty() {
+            let result = translate::read_picture(&bgra, w, h, only_text)?;
+            let text = &result.text;
+            if text.is_empty() && result.table.is_none() {
                 return Err("图里没有识别到文字".to_string());
             }
             if only_text {
-                let text = text.trim().to_string();
-                return Ok(translate::Translated { original: text.clone(), text, target: "", provider: who });
+                return Ok(result);
             }
             // The page shows the translation as it streams in ("translate-partial").
-            translate::translate_streaming(&text, &|so_far| drop(window.emit("translate-partial", serde_json::json!({ "original": text.trim(), "text": so_far }))))
+            translate::translate_streaming(text, &|so_far| drop(window.emit("translate-partial", serde_json::json!({ "original": text.trim(), "text": so_far }))))
         })
         .await?;
         serde_json::to_value(r).map_err(|e| e.to_string())
@@ -851,24 +847,112 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// 自动检查更新: once a day at most, a little after start, in the background.
+// Native operations (including pinned images) can outlive the editor WebView.
+#[cfg(windows)]
+static ACTIVITIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct Activity;
+
+#[cfg(windows)]
+impl Activity {
+    fn start() -> Self {
+        ACTIVITIES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Activity {
+    fn drop(&mut self) {
+        ACTIVITIES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+fn idle_for_update(app: &AppHandle) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    !record::active() && ACTIVITIES.load(Acquire) == 0 && !HAS_IMAGES.load(Acquire)
+        && UNEXPORTED.load(Acquire) == 0 && app.webview_windows().is_empty()
+        && PENDING.lock().unwrap().is_empty() && CAPTURES.lock().unwrap().is_empty()
+        && LONG.lock().unwrap().is_none()
+}
+
+#[cfg(windows)]
+fn install_release(app: &AppHandle, release: &update::Release, confirmed: Option<u32>) -> Result<(), String> {
+    let ready = || {
+        if record::active() { return Err("请先结束录屏，再更新".to_string()); }
+        if UNEXPORTED.load(std::sync::atomic::Ordering::Acquire) > confirmed.unwrap_or(0) {
+            return Err("有新的修改尚未导出，请先保存后再更新".to_string());
+        }
+        if confirmed.is_none() {
+            let p = Prefs::load(app);
+            if !p.auto_update || !p.background_install || !idle_for_update(app) {
+                return Err("已推迟后台更新".to_string());
+            }
+        }
+        Ok(app.get_webview_window("main").is_none())
+    };
+    ready()?;
+    update::install(release, |done, total| {
+        if confirmed.is_some() { let _ = app.emit("update-progress", [done, total]); }
+    }, ready)?;
+    if snip::helper_active() { snip::helper_off(); }
+    Ok(())
+}
+
+#[cfg(windows)]
+static UPDATE_WORKER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+// Keep the polling timestamp separate so a network response never overwrites
+// a simultaneous settings change. The old timestamp still works on migration.
+#[cfg(windows)]
+fn check_stamp(app: &AppHandle) -> Option<PathBuf> {
+    Prefs::file(app).map(|p| p.with_extension("checked"))
+}
+
+#[cfg(windows)]
+fn note_check(app: &AppHandle) {
+    save_data(check_stamp(app), now_secs().to_string().as_bytes());
+}
+
 #[cfg(windows)]
 fn auto_check(app: &AppHandle) {
-    let p = Prefs::load(app);
-    if !p.auto_update || now_secs().saturating_sub(p.last_check) < 20 * 3600 {
-        return;
-    }
+    use std::time::Duration;
     let app = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        let Ok(r) = update::latest() else { return };
-        let mut p = Prefs::load(&app);
-        p.last_check = now_secs();
-        p.save(&app);
-        if let Some(v) = remember_release(&app, &r) {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.emit("update-available", v);
+        let _ = UPDATE_WORKER.set(std::thread::current());
+        let mut wait = 8;
+        let mut retry = 0;
+        loop {
+            std::thread::park_timeout(Duration::from_secs(wait));
+            let p = Prefs::load(&app);
+            wait = 3600;
+            if !p.auto_update { continue; }
+            let last = check_stamp(&app).and_then(|f| std::fs::read_to_string(f).ok())
+                .and_then(|t| t.parse::<u64>().ok()).unwrap_or(p.last_check);
+            let now = now_secs();
+            if now < last || now - last >= 86400 {
+                let Ok(r) = update::latest() else { continue };
+                if !Prefs::load(&app).auto_update { continue; }
+                note_check(&app);
+                if let Some(v) = remember_release(&app, &r) {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.emit("update-available", v);
+                    }
+                }
             }
+            if !p.background_install || now < retry { continue; }
+            let Some(r) = UPDATE.lock().unwrap().clone() else { continue };
+            if !idle_for_update(&app) {
+                wait = 30;
+                continue;
+            }
+            if install_release(&app, &r, None).is_ok() {
+                app.exit(0);
+                return;
+            }
+            retry = now_secs() + 3600;
         }
     });
 }
@@ -1548,7 +1632,9 @@ struct Prefs {
     tray: bool,
     /// 自动检查更新 (off unless the user turns it on).
     auto_update: bool,
-    /// When updates were last checked (Unix seconds).
+    /// Separate consent: checking alone never restarts the application.
+    background_install: bool,
+    /// Legacy timestamp used until the first separate check stamp is written.
     last_check: u64,
     /// 在管理员窗口里也能用快捷键: the elevated helper (elevate.rs) holds the hotkeys.
     admin_hotkeys: bool,
@@ -1571,7 +1657,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tray: true, auto_update: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0, snip_keys: Vec::new() }
+        Prefs { tray: true, auto_update: false, background_install: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0, snip_keys: Vec::new() }
     }
 }
 
@@ -1585,6 +1671,9 @@ impl Prefs {
 
 impl Prefs {
     fn file(app: &AppHandle) -> Option<PathBuf> {
+        if test_only().is_ok() {
+            return std::env::temp_dir().canonicalize().ok().map(|d| d.join("cathide-test-prefs.json"));
+        }
         app.path().app_local_data_dir().ok().map(|d| d.join("prefs.json"))
     }
 
@@ -1661,6 +1750,8 @@ struct PrefsState {
     autostart: bool,
     #[serde(rename = "autoUpdate")]
     auto_update: bool,
+    #[serde(rename = "backgroundInstall")]
+    background_install: bool,
     /// 在管理员窗口里也能用快捷键.
     #[serde(rename = "adminHotkeys")]
     admin_hotkeys: bool,
@@ -1700,7 +1791,7 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     #[cfg(not(windows))]
     let admin_hotkeys = false;
     let rec_dir = APP.get().and_then(|app| record_dir(app, p)).map(|d| d.display().to_string()).unwrap_or_default();
-    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, snip_keys: snip_keys_of(p), version }
+    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, background_install: p.auto_update && p.background_install, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, snip_keys: snip_keys_of(p), version }
 }
 
 /// Turns 在管理员窗口里也能用快捷键 on (asks for administrator rights once, to create the
@@ -1756,13 +1847,22 @@ fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, St
     let mut p = Prefs::load(&app);
     match name.as_str() {
         "tray" => p.tray = on,
-        "autoUpdate" => p.auto_update = on,
+        "autoUpdate" => {
+            p.auto_update = on;
+            if !on { p.background_install = false; }
+        }
+        "backgroundInstall" => {
+            p.background_install = on;
+            if on { p.auto_update = true; }
+        }
         #[cfg(windows)]
         "autostart" => autostart::set(on)?,
         _ => return Err("未知的设置".into()),
     }
     p.save(&app);
     p.apply(&app);
+    #[cfg(windows)]
+    if let Some(worker) = UPDATE_WORKER.get() { worker.unpark(); }
     Ok(prefs_state(&p))
 }
 
@@ -1933,7 +2033,7 @@ static SHOT_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new())
 fn show_hotkey(app: &AppHandle, key: &Hotkey, ok: bool) {
     *SHOT_KEY.lock().unwrap() = if key.vk != 0 && ok { key.label.clone() } else { String::new() };
     if let Some(tray) = app.tray_by_id("main") {
-        let tip = if key.vk != 0 && !ok { format!("猫猫藏藏（截图 / 录屏快捷键 {} 已被其他程序占用）", key.label) } else { "猫猫藏藏".into() };
+        let tip = if key.vk != 0 && !ok { format!("猫猫藏藏 · 快捷键 {} 不可用", key.label) } else { "猫猫藏藏".into() };
         let _ = tray.set_tooltip(Some(tip));
     }
 }
@@ -2024,6 +2124,7 @@ struct PopupShow {
     busy: bool,
     provider: String,
     codes: Vec<String>,
+    table: Option<Vec<Vec<String>>>,
 }
 
 /// The popup's content (it may still be loading when it is asked to show).
@@ -2047,13 +2148,13 @@ fn ocr_popup(app: &AppHandle, shot: snip::Shot) {
         swap_rb(&mut bgra);
         let (text, codes) = std::thread::scope(|scope| {
             let codes = scope.spawn(|| detect::code_texts(&bgra, shot.width, shot.height));
-            let text = translate::read_picture(&bgra, shot.width, shot.height);
+            let text = translate::read_picture(&bgra, shot.width, shot.height, true);
             (text, codes.join().unwrap_or_default())
         });
         if POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed) != shown { return; }
         let show = match text {
-            Ok((text, provider)) => PopupShow { mode: "ocr", text: text.trim().to_string(), provider, codes, busy: false },
-            Err(e) => PopupShow { mode: "ocr", text: String::new(), provider: e, codes, busy: false },
+            Ok(r) => PopupShow { mode: "ocr", text: r.text, provider: r.provider, table: r.table, codes, busy: false },
+            Err(e) => PopupShow { mode: "ocr", provider: e, codes, ..Default::default() },
         };
         show_popup(&app, show, false);
     });
@@ -2394,10 +2495,14 @@ fn popup_text() -> Option<PopupShow> {
 
 /// The popup fits its content: `height` in CSS pixels; kept on screen.
 #[tauri::command]
-fn popup_resize(window: tauri::WebviewWindow, height: f64) {
+fn popup_resize(window: tauri::WebviewWindow, height: f64, columns: Option<u32>) {
     #[cfg(windows)]
     {
-        let _ = window.set_size(tauri::LogicalSize::new(POPUP_WIDTH, height.clamp(120.0, 560.0)));
+        let width = (columns.unwrap_or_default().min(6) as f64 * 98.0 + 36.0).max(POPUP_WIDTH);
+        let width = window.current_monitor().ok().flatten().map_or(width, |m| {
+            width.min(m.size().width as f64 / m.scale_factor() - 20.0)
+        });
+        let _ = window.set_size(tauri::LogicalSize::new(width.max(320.0), height.clamp(120.0, 560.0)));
         if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
             let (x, y) = place(pos.x + size.width as i32 / 5, pos.y, size.width as i32, size.height as i32);
             if (x, y) != (pos.x, pos.y) {
@@ -2406,7 +2511,7 @@ fn popup_resize(window: tauri::WebviewWindow, height: f64) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (window, height);
+    let _ = (window, height, columns);
 }
 
 /// Counts the popup's showings: a hide only frees it if it was not shown again meanwhile.
@@ -2493,7 +2598,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -2573,6 +2678,14 @@ pub fn run() {
 
 #[cfg(all(test, windows))]
 mod screenshot_tests {
+    #[test]
+    fn checking_only_never_grants_background_install() {
+        let p: super::Prefs = serde_json::from_str(r#"{"auto_update":true}"#).unwrap();
+        assert!(p.auto_update);
+        assert!(!p.background_install);
+        assert!(!super::Prefs::default().background_install);
+    }
+
     #[test]
     fn preserves_previous_six_shortcuts_even_when_a_is_taken() {
         let p = super::Prefs { snip_keys: b"ATPLRE".iter().copied().map(u16::from).collect(), ..Default::default() };

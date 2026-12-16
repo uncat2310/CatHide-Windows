@@ -26,7 +26,8 @@ static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 
 /// Captures `area` (virtual-screen pixels) scrolling down; `done` gets the stitched RGBA picture.
 pub fn capture(area: RECT, done: impl FnOnce(Capture) + Send + 'static) {
-    // Two scroll loops would drive the same cursor and share the stop flag.
+    let activity = crate::Activity::start();
+    // Prevent overlapping capture sessions from sharing a stop flag.
     if ACTIVE.swap(true, Ordering::AcqRel) { return done(Err("已有长截图正在进行")); }
     STOP.store(false, Ordering::Relaxed);
     TAKEN.store(1, Ordering::Relaxed);
@@ -37,6 +38,7 @@ pub fn capture(area: RECT, done: impl FnOnce(Capture) + Send + 'static) {
     std::thread::spawn(move || unsafe { run_bar(area, bar.0, ui_finished) });
     let bar_hwnd = bar.1.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
     std::thread::spawn(move || unsafe {
+        let _guard = activity;
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let result = scroll_and_stitch(area);
         finished.store(true, Ordering::Relaxed);
@@ -60,7 +62,7 @@ unsafe fn settle(area: RECT) -> Option<Vec<u32>> {
     while !stopped() {
         std::thread::sleep(Duration::from_millis(55));
         let again = grab(area);
-        if again == next || start.elapsed() >= Duration::from_millis(1200) {
+        if (again == next && start.elapsed() >= Duration::from_millis(105)) || start.elapsed() >= Duration::from_millis(1200) {
             return Some(again);
         }
         next = again;
@@ -72,42 +74,40 @@ unsafe fn scroll_and_stitch(area: RECT) -> Capture {
     let (w, h) = ((area.right - area.left) as usize, (area.bottom - area.top) as usize);
     if w < 32 || h < 48 { return Err("选区太小，请扩大滚动区域"); }
     if h > limit(w) { return Err("选区过大，请缩小宽度"); }
-    let mut back = POINT::default();
-    GetCursorPos(&mut back).map_err(|_| "读取鼠标位置失败")?;
-    let at = POINT { x: area.left + (w as i32 / 12).clamp(6, 60), y: (area.top + area.bottom) / 2 };
-    SetCursorPos(at.x, at.y).map_err(|_| "定位滚动区域失败")?;
-    let result = capture_rows(area, at, w, h);
-    // Don't pull the cursor away if the user moved it to stop the capture.
-    let mut current = POINT::default();
-    if GetCursorPos(&mut current).is_ok() && current == at {
-        let _ = SetCursorPos(back.x, back.y);
+    let at = centre(area);
+    // Pin the actual child (e.g. Chromium's content view, not its docked
+    // DevTools sibling). Moving the physical pointer must never retarget a wheel.
+    let child = WindowFromPoint(at);
+    let root = GetAncestor(child, GA_ROOT);
+    let mut bounds = RECT::default();
+    if child.is_invalid() || root.is_invalid() || GetWindowRect(root, &mut bounds).is_err() {
+        return Err("未找到滚动窗口");
     }
-    result
-}
-
-unsafe fn capture_rows(area: RECT, at: POINT, w: usize, h: usize) -> Capture {
+    let valid = || {
+        let mut now = RECT::default();
+        WindowFromPoint(at) == child && GetAncestor(child, GA_ROOT) == root
+            && GetWindowRect(root, &mut now).is_ok() && now == bounds
+    };
     std::thread::sleep(Duration::from_millis(160));
+    if !valid() { return Err("选区已被遮挡或目标窗口已改变"); }
     let first = grab(area);
     if first.len() != w * h { return Err("未能读取屏幕"); }
     let mut stitch = Stitch::new(first, w)?;
-    let notches = ((h as i32 / 3) / 100).clamp(1, 5);
-    let wheel = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (-120i32 * notches) as u32, ..Default::default() } },
-    };
-    let target = GetAncestor(WindowFromPoint(at), GA_ROOT);
-    if target.is_invalid() { return Err("未找到滚动窗口"); }
+    let mut recipient = child;
+    let mut position = at;
+    let mut probe = 0;
+    let mut notches = (h / 420).clamp(1, 4);
     let note = loop {
         if stopped() { break ""; }
         if stitch.rows() >= limit(w) { break "已达到长截图尺寸上限，仅保留已截部分"; }
-        let mut cursor = POINT::default();
-        if GetCursorPos(&mut cursor).is_err() || cursor != at || GetAncestor(WindowFromPoint(at), GA_ROOT) != target {
-            break "鼠标或目标窗口已改变，已停止滚动";
+        if !valid() || WindowFromPoint(position) != child {
+            break "选区已被遮挡或目标窗口已改变，已停止滚动";
         }
-        if SendInput(&[wheel], std::mem::size_of::<INPUT>() as i32) != 1 {
-            break "无法滚动目标窗口，仅保留已截部分";
+        if PostMessageW(Some(recipient), WM_MOUSEWHEEL, WPARAM(wheel_delta(notches)), LPARAM(wheel_position(position))).is_err() {
+            break "目标窗口未接收滚动消息，仅保留已截部分";
         }
         let Some(frame) = settle(area) else { break "" };
+        if !valid() { break "目标窗口已改变，已保留之前的内容"; }
         let mut motion = stitch.push(frame);
         if matches!(motion, Ok(Motion::Uncertain | Motion::Still)) {
             // Re-sample before another wheel event. Late rendering must not skip a viewport.
@@ -116,19 +116,57 @@ unsafe fn capture_rows(area: RECT, at: POINT, w: usize, h: usize) -> Capture {
                 std::thread::sleep(Duration::from_millis(55));
             }
             let Some(retry) = settle(area) else { break "" };
+            if !valid() { break "目标窗口已改变，已保留之前的内容"; }
             motion = stitch.push(retry);
         }
         match motion {
             Err(reason) => break reason,
             Ok(Motion::Uncertain) => break "无法确认重叠位置，已保留匹配成功的部分。可缩小选区，避开固定栏或动画再试。",
-            Ok(Motion::Still) => break if stitch.rows() == h { "未检测到滚动，请确认选区内有可滚动内容" } else { "" },
-            Ok(Motion::Moved(_)) => {
+            Ok(Motion::Still) if stitch.rows() == h => {
+                // Try the same point via the parent for applications handling wheel
+                // messages there, then a second point on this same vertical line.
+                if probe == 0 && child != root {
+                    recipient = root;
+                    probe = 1;
+                } else if probe < 2 {
+                    position.y = area.top + (area.bottom - area.top) * 2 / 3;
+                    probe = 2;
+                } else {
+                    break "选区没有滚动，请框选可滚动的正文区域";
+                }
+            }
+            Ok(Motion::Still) => break "",
+            Ok(Motion::Moved(d)) => {
+                if d * 2 > h { notches = (notches / 2).max(1); }
                 TAKEN.fetch_add(1, Ordering::Relaxed);
             }
         }
     };
     let (rgba,w,h) = stitch.finish();
     Ok((rgba,w,h,note))
+}
+
+fn centre(area: RECT) -> POINT {
+    POINT { x: area.left + (area.right - area.left) / 2, y: area.top + (area.bottom - area.top) / 2 }
+}
+
+fn wheel_position(at: POINT) -> isize {
+    // WM_MOUSEWHEEL uses signed 16-bit screen coordinates, including negative monitors.
+    (at.x as u16 as isize) | ((at.y as u16 as isize) << 16)
+}
+
+fn wheel_delta(notches: usize) -> usize {
+    ((-120 * notches as i32) as u16 as usize) << 16
+}
+
+#[test]
+fn selection_drives_wheel_even_on_negative_monitors() {
+    let area = RECT { left: -1677, top: -811, right: -1220, bottom: -70 };
+    let pt = centre(area);
+    let l = wheel_position(pt);
+    assert_eq!(l as i16, -1449);
+    assert_eq!((l >> 16) as i16, -441);
+    assert_eq!((wheel_delta(3) >> 16) as i16, -360);
 }
 
 // ---- the bar under the area ----

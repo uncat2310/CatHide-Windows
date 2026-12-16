@@ -36,6 +36,8 @@ interface Props {
   unsaved: number;
   /** Opened from the "new version" banner: scroll to 更新. */
   focusUpdate?: boolean;
+  newVersion: string | null;
+  onUpdateStarted: () => void;
   onClose: () => void;
 }
 
@@ -52,11 +54,11 @@ const keyGroups = [
   { label: "仅截图", indices: [2, 3, 4, 5] },
 ];
 
-export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, onWelcome, onClose }: Props) {
+export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, newVersion, onUpdateStarted, onWelcome, onClose }: Props) {
   const [page, setPage] = useState<Page>("general");
   const [translationOpened, setTranslationOpened] = useState(false);
   const dialog = useRef<HTMLDivElement>(null);
-  const upd = useUpdate();
+  const upd = useUpdate(focusUpdate, newVersion);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
   const updateSec = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -64,15 +66,26 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
   }, [focusUpdate, prefs.available]);
   const us = upd.state;
   const release = us.kind === "available" || us.kind === "downloading" ? us.release : us.kind === "error" ? us.release : undefined;
+  const started = useRef(false);
+  useEffect(() => {
+    if (!focusUpdate) { started.current = false; return; }
+    if (started.current || us.kind !== "available") return;
+    started.current = true;
+    setPage("general");
+    onUpdateStarted();
+    if (unsaved) setConfirmUpdate(true);
+    else void upd.install(us.release, 0);
+  }, [focusUpdate, us, unsaved, upd.install, onUpdateStarted]);
+
   const updateNote =
     us.kind === "checking"
       ? "正在检查…"
       : us.kind === "latest"
         ? "已是最新版本。"
         : us.kind === "available"
-          ? `发现新版本 ${us.release.version}（${sizeMB(us.release.exe_size)}），更新后自动重启`
+          ? `新版 ${us.release.version} · ${sizeMB(us.release.exe_size)}，安装后重启`
           : us.kind === "downloading"
-            ? `正在下载 ${us.release.version}：${sizeMB(us.done)} / ${sizeMB(us.total)}`
+            ? `正在下载 ${us.release.version}`
             : null;
   useEffect(() => {
     const prior = document.activeElement;
@@ -104,7 +117,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
       if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
       const m = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(e.code);
       if (!m || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
-        setSnipNote("请按一个字母或数字，不用组合键。按 Esc 取消。");
+        setSnipNote("仅支持单个字母或数字。");
         return;
       }
       assign(snipRec, (m[1] ?? m[2]).charCodeAt(0));
@@ -135,24 +148,24 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
           (e.shiftKey ? last : first)?.focus();
         }
       }
-      if (e.key === "Escape" && !document.querySelector(".combo.open, .help-pop, .kbd.recording")) onClose();
+      if (us.kind !== "downloading" && e.key === "Escape" && !document.querySelector(".combo.open, .help-pop, .kbd.recording")) onClose();
     };
     window.addEventListener("keydown", handleKey, true);
     return () => window.removeEventListener("keydown", handleKey, true);
-  }, [onClose]);
+  }, [onClose, us.kind]);
 
   return (
-    <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && us.kind !== "downloading" && onClose()}>
       <div ref={dialog} className="dialog settings acrylic" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <header className="settings-head">
           <h2 id="settings-title">设置</h2>
           <p className="key-feedback" role="status">{snipNote || (snipRec !== null ? "按一个字母或数字，Esc 取消" : "")}</p>
           {onWelcome && (
-            <button className="btn small link" onClick={onWelcome}>
+            <button className="btn small link" disabled={us.kind === "downloading"} onClick={onWelcome}>
               欢迎页
             </button>
           )}
-          <button className="icon-btn" onClick={onClose} aria-label="关闭设置" data-tip="关闭 (Esc)">
+          <button className="icon-btn" disabled={us.kind === "downloading"} onClick={onClose} aria-label="关闭设置" data-tip="关闭 (Esc)">
             <X size={16} strokeWidth={2} />
           </button>
         </header>
@@ -180,8 +193,8 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
             <div className="sc-card">
               <label className="switch-row">
                 <span>
-                  导出时清除位置等照片信息
-                  <Help>清除 EXIF / GPS 等元数据，防止照片泄露拍摄位置。关闭后，从文件打开的图片导出时会保留相机、拍摄时间和位置（方向已自动校正）。</Help>
+                  导出时移除照片信息
+                  <Help>移除拍摄位置、时间和相机信息。</Help>
                 </span>
                 <input type="checkbox" role="switch" checked={stripExif} onChange={(e) => onStripExif(e.target.checked)} />
               </label>
@@ -193,23 +206,20 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
               <h3>启动与常驻</h3>
               <div className="sc-card">
                 <label className="switch-row">
-                  <span>
-                    开机时自动启动
-                    <Help>登录 Windows 后在后台启动，不弹出窗口，随时可以按快捷键截图。</Help>
-                  </span>
+                  <span>开机时自动启动</span>
                   <input type="checkbox" role="switch" checked={prefs.autostart} onChange={(e) => prefs.set("autostart", e.target.checked)} />
                 </label>
                 <div className="switch-row stacked">
                   <label className="switch-line">
                     <span>
                       在系统托盘显示图标
-                      <Help>系统托盘就是任务栏右下角、时钟旁边那排小图标。关掉窗口后猫猫藏藏留在这里，几乎不占内存，右键图标可以截图或退出。隐藏图标后它仍在后台，快捷键照常可用；再次打开猫猫藏藏就能回到窗口。</Help>
+                      <Help>隐藏图标后，快捷键仍然可用。</Help>
                     </span>
                     <input type="checkbox" role="switch" checked={prefs.tray} onChange={(e) => prefs.set("tray", e.target.checked)} />
                   </label>
                   {!prefs.tray && (
                     <div className="addon">
-                      <small>图标已隐藏，猫猫藏藏在后台运行</small>
+                      <small>程序仍在后台运行</small>
                       <button className="btn small" onClick={onQuit}>
                         退出猫猫藏藏
                       </button>
@@ -241,7 +251,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                           className="btn small primary"
                           onClick={() => {
                             if (unsaved > 0 && !confirmUpdate) setConfirmUpdate(true);
-                            else void upd.install(release);
+                            else void upd.install(release, unsaved);
                           }}
                         >
                           {confirmUpdate ? "仍然更新" : us.kind === "error" ? "重试" : "立即更新"}
@@ -263,15 +273,22 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                       </small>
                     </div>
                   )}
-                  {confirmUpdate && us.kind === "available" && <small className="warn">有 {unsaved} 个文件的修改还没导出，更新重启后会丢失。</small>}
+                  {confirmUpdate && unsaved > 0 && release && us.kind !== "downloading" && <small className="warn">{unsaved} 个文件尚未导出，重启将丢失修改。</small>}
                   {us.kind === "error" && <small className="warn">{us.message}</small>}
                 </div>
                 <label className="switch-row">
                   <span>
                     自动检查更新
-                    <Help>每天最多查一次 GitHub 上的最新版本，有新版本时提醒你。只读取公开的版本信息，不发送任何个人信息。</Help>
+                    <Help>每天检查一次。未开启自动安装时仅提醒。</Help>
                   </span>
-                  <input type="checkbox" role="switch" checked={prefs.autoUpdate} onChange={(e) => prefs.set("autoUpdate", e.target.checked)} />
+                  <input aria-label="自动检查更新" type="checkbox" role="switch" checked={prefs.autoUpdate} onChange={(e) => prefs.set("autoUpdate", e.target.checked)} />
+                </label>
+                <label className="switch-row">
+                  <span>
+                    后台自动安装
+                    <Help>同时开启自动检查。托盘空闲时安装并重启，正在使用时推迟。</Help>
+                  </span>
+                  <input aria-label="后台自动安装" type="checkbox" role="switch" checked={prefs.backgroundInstall} onChange={(e) => prefs.set("backgroundInstall", e.target.checked)} />
                 </label>
               </div>
             </section>
@@ -285,17 +302,14 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                 <div className="switch-row">
                   <span>
                     画质
-                    <Help>{`按截图 / 录屏快捷键后：框选区域再按 ${snipKey(4)} 录这块区域；点一下某个窗口再按 ${snipKey(4)} 只录这个窗口（被别的窗口挡住也照样录，窗口关掉就自动结束）；什么都不选直接按 ${snipKey(4)} 录整个屏幕。点「完成」结束，录制中照样能截图演示，截图界面里再按 ${snipKey(4)} 也能结束。视频自动复制，可以直接粘贴发到微信。小文件最大 720p，标准和清晰最大 1080p，2K 最大 1440p；帧率不会超过屏幕的刷新率（60Hz 屏幕选 120 帧也按 60 帧录）。画面不怎么动时，文件比这里写的小得多。发微信用「标准」就够清楚。`}</Help>
+                    <Help>帧率不超过屏幕刷新率。</Help>
                   </span>
                   <span className="rec-pick">
                     <Combo ariaLabel="录屏画质" value={REC_QUALITY[prefs.recQuality] ?? REC_QUALITY[1]} options={REC_QUALITY} onChange={(v) => prefs.setRecord({ recQuality: Math.max(0, REC_QUALITY.indexOf(v)) })} />
                   </span>
                 </div>
                 <div className="switch-row">
-                  <span>
-                    声音
-                    <Help>系统声音是电脑正在播放的声音（视频、游戏、通话里对方的声音），麦克风是你说的话。</Help>
-                  </span>
+                  <span>声音</span>
                   <span className="rec-pick">
                     <Combo
                       ariaLabel="录屏声音"
@@ -311,17 +325,14 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                 <div className="switch-row">
                   <span>
                     鼠标
-                    <Help>点击效果会在每次按下鼠标的地方画一个圆圈，方便看清点了哪里；只录一个窗口时不显示点击效果。</Help>
+                    <Help>单独录制窗口时不显示点击效果。</Help>
                   </span>
                   <span className="rec-pick">
                     <Combo ariaLabel="录屏鼠标" value={REC_CURSOR[prefs.recCursor] ?? REC_CURSOR[0]} options={REC_CURSOR} onChange={(v) => prefs.setRecord({ recCursor: Math.max(0, REC_CURSOR.indexOf(v)) })} />
                   </span>
                 </div>
                 <div className="switch-row">
-                  <span>
-                    倒计时
-                    <Help>开始录屏前先倒数几秒，留时间准备；倒数时点「取消」就不录了。</Help>
-                  </span>
+                  <span>倒计时</span>
                   <span className="rec-pick">
                     <Combo
                       ariaLabel="录屏倒计时"
@@ -332,10 +343,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                   </span>
                 </div>
                 <div className="switch-row">
-                  <span>
-                    保存位置
-                    <Help>录好的视频存在这个文件夹。点开可以在资源管理器里打开它，或换到别的文件夹、别的盘；托盘图标的右键菜单里也能直接「打开录屏文件夹」。</Help>
-                  </span>
+                  <span>保存位置</span>
                   <span className="rec-pick">
                     <Combo
                       ariaLabel={`录屏保存位置：${prefs.recDir}`}
@@ -359,22 +367,21 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
             <div className="sc-card">
               <SnipKey>
                 截图 / 录屏
-                <Help>{`在任何地方按下即可框选截图。框选后可以标注、复制、保存，按 ${snipKey(6)} 在本机自动打码，检查后按 Enter 复制，按 ${snipKey(0)} 识别文字、按 ${snipKey(1)} 把译文直接替换到截图里，按 ${snipKey(4)} 录屏，按 ${snipKey(5)} 送进这里精修。`}</Help>
+                <Help>{`框选区域或点选窗口后按 ${snipKey(4)} 录屏，不选择则录制全屏。`}</Help>
               </SnipKey>
               <SnipKey kind="select">
                 划词翻译
-                <Help>在网页、文档、聊天里选中文字后按下，鼠标旁边弹出译文。能选中的文字用它比截图翻译更准、更快。</Help>
               </SnipKey>
               {prefs.available && (
                 <div className="switch-row stacked">
                   <label className="switch-line">
                     <span>
-                      在管理员窗口里也能用快捷键
-                      <Help>任务管理器这类以管理员身份运行的窗口在最前面时，Windows 会拦下 F1 这种不带 Ctrl、Alt、Win 的快捷键，按了没反应。打开后需要授权一次管理员权限，之后由一个小的后台助手代收快捷键，开机自启也不会再询问；猫猫藏藏本身仍以普通权限运行。用 Ctrl 或 Alt 组合键时不需要打开。</Help>
+                      在管理员窗口使用快捷键
+                      <Help>首次开启需授权快捷键助手，主程序仍以普通权限运行。</Help>
                     </span>
                     <input type="checkbox" role="switch" checked={prefs.adminHotkeys} disabled={prefs.adminBusy} onChange={(e) => prefs.setAdminHotkeys(e.target.checked)} />
                   </label>
-                  {prefs.adminBusy && <small>{prefs.adminHotkeys ? "正在关闭…" : "请在弹出的窗口里允许…"}</small>}
+                  {prefs.adminBusy && <small>{prefs.adminHotkeys ? "正在关闭…" : "等待授权…"}</small>}
                   {!prefs.adminBusy && prefs.adminMessage && <small className="warn">{prefs.adminMessage}</small>}
                 </div>
               )}
@@ -383,7 +390,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
           {keyGroups.map(({ label, indices }, group) => (
             <section className="settings-sec" key={label}>
               <div className="sec-head">
-                <h3>{label}{group === 0 && <Help>点击按键后，按一个字母或数字，Esc 取消。识别文字、翻译和自动打码在截图与精修中共用。自动打码只在本机识别，图片不会上传。精修中的 B、R、E 分别用于涂抹、框选和橡皮擦。</Help>}</h3>
+                <h3>{label}</h3>
                 {group === 0 && (
                   <button className="btn small link"
                     disabled={prefs.snipKeys.every((k, i) => k === SNIP_KEY_DEFAULTS[i])}

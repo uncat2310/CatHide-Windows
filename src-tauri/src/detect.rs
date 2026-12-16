@@ -146,10 +146,21 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
             lines.push(line);
         }
     }
-    lines.sort_by(|a, b| {
-        let (ra, rb) = (line_rect(a), line_rect(b));
-        if (ra.y - rb.y).abs() < 0.5 * ra.h.min(rb.h) { ra.x.total_cmp(&rb.x) } else { ra.y.total_cmp(&rb.y) }
-    });
+    // A pairwise "close enough in y" comparator is not transitive on tilted text.
+    // Sort by height first, then order each band relative to a fixed first line.
+    lines.sort_by(|a, b| line_rect(a).y.total_cmp(&line_rect(b).y));
+    let mut start = 0;
+    while start < lines.len() {
+        let seed = line_rect(&lines[start]);
+        let mut end = start + 1;
+        while end < lines.len() {
+            let next = line_rect(&lines[end]);
+            if next.y - seed.y >= 0.5 * seed.h.min(next.h) { break; }
+            end += 1;
+        }
+        lines[start..end].sort_by(|a, b| line_rect(a).x.total_cmp(&line_rect(b).x));
+        start = end;
+    }
     lines
 }
 

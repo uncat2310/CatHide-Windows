@@ -150,14 +150,21 @@ export default function App() {
     void import("@tauri-apps/api/core").then(({ invoke }) =>
       invoke<{ release: { version: string } | null }>("update_pending").then((c) => !gone && c.release && setNewVersion(c.release.version), () => undefined),
     );
-    // 设置 from the tray menu, picked while this window did not exist yet.
-    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<boolean>("take_open_settings").then((open) => !gone && open && openSettings(), () => undefined));
+    const takeAction = async () => {
+      const { invoke } = await import("@tauri-apps/api/core");
+      if (gone) return;
+      const action = await invoke<number>("take_open_settings");
+      if (!gone && action) openSettings(action === 2 ? "update" : null);
+    };
     void import("@tauri-apps/api/event").then(({ listen }) =>
       Promise.all([
         listen<{ version: string }>("update-available", (e) => setNewVersion(e.payload.version)),
-        listen("show-update", () => openSettings("update")),
-        listen("show-settings", () => openSettings()),
-      ]).then((us) => (gone ? us.forEach((u) => u()) : offs.push(...us))),
+        listen("show-settings", takeAction),
+      ]).then((us) => {
+        if (gone) return us.forEach(u => u());
+        offs.push(...us);
+        void takeAction();
+      }),
     );
     return () => {
       gone = true;
@@ -1313,7 +1320,7 @@ export default function App() {
                   </i>
                   <span>发现新版本 {newVersion}</span>
                   <button className="btn small primary" onClick={() => openSettings("update")}>
-                    查看
+                    立即更新
                   </button>
                   <button className="icon-btn" aria-label="稍后再说" data-tip="稍后再说" onClick={() => setNewVersion(null)}>
                     <X size={13} strokeWidth={2} />
@@ -1452,7 +1459,9 @@ export default function App() {
                 onStripExif={setStripExif}
                 onQuit={() => (unsaved > 0 ? (setSettingsOpen(false), setConfirmQuit(true)) : quitNow())}
                 unsaved={unsaved}
+                newVersion={newVersion}
                 focusUpdate={settingsFocus === "update"}
+                onUpdateStarted={() => setSettingsFocus(null)}
                 onWelcome={() => (setSettingsOpen(false), setWelcomeOpen(true))}
                 onClose={() => (setSettingsOpen(false), setSettingsFocus(null))}
               />}

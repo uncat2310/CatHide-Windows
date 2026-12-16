@@ -124,21 +124,16 @@ export function TranslateSettings() {
 
   return (
     <section className="settings-sec">
-      <h3>
-        翻译服务
-        <Help>默认译成中文（中文原文译成英文），在翻译结果上可以换成英、日、韩。文字在本机识别，只把识别出的文字发给翻译服务，不发送图片；已打码的地方不会被识别。</Help>
-      </h3>
+      <h3>翻译服务</h3>
       <div className="switch-row stacked tr-settings">
         <div className="tr-choice" role="radiogroup" aria-label="翻译服务">
           <label className={draft.provider === "bilibili" ? "on" : ""}>
             <input type="radio" name="tr-provider" checked={draft.provider === "bilibili"} onChange={() => pickProvider("bilibili")} />
             <b>哔哩哔哩 Index-Translate</b>
-            <small>免费，无需 API Key</small>
           </label>
           <label className={draft.provider === "custom" ? "on" : ""}>
             <input type="radio" name="tr-provider" checked={draft.provider === "custom"} onChange={() => pickProvider("custom")} />
             <b>自定义 OpenAI 兼容接口</b>
-            <small>DeepSeek、通义千问、Kimi、OpenAI、本机 Ollama 等</small>
           </label>
         </div>
         {draft.provider === "custom" && (
@@ -177,7 +172,7 @@ export function TranslateSettings() {
                     setDirty(true);
                     setFlash(false);
                   }}
-                  placeholder={saved.hasKey ? "已存入系统凭据，留空则不变" : "存入系统凭据；本机服务可留空"}
+                  placeholder={saved.hasKey ? "已保存，留空不更改" : "本机服务可留空"}
                 />
                 {saved.hasKey && (
                   <button className={confirmDelete ? "btn small danger" : "btn small"} onClick={() => void deleteKey()}>
@@ -195,24 +190,24 @@ export function TranslateSettings() {
             <label className="tr-switch">
               <span>
                 思考模式
-                <Help>让支持思考的模型（DeepSeek、通义千问、GLM、豆包等）先推理再翻译，更准但慢很多，一般建议关闭。</Help>
+                <Help>模型先推理再翻译，耗时较长。</Help>
               </span>
               <input type="checkbox" role="switch" checked={draft.thinking} onChange={(e) => apply({ thinking: e.target.checked })} />
             </label>
             <label className="tr-switch">
               <span>
                 AI 识图
-                <Help>开启：截图直接发给 AI，由它识图并翻译，更准也更快。关闭：在本机识别文字，只把文字发给 AI。</Help>
+                <Help>开启后图片会发给所选服务。自动打码始终在本机完成。</Help>
               </span>
               <input type="checkbox" role="switch" checked={!!saved.aiOcr} onChange={(e) => void t.setAiOcr(e.target.checked)} />
             </label>
-            {saved.aiOcr && <small className="warn">截图会上传到 {draft.baseUrl || "你填的接口"}。</small>}
+            {saved.aiOcr && <small className="warn">图片将发送至 {saved.baseUrl || "已保存的接口"}</small>}
           </div>
         )}
         <div className="tr-actions">
           <small className={t.note ? (t.note.ok ? "ok" : "warn") : ""}>{t.note ? t.note.text : changed ? "有未保存的修改" : ""}</small>
           <span className="snip-key">
-            <button className="btn small" disabled={t.testing || (draft.provider === "custom" && !customReady)} onClick={() => void test()} data-tip={changed ? "先保存，再试着翻译一句" : "试着翻译一句，检查能否连上"}>
+            <button className="btn small" disabled={t.testing || (draft.provider === "custom" && !customReady)} onClick={() => void test()} data-tip={changed ? "先保存，再试着翻译一句" : "测试连接"}>
               {t.testing ? "测试中…" : "测试"}
             </button>
             {draft.provider === "custom" && (

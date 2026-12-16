@@ -1,3 +1,4 @@
+import { TableResult } from "./TableResult";
 import { Copy, Languages, TextSelect, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { codeOfTarget, type TargetLang } from "../lib/translate";
@@ -29,7 +30,7 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
         <span>
           {view.kind === "done"
             ? view.ocr
-              ? "识别出的文字"
+              ? view.result.table ? "识别结果" : "识别出的文字"
               : `翻译为${view.result.target}`
             : view.kind === "busy"
               ? view.title
@@ -41,7 +42,7 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
                   ? "识别没有完成"
                   : "翻译没有完成"}
         </span>
-        {view.kind === "done" && <small>{view.result.provider}</small>}
+        {view.kind === "done" && <small title={view.result.provider}>{view.result.provider}</small>}
         <button className="icon-btn" onClick={onClose} aria-label="关闭" data-tip="关闭 (Esc)">
           <X size={14} strokeWidth={2} />
         </button>
@@ -60,7 +61,11 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
         </div>
       )}
       {view.kind === "error" && <p className="tp-error tp-scroll soft-scroll" role="alert">{view.message}</p>}
-      {view.kind === "done" && view.ocr && <EditableText key={view.result.text} text={view.result.text} onCopy={onCopy} />}
+      {view.kind === "done" && view.ocr && (
+        <TableResult table={view.result.table}>
+          <EditableText key={view.result.text} text={view.result.text} onCopy={onCopy} />
+        </TableResult>
+      )}
       {view.kind === "done" && !view.ocr && (
         <>
           <div className="tp-scroll soft-scroll">

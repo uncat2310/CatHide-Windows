@@ -672,7 +672,6 @@ button:disabled { cursor: default; }
 .compress-title svg { color: var(--accent); }
 .compress-summary { display: grid; gap: 8px; min-height: 104px; padding: 12px 14px; border-radius: 12px; background: var(--fg-08); align-content: start; }
 .compress-summary.working { place-items: center start; align-content: center; color: var(--fg-78); font-size: 12.5px; }
-.compress-summary small { color: var(--fg-78); font-size: 12px; line-height: 1.5; }
 .compress-sizes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .compress-sizes .was { color: var(--fg-78); font-weight: 500; }
 .compress-sizes svg { color: var(--fg-78); }
@@ -689,17 +688,14 @@ button:disabled { cursor: default; }
 .check-row { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; font-weight: 550; cursor: default; }
 .check-row input { margin: 2px 0 0; width: 15px; height: 15px; accent-color: var(--accent); flex: none; }
 .check-row small { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 400; color: var(--fg-78); line-height: 1.45; }
-.compress-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.compress-foot > small { font-size: 12px; color: var(--fg-78); }
+.compress-foot { display: flex; justify-content: flex-end; }
 .compress-foot .dialog-buttons { display: flex; gap: 6px; flex: none; }
 .compress-foot .btn { min-width: 68px; min-height: 32px; }
 
 /* export chooser (ExportChooser) */
-/* 导出 (glisse's Menu): each action in two lines, its shortcut at the end of the first. */
-.export-menu .lg-menu-card { width: 320px; }
+.export-menu .lg-menu-card { width: 256px; }
 .export-menu .mi { display: grid; grid-template-columns: 1fr auto; column-gap: 16px; row-gap: 1px; text-align: start; white-space: normal; }
 .export-menu .mi b { font-weight: 600; }
-.export-menu .mi small { grid-column: 1 / -1; font-size: 11.5px; opacity: 0.7; }
 .export-menu .mi kbd { grid-row: 1; grid-column: 2; font: 500 11.5px var(--ui); opacity: 0.6; }
 
 /* ================= 翻译 panel (main window) ================= */
@@ -731,7 +727,6 @@ button:disabled { cursor: default; }
 .tr-choice label.on { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .tr-choice input { margin: 0; accent-color: var(--accent); }
 .tr-choice b { font-size: 12.5px; }
-.tr-choice small { grid-column: 2; margin-top: 2px; }
 .tr-fields { display: grid; gap: 8px; }
 .tr-fields label, .tr-fields .tr-row { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-65); }
 .tr-fields input {
@@ -840,15 +835,13 @@ button:disabled { cursor: default; }
 .dialog.welcome, .dialog.compress { grid-auto-rows: max-content; }
 .dialog.welcome { width: min(524px, calc(100% - 48px)); max-height: calc(100% - 48px); text-align: left; gap: 16px; padding: 22px 24px 18px; }
 .welcome-head { display: flex; align-items: center; gap: 14px; }
-.welcome-head h2 { margin: 0 0 3px; font-size: 19px; }
-.welcome-head small { font-size: 12.5px; color: var(--fg-65); }
+.welcome-head h2 { margin: 0; font-size: 19px; }
 .welcome-features { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .welcome-features li { display: flex; gap: 12px; align-items: flex-start; }
 .welcome-features i { flex: none; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 .welcome-features b { display: block; font-size: 13px; }
 .welcome-features small { display: block; margin-top: 2px; font-size: 12.5px; line-height: 1.5; color: var(--fg-78); }
-.welcome-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.welcome-foot small { font-size: 12px; color: var(--fg-65); }
+.welcome-foot { display: flex; justify-content: flex-end; }
 .welcome-foot .btn { min-width: 104px; min-height: 34px; }
 .settings-head .btn.link { margin-left: auto; margin-right: 6px; }
 
@@ -983,3 +976,24 @@ html.long-page #root { height: 100%; }
   .tp-busy::after, .spin-row::before, .translate-panel { animation: none; }
   .long-edge::before, .long-edge i, .settings .combo-arrow { transition: none; }
 }
+
+/* OCR table. System scrollbars remain visible for wide sheets. */
+.ocr-plain:not([hidden]) { display: contents; }
+.ocr-view { display: flex; gap: 3px; align-items: center; flex: none; }
+.ocr-view button { display: inline-flex; align-items: center; gap: 6px; padding: 0 11px; min-height: 30px; border: 0; border-radius: 7px; background: transparent; color: var(--fg-78); }
+.ocr-view button:hover { background: var(--fg-08); }
+.ocr-view button[aria-pressed=true] { background: var(--glass-btn); color: var(--fg); box-shadow: var(--glass-btn-rim); font-weight: 600; }
+.ocr-view span, .ocr-actions span { color: var(--fg-78); font-size: 12px; }
+.ocr-view span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.ocr-grid { min-height: 0; max-height: 310px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; background: var(--glass-layer); border: 1px solid var(--fg-16); border-radius: 9px; }
+.ocr-grid table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.ocr-grid td { padding: 0; }
+.ocr-grid tr + tr td { border-top: 1px solid var(--fg-16); }
+.ocr-grid td + td { border-left: 1px solid var(--fg-16); }
+.ocr-grid input { width: 100%; min-width: 0; text-overflow: ellipsis; display: block; height: 34px; border: 0; padding: 0 9px; background: transparent; color: var(--fg); font: inherit; font-variant-numeric: tabular-nums; }
+.ocr-grid tr:hover { background: var(--fg-08); }
+.ocr-grid tr:focus-within { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.ocr-view button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ocr-grid input:focus { text-overflow: clip; outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface); }
+.ocr-actions span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.translate-panel:has(.ocr-grid:not([hidden])) { width: min(600px, calc(100% - 36px)); }

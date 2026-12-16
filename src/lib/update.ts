@@ -27,12 +27,18 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>) {
 }
 
 /** 检查更新 / 立即更新 (Windows app). Starts from whatever the automatic check already found. */
-export function useUpdate() {
+export function useUpdate(focusUpdate = false, newVersion: string | null = null) {
   const [state, setState] = useState<UpdateState>({ kind: "idle" });
   useEffect(() => {
     if (!inTauri) return;
-    void invoke<Check>("update_pending").then((c) => c.release && setState({ kind: "available", release: c.release }), () => undefined);
-  }, []);
+    let active = true;
+    void invoke<Check>("update_pending").then(({ release }) => {
+      if (active && release) {
+        setState(prev => prev.kind === "checking" || prev.kind === "downloading" ? prev : { kind: "available", release });
+      }
+    }, () => undefined);
+    return () => { active = false; };
+  }, [focusUpdate, newVersion]);
 
   const check = useCallback(async () => {
     setState({ kind: "checking" });
@@ -44,12 +50,12 @@ export function useUpdate() {
     }
   }, []);
 
-  const install = useCallback(async (release: Release) => {
+  const install = useCallback(async (release: Release, confirmed: number) => {
     setState({ kind: "downloading", release, done: 0, total: release.exe_size });
     const { listen } = await import("@tauri-apps/api/event");
     const off = await listen<[number, number]>("update-progress", (e) => setState({ kind: "downloading", release, done: e.payload[0], total: e.payload[1] }));
     try {
-      await invoke("update_install"); // restarts the app on success
+      await invoke("update_install", { confirmed }); // restarts the app on success
     } catch (e) {
       const message = String(e);
       if (message.includes("NO_WRITE")) {

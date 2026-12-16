@@ -30,7 +30,7 @@ export function SnipKey({ children, compact, kind = "snip" }: { children?: React
       const c = comboFromEvent(e);
       if (!c) return;
       if (!c.ctrl && !c.alt && !c.shift && !standaloneKey(e)) {
-        setNote("单独的字母或数字键会妨碍打字，请加上 Ctrl、Alt 或 Shift");
+        setNote("请搭配 Ctrl、Alt 或 Shift 使用");
         return;
       }
       setRecording(false);
@@ -66,7 +66,7 @@ export function SnipKey({ children, compact, kind = "snip" }: { children?: React
         </span>
       </div>
       {note && <small className="warn">{note}</small>}
-      {!note && snip.enabled && !snip.ok && <small className="warn">{snip.label} 已被其他程序{kind === "snip" ? "（例如 Snipaste）" : ""}占用，请换一个。</small>}
+      {!recording && !note && snip.enabled && !snip.ok && <small className="warn" role="status">{snip.label} 不可用，请换一个快捷键。</small>}
     </div>
   );
 }

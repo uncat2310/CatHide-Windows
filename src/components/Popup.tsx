@@ -1,3 +1,4 @@
+import { TableResult } from "./TableResult";
 import { Copy, Languages, Pin, PinOff, TextSelect, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { codeOfTarget, type TargetLang } from "../lib/translate";
@@ -31,6 +32,7 @@ interface Show {
   provider: string;
   /** What QR codes in the picture say. */
   codes: string[];
+  table?: string[][] | null;
 }
 
 export function Popup() {
@@ -41,7 +43,7 @@ export function Popup() {
   /** The language asked for last (shown on the picker while it translates, or if it failed). */
   const [lang, setLang] = useState<TargetLang>("zh");
   /** 识别文字: reading, then the text to look over and edit; translating it switches to "translate". */
-  const [ocr, setOcr] = useState<{ busy: boolean; provider: string; codes: string[] } | null>(null);
+  const [ocr, setOcr] = useState<Show | null>(null);
   const job = useRef(0);
   const copiedTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
@@ -84,7 +86,7 @@ export function Popup() {
         (document.activeElement as HTMLElement | null)?.blur?.();
         if (m.mode === "ocr") {
           job.current++;
-          setOcr({ busy: m.busy, provider: m.provider, codes: m.codes });
+          setOcr(m);
           setOriginal(m.text);
           setView({ kind: "idle" });
           if (!m.busy) setPinned(true);
@@ -133,12 +135,12 @@ export function Popup() {
       const height = Math.max(120, Math.min(560, Math.ceil(el.getBoundingClientRect().height)));
       if (height === lastHeight) return;
       lastHeight = height;
-      void invoke("popup_resize", { height });
+      void invoke("popup_resize", { height, columns: ocr?.table?.[0]?.length ?? 0 });
     };
     const ro = new ResizeObserver(fit);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [ocr?.table]);
 
   // The source stays fixed while a translation streams in.
   const rows = useMemo(() => {
@@ -157,8 +159,8 @@ export function Popup() {
     <div className="popup" ref={box}>
       <header data-tauri-drag-region>
         {ocr ? <TextSelect size={16} /> : <Languages size={16} />}
-        <span data-tauri-drag-region>{ocr ? (ocr.busy ? "正在识别文字…" : "识别出的文字") : view.kind === "done" ? `翻译 → ${view.result.target}` : "翻译"}</span>
-        {(ocr ? !ocr.busy && ocr.provider : view.kind === "done") && <small data-tauri-drag-region>{ocr ? ocr.provider : view.kind === "done" ? view.result.provider : ""}</small>}
+        <span data-tauri-drag-region>{ocr ? (ocr.busy ? "正在识别…" : ocr.table ? "识别结果" : "识别出的文字") : view.kind === "done" ? `翻译 → ${view.result.target}` : "翻译"}</span>
+        {(ocr ? !ocr.busy && ocr.provider : view.kind === "done") && <small title={ocr?.provider} data-tauri-drag-region>{ocr ? ocr.provider : view.kind === "done" ? view.result.provider : ""}</small>}
         <button className="icon-btn" onClick={() => setPinned(!pinned)} aria-pressed={pinned} aria-label={pinned ? "取消固定" : "固定"} data-tip={pinned ? "取消固定" : "固定（点别处不关闭）"}>
           {pinned ? <PinOff size={13} strokeWidth={2} /> : <Pin size={13} strokeWidth={2} />}
         </button>
@@ -166,53 +168,55 @@ export function Popup() {
           <X size={14} strokeWidth={2} />
         </button>
       </header>
-      <textarea
-        className="popup-original soft-scroll"
-        aria-label={ocr ? "识别出的文字" : "翻译原文"}
-        value={original}
-        rows={rows}
-        onChange={(e) => { setOriginal(e.target.value); setCopied(false); }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-            e.preventDefault();
-            setOcr(null);
-            void translate(original);
-          }
-        }}
-        placeholder={ocr ? (ocr.busy ? "" : "没有识别到文字") : "选中的文字（可以修改，Ctrl+Enter 重新翻译）"}
-        spellCheck={false}
-      />
-      {((view.kind === "busy" && !view.text) || ocr?.busy) && <div className="tp-busy" aria-busy="true" />}
-      {ocr && ocr.codes.length > 0 && (
-        <div className="popup-codes soft-scroll">
-          {ocr.codes.map((c) => (
-            <div key={c} className="popup-code">
-              <span title={c}>二维码：{c}</span>
-              {/^https?:\/\//i.test(c) ? (
-                <button className="btn small" onClick={() => void invoke("open_link", { url: c })}>
-                  打开链接
-                </button>
-              ) : (
-                <button className="btn small" onClick={() => void navigator.clipboard.writeText(c)}>
-                  复制
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-      {ocr && !ocr.busy && (
-        <footer>
-          <button className="btn small" disabled={!original.trim()} onClick={() => (setOcr(null), void translate(original))}>
-            <Languages size={13} strokeWidth={2} />
-            翻译
-          </button>
-          <button className="btn small primary" disabled={!original.trim()} onClick={() => copy(original)}>
-            <Copy size={13} strokeWidth={2} />
-            {copied ? "已复制" : "复制文字"}
-          </button>
-        </footer>
-      )}
+      <TableResult table={ocr?.table}>
+        <textarea
+          className="popup-original soft-scroll"
+          aria-label={ocr ? "识别出的文字" : "翻译原文"}
+          value={original}
+          rows={rows}
+          onChange={(e) => { setOriginal(e.target.value); setCopied(false); }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              setOcr(null);
+              void translate(original);
+            }
+          }}
+          placeholder={ocr ? (ocr.busy ? "" : "没有识别到文字") : "选中的文字（可以修改，Ctrl+Enter 重新翻译）"}
+          spellCheck={false}
+        />
+        {((view.kind === "busy" && !view.text) || ocr?.busy) && <div className="tp-busy" aria-busy="true" />}
+        {ocr && ocr.codes.length > 0 && (
+          <div className="popup-codes soft-scroll">
+            {ocr.codes.map((c) => (
+              <div key={c} className="popup-code">
+                <span title={c}>二维码：{c}</span>
+                {/^https?:\/\//i.test(c) ? (
+                  <button className="btn small" onClick={() => void invoke("open_link", { url: c })}>
+                    打开链接
+                  </button>
+                ) : (
+                  <button className="btn small" onClick={() => void navigator.clipboard.writeText(c)}>
+                    复制
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {ocr && !ocr.busy && (
+          <footer>
+            <button className="btn small" disabled={!original.trim()} onClick={() => (setOcr(null), void translate(original))}>
+              <Languages size={13} strokeWidth={2} />
+              翻译
+            </button>
+            <button className="btn small primary" disabled={!original.trim()} onClick={() => copy(original)}>
+              <Copy size={13} strokeWidth={2} />
+              {copied ? "已复制" : "复制文字"}
+            </button>
+          </footer>
+        )}
+      </TableResult>
       {shown && <p className="popup-text soft-scroll">{shown}</p>}
       {view.kind === "error" && <p className="popup-error soft-scroll" role="alert">{view.message}</p>}
       {!ocr && view.kind !== "idle" && (

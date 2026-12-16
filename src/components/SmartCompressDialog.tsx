@@ -1,6 +1,6 @@
 import { ArrowRight, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { contentTitle, formatBytes, formatReason, formatTitle, smartCompress, type CompressResult } from "../lib/compress";
+import { contentTitle, formatBytes, formatTitle, smartCompress, type CompressResult } from "../lib/compress";
 
 const HALVE_KEY = "catHide.compressHalveSize";
 
@@ -99,10 +99,9 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
                 {result.width} × {result.height}
               </dd>
             </dl>
-            <small>{formatReason(result.format, result.content)}</small>
           </div>
         ) : (
-          <div className="compress-summary working" role="status">{failed ? "这张图片无法压缩。" : <span className="spin-row">正在比较不同格式和质量…</span>}</div>
+          <div className="compress-summary working" role="status">{failed ? "这张图片无法压缩。" : <span className="spin-row">正在压缩…</span>}</div>
         )}
 
         {size && Math.min(...size) < 2 ? (
@@ -122,7 +121,6 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
         )}
 
         <div className="compress-foot">
-          <small>导出时合成打码，保留原文件。</small>
           <div className="dialog-buttons">
             <button className="btn" onClick={onClose}>
               取消
