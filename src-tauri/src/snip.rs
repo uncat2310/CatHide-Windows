@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use crate::elevate::{WM_HELPER_HOTKEY, WM_HELPER_QUIT, WM_HELPER_READY, WM_HELPER_REG, WM_HELPER_SET};
 
 mod colors;
+mod displays;
+use displays::{collect_monitor, Screen};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -1166,10 +1168,11 @@ struct Overlay {
     blur: Option<Surface>,
     /// Window frames (top first) then monitors, in overlay coordinates: click-to-pick targets.
     targets: Vec<RECT>,
-    monitors: Vec<RECT>,
+    monitors: Vec<Screen>,
     /// The windows among the targets (overlay coordinates, top first), for 录屏 of one window.
     windows: Vec<(RECT, isize)>,
     scale: f32,
+    ink_scale: f32,
     font: HFONT,
     icons: HFONT,
     hwnd: HWND,
@@ -1276,44 +1279,21 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-unsafe fn run_overlay() -> Option<(Action, Shot)> {
-    let origin = POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN), y: GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    // Window bounds are read first, before our own overlay exists; then the desktop is frozen.
-    let mut targets: Vec<(RECT, isize)> = Vec::new();
-    let _ = EnumWindows(Some(collect_window), LPARAM(&mut targets as *mut Vec<(RECT, isize)> as isize));
-    let mut monitors = Vec::new();
-    let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut monitors as *mut Vec<RECT> as isize));
-    let src = Surface::capture(RECT { left: origin.x, top: origin.y, right: origin.x + w, bottom: origin.y + h })?;
-    let mut dim = Surface::new(w, h)?;
-    for (o, i) in dim.pixels_mut().iter_mut().zip(src.pixels()) {
-        *o = ((*i as u32 * 148) >> 8) as u8; // black at 42 %
-    }
-    let back = Surface::new(w, h)?;
+impl Overlay {
+    unsafe fn new(origin: POINT, cursor: POINT, src: Surface, dim: Surface, back: Surface, mut monitors: Vec<Screen>, targets: Vec<(RECT, isize)>) -> Self {
+        let (w, h) = (src.w, src.h);
+        let shift = |r: RECT| clip(RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y }, w, h);
+        for m in &mut monitors { m.rect = shift(m.rect); }
+        let windows: Vec<(RECT, isize)> = targets.into_iter().map(|(r, h)| (shift(r), h)).filter(|(r, _)| r.right - r.left > 8 && r.bottom - r.top > 8).collect();
+        let mut all: Vec<RECT> = windows.iter().map(|(r, _)| *r).collect();
+        all.extend(monitors.iter().map(|m| m.rect));
+        // The desktop (Program Manager) is a "window" too, but recording it means the whole screen.
+        let windows: Vec<(RECT, isize)> = windows.into_iter().filter(|(_, h)| !is_desktop(HWND(*h as *mut _))).collect();
 
-    let shift = |r: RECT| clip(RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y }, w, h);
-    let monitors: Vec<RECT> = monitors.into_iter().map(shift).collect();
-    let windows: Vec<(RECT, isize)> = targets.into_iter().map(|(r, h)| (shift(r), h)).filter(|(r, _)| r.right - r.left > 8 && r.bottom - r.top > 8).collect();
-    let mut all: Vec<RECT> = windows.iter().map(|(r, _)| *r).collect();
-    all.extend(monitors.iter().copied());
-    // The desktop (Program Manager) is a "window" too, but recording it means the whole screen.
-    let windows: Vec<(RECT, isize)> = windows.into_iter().filter(|(_, h)| !is_desktop(HWND(*h as *mut _))).collect();
+        let mouse = POINT { x: cursor.x - origin.x, y: cursor.y - origin.y };
+        let hover = all.iter().find(|r| contains(r, mouse)).copied();
 
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
-    let mut dpi = (96u32, 96u32);
-    let _ = GetDpiForMonitor(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
-    let scale = dpi.0 as f32 / 96.0;
-    let font = CreateFontW(-(12.0 * scale).round() as i32, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
-    let icons = icon_font(scale);
-    let mouse = POINT { x: cursor.x - origin.x, y: cursor.y - origin.y };
-    let hover = all.iter().find(|r| contains(r, mouse)).copied();
-
-    OVERLAY.with(|o| {
-        *o.borrow_mut() = Some(Overlay {
+        let mut overlay = Self {
             w,
             h,
             origin,
@@ -1324,9 +1304,10 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             targets: all,
             monitors,
             windows,
-            scale,
-            font,
-            icons,
+            scale: 0.0,
+            ink_scale: 0.0,
+            font: HFONT::default(),
+            icons: HFONT::default(),
             hwnd: HWND::default(),
             inplace: None,
             inplace_face: "Microsoft YaHei UI",
@@ -1359,8 +1340,34 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             tip: None,
             result: None,
             done: false,
-        })
-    });
+        };
+        overlay.sync_scale();
+        overlay
+    }
+}
+
+unsafe fn run_overlay() -> Option<(Action, Shot)> {
+    let origin = POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN), y: GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    // Window bounds are read first, before our own overlay exists; then the desktop is frozen.
+    let mut targets: Vec<(RECT, isize)> = Vec::new();
+    let _ = EnumWindows(Some(collect_window), LPARAM(&mut targets as *mut Vec<(RECT, isize)> as isize));
+    let mut monitors = Vec::new();
+    let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut monitors as *mut Vec<Screen> as isize));
+    let src = Surface::capture(RECT { left: origin.x, top: origin.y, right: origin.x + w, bottom: origin.y + h })?;
+    let mut dim = Surface::new(w, h)?;
+    for (o, i) in dim.pixels_mut().iter_mut().zip(src.pixels()) {
+        *o = ((*i as u32 * 148) >> 8) as u8; // black at 42 %
+    }
+    let back = Surface::new(w, h)?;
+
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let overlay = Overlay::new(origin, cursor, src, dim, back, monitors, targets);
+    OVERLAY.with(|o| *o.borrow_mut() = Some(overlay));
 
     let instance = GetModuleHandleW(None).ok()?;
     static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -1423,12 +1430,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         result = with(|o| o.result.zip(o.sel).and_then(|(a, r)| o.output(a, r).map(|shot| (a, shot)))).flatten();
         let _ = DestroyWindow(hwnd);
     }
-    OVERLAY.with(|o| {
-        if let Some(o) = o.borrow_mut().take() {
-            let _ = DeleteObject(o.font.into());
-            let _ = DeleteObject(o.icons.into());
-        }
-    });
+    OVERLAY.with(|o| drop(o.borrow_mut().take()));
     result
 }
 
@@ -1481,11 +1483,6 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lp: LPARAM) -> BOOL {
     true.into()
 }
 
-unsafe extern "system" fn collect_monitor(_: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM) -> BOOL {
-    (&mut *(lp.0 as *mut Vec<RECT>)).push(*r);
-    true.into()
-}
-
 fn point(lp: LPARAM) -> POINT {
     POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 }
 }
@@ -1502,10 +1499,6 @@ impl Overlay {
     /// The topmost window under the point, or the whole screen.
     fn snap(&self, p: POINT) -> Option<RECT> {
         self.targets.iter().find(|r| contains(r, p)).copied()
-    }
-
-    fn monitor_of(&self, p: POINT) -> RECT {
-        self.monitors.iter().find(|m| contains(m, p)).copied().unwrap_or(self.bounds())
     }
 
     /// Which edges of the selection the point is on (within 5 pt), for resizing.
@@ -1584,7 +1577,7 @@ impl Overlay {
 
     /// Whether an eraser path passes over any mark (otherwise it is not worth an undo step).
     fn wipes_anything(&self, path: &[P]) -> bool {
-        let s = self.scale;
+        let s = self.ink_scale;
         path.iter().any(|&p| {
             self.marks.iter().any(|m| {
                 let near = |pts: &[P], half: f32| {
@@ -1607,7 +1600,7 @@ impl Overlay {
 
     fn ensure_blur(&mut self) {
         if self.blur.is_none() {
-            self.blur = unsafe { blurred(&self.src, BLUR_SIGMA * self.scale) };
+            self.blur = unsafe { blurred(&self.src, BLUR_SIGMA * self.ink_scale) };
         }
     }
 
@@ -1656,13 +1649,13 @@ impl Overlay {
                 draw_inplace(out.dc, 0, 0, ip, self.inplace_face, self.blur.as_ref(), (r.left, r.top));
             }
             if !edit {
-                draw_marks(out.dc, r.left, r.top, r, self.marks.iter(), self.blur.as_ref(), self.scale);
+                draw_marks(out.dc, r.left, r.top, r, self.marks.iter(), self.blur.as_ref(), self.ink_scale);
             }
             GdiFlush().ok().ok()?;
             rgba_region(out.pixels(), w, RECT { left: 0, top: 0, right: w, bottom: h })
         };
         self.privacy.cover(&mut rgba, w, r.left, r.top);
-        let s = self.scale;
+        let s = self.ink_scale;
         let local = |p: &P| [p.x - r.left as f32, p.y - r.top as f32];
         let marks = if edit {
             self.marks
@@ -1685,18 +1678,24 @@ impl Overlay {
 
     /// Toolbar below the selection, right-aligned (above it, or inside, when there is no room).
     fn layout_toolbar(&mut self) {
+        self.sync_scale();
         self.toolbar.clear();
         self.toolbar_rect = None;
         let Some(sel) = self.sel else { return };
         if self.dragging_anything() || !self.picker.rows.is_empty() {
             return;
         }
+        let screen = self.ui_screen();
         let (button, pad, gap, sep) = (self.px(30.0), self.px(5.0), self.px(2.0), self.px(11.0));
         // A capsule: a little more room at its round ends.
         let end = self.px(6.0);
-        let width: i32 = SLOTS.iter().map(|s| if s.is_some() { button + gap } else { sep }).sum::<i32>() - gap + pad * 2 + end * 2;
+        // On a narrow portrait screen compact the slots without shrinking the icons.
+        let count = SLOTS.iter().flatten().count() as i32;
+        let fixed = (SLOTS.len() as i32 - count) * sep + (count - 1) * gap + 2 * (pad + end);
+        let available = screen.right - screen.left - 2 * self.px(4.0);
+        let slot_width = button.min(((available - fixed) / count).max(1));
+        let width = fixed + count * slot_width;
         let height = button + pad * 2;
-        let screen = self.monitor_of(POINT { x: (sel.left + sel.right) / 2, y: (sel.top + sel.bottom) / 2 });
         let mut x = sel.right - width;
         let mut y = sel.bottom + self.px(8.0);
         if y + height > screen.bottom - self.px(4.0) {
@@ -1707,12 +1706,13 @@ impl Overlay {
             }
         }
         x = fit_axis(x, screen.left, screen.right, width, self.px(4.0));
+        y = fit_axis(y, screen.top, screen.bottom, height, self.px(4.0));
         self.toolbar_rect = Some(RECT { left: x, top: y, right: x + width, bottom: y + height });
         let mut cx = x + pad + end;
         for (i, slot) in SLOTS.iter().enumerate() {
-            let bw = if slot.is_some() { button } else { sep };
+            let bw = if slot.is_some() { slot_width } else { sep };
             self.toolbar.push((RECT { left: cx, top: y + pad, right: cx + bw, bottom: y + pad + button }, slot.map(|s| s.0), i));
-            cx += if slot.is_some() { button + gap } else { sep };
+            cx += if slot.is_some() { slot_width + gap } else { sep };
         }
     }
 
@@ -1748,7 +1748,7 @@ impl Overlay {
             }
         }
         if let Some(sel) = self.sel {
-            draw_marks(dc, 0, 0, sel, self.marks.iter().chain(&self.live), self.blur.as_ref(), self.scale);
+            draw_marks(dc, 0, 0, sel, self.marks.iter().chain(&self.live), self.blur.as_ref(), self.ink_scale);
         }
 
         if matches!(self.privacy, Privacy::Covered { .. }) {
@@ -1763,11 +1763,13 @@ impl Overlay {
             let (lw, lh) = (size.cx + self.px(14.0), size.cy + self.px(6.0));
             let mut lr = RECT { left: r.left, top: r.top - lh - self.px(6.0), right: r.left + lw, bottom: r.top - self.px(6.0) };
             let inside = RECT { left: r.left + self.px(6.0), top: r.top + self.px(6.0), right: r.left + self.px(6.0) + lw, bottom: r.top + self.px(6.0) + lh };
-            if lr.top < self.monitor_of(POINT { x: r.left, y: r.top }).top || self.toolbar_rect.is_some_and(|t| intersects(&t, &lr)) {
+            let screen = self.ui_screen();
+            if lr.top < screen.top || self.toolbar_rect.is_some_and(|t| intersects(&t, &lr)) {
                 lr = inside;
             }
-            let dx = fit_axis(lr.left, 0, w, lw, self.px(4.0)) - lr.left;
-            RECT { left: lr.left + dx, top: lr.top, right: lr.right + dx, bottom: lr.bottom }
+            let left = fit_axis(lr.left, screen.left, screen.right, lw, self.px(4.0));
+            let top = fit_axis(lr.top, screen.top, screen.bottom, lh, self.px(4.0));
+            RECT { left, top, right: left + lw, bottom: top + lh }
         });
 
         // Tooltip box under the hovered button (above it near the screen's bottom).
@@ -1818,12 +1820,12 @@ impl Overlay {
                 g.clip(sel);
                 let faint = (INK & 0x00FF_FFFF) | 0xB3 << 24;
                 if let Some((a, b)) = self.pending_arrow {
-                    draw_arrow(&g, a, b, faint, self.scale);
+                    draw_arrow(&g, a, b, faint, self.ink_scale);
                 } else if let Some(a) = self.arrow_start {
                     g.ellipse(a, 3.0 * self.scale, faint, None);
                     let p = P::of(self.mouse);
                     if p.dist(a) > 4.0 {
-                        draw_arrow(&g, a, p, faint, self.scale);
+                        draw_arrow(&g, a, p, faint, self.ink_scale);
                     }
                 }
                 gp::GdipResetClip(g.0);
@@ -2160,13 +2162,14 @@ impl Overlay {
         let track_w = CHIPS.len() as i32 * seg + self.px(4.0);
         let picker_w = track_w + self.px(8.0);
         let (lw, lh) = (size.cx + self.px(18.0) + picker_w, (size.cy + self.px(8.0)).max(track_h + self.px(8.0)));
-        let screen = self.monitor_of(POINT { x: sel.right, y: sel.top });
+        let screen = self.ui_screen();
         let mut r = RECT { left: sel.right - lw, top: sel.top - lh - self.px(6.0), right: sel.right, bottom: sel.top - self.px(6.0) };
         if r.top < screen.top + self.px(4.0) {
             r = RECT { left: sel.right - lw - self.px(6.0), top: sel.top + self.px(6.0), right: sel.right - self.px(6.0), bottom: sel.top + self.px(6.0) + lh };
         }
-        let dx = r.left.max(screen.left + self.px(4.0)) - r.left;
-        r = RECT { left: r.left + dx, top: r.top, right: r.right + dx, bottom: r.bottom };
+        let left = fit_axis(r.left, screen.left, screen.right, lw, self.px(4.0));
+        let top = fit_axis(r.top, screen.top, screen.bottom, lh, self.px(4.0));
+        r = RECT { left, top, right: left + lw, bottom: top + lh };
         let track = RECT { left: r.right - self.px(4.0) - track_w, top: r.top + (lh - track_h) / 2, right: r.right - self.px(4.0), bottom: r.top + (lh - track_h) / 2 + track_h };
         let mut text_rect = RECT { left: r.left + self.px(4.0), right: track.left - self.px(4.0), ..r };
         for (k, (code, _)) in CHIPS.iter().enumerate() {
@@ -2355,6 +2358,7 @@ impl Overlay {
         let p = clamp_point(raw, &self.bounds());
         let moved = self.mouse != p;
         self.mouse = p;
+        if self.sel.is_none() && matches!(self.drag, Drag::None) { self.sync_scale(); }
         if !self.picker.rows.is_empty() {
             // Redundant mouse events must not undo an arrow-key selection.
             if moved {
@@ -2396,10 +2400,10 @@ impl Overlay {
                 if (p.x - start.x).abs().max((p.y - start.y).abs()) > 3 {
                     self.drag = Drag::Selecting(start);
                     self.reset_marks();
-                    self.sel = Some(rect(start, p));
+                    self.sel = Some(self.drag_rect(start, p));
                 }
             }
-            Drag::Selecting(start) => self.sel = Some(rect(start, p)),
+            Drag::Selecting(start) => self.sel = Some(self.drag_rect(start, p)),
             Drag::Move { grab, orig } => {
                 let (rw, rh) = (orig.right - orig.left, orig.bottom - orig.top);
                 let x = (orig.left + p.x - grab.x).clamp(0, self.w - rw);
@@ -2420,7 +2424,10 @@ impl Overlay {
                 if edges & BOTTOM != 0 {
                     r.bottom = p.y;
                 }
-                self.sel = Some(rect(POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }));
+                let mut next = self.drag_rect(POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom });
+                if edges & (LEFT | RIGHT) == 0 { next.right = orig.right; }
+                if edges & (TOP | BOTTOM) == 0 { next.bottom = orig.bottom; }
+                self.sel = Some(next);
             }
         }
     }
@@ -2444,6 +2451,11 @@ impl Overlay {
                 }
             }
             return;
+        }
+        // Windows may coalesce the last WM_MOUSEMOVE or send no move at all.
+        // Finish geometry with the release coordinates, without synthesizing a tool stroke.
+        if matches!(self.drag, Drag::Pending(_) | Drag::Selecting(_) | Drag::Move { .. } | Drag::Resize { .. }) {
+            self.mouse_move(p);
         }
         match self.drag {
             Drag::Erasing => {
@@ -2481,6 +2493,7 @@ impl Overlay {
                 self.reset_marks();
             }
         }
+        self.sync_scale();
     }
 
     /// Right click confirms an arrow placed by clicks; otherwise it drops the tool, then the
@@ -2647,7 +2660,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let Some((before, after, changed)) = with(|o| {
                 let (button, hover) = (o.hovered, o.hover);
-                let (old_lens, old_row) = (o.color_lens(), o.picker.current);
+                let (old_lens, old_row, old_scale) = (o.color_lens(), o.picker.current, o.scale);
                 o.mouse_move(point(lp));
                 if let (Some(old),Some(new)) = (old_lens,o.color_lens()) {
                     if hover == o.hover {
@@ -2657,7 +2670,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // The pointer itself is drawn by Windows. While hovering a static selection,
                 // rebuilding and copying the entire virtual desktop changes no pixels.
-                let changed = old_row != o.picker.current || hover != o.hover || button != o.hovered || o.dragging_anything()
+                let changed = old_scale != o.scale || old_row != o.picker.current || hover != o.hover || button != o.hovered || o.dragging_anything()
                     || o.arrow_start.is_some() || o.seg_drag;
                 (button, o.hovered, changed)
             }) else { return LRESULT(0) };
