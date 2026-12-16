@@ -110,10 +110,7 @@ impl Overlay {
 
     fn panel(&self) -> RECT {
         let r = self.sel.unwrap();
-        let monitor = self.monitor_of(POINT {
-            x: (r.left + r.right) / 2,
-            y: (r.top + r.bottom) / 2,
-        });
+        let monitor = self.ui_screen();
         let (w, h, gap) = (
             self.px(282.),
             self.px(56.) + self.px(34.) * self.picker.rows.len() as i32,
@@ -358,3 +355,6 @@ mod tests {
         assert_eq!(value([255; 3], 2), "hsl(0, 0.0%, 100.0%)");
     }
 }
+
+#[cfg(test)]
+mod display_tests;
