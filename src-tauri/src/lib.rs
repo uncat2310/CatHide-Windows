@@ -920,8 +920,21 @@ fn check_stamp(app: &AppHandle) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn note_check(app: &AppHandle) {
-    save_data(check_stamp(app), now_secs().to_string().as_bytes());
+fn note_check(app: &AppHandle) -> u64 {
+    let checked = now_secs();
+    save_data(check_stamp(app), checked.to_string().as_bytes());
+    checked
+}
+
+// A release can still be propagating when the first daily check succeeds.
+// One follow-up is tied to that exact check, so a manual check supersedes it.
+#[cfg(windows)]
+const RECHECK_SECS: u64 = 75;
+
+#[cfg(windows)]
+fn confirmation_wait(pending: Option<u64>, last: u64, now: u64, enabled: bool) -> Option<u64> {
+    (enabled && pending == Some(last) && now >= last)
+        .then(|| last.saturating_add(RECHECK_SECS).saturating_sub(now))
 }
 
 #[cfg(windows)]
@@ -932,27 +945,39 @@ fn auto_check(app: &AppHandle) {
         let mut wait = 8;
         let mut retry = update::Backoff::default();
         let mut resume = update::has_pending();
+        let mut confirm = None;
         loop {
             update::sleep(wait, retry.waiting());
             let p = Prefs::load(&app);
             wait = 3600;
-            if !p.auto_update { retry.reset(); continue; }
+            if !p.auto_update { confirm = None; retry.reset(); continue; }
             let last = check_stamp(&app).and_then(|f| std::fs::read_to_string(f).ok())
                 .and_then(|t| t.parse::<u64>().ok()).unwrap_or(p.last_check);
             let now = now_secs();
-            if now < last || now - last >= 86400 || (resume && p.background_install) {
+            let follow_up = match confirmation_wait(confirm, last, now, p.background_install) {
+                Some(0) => true,
+                Some(remaining) => { wait = remaining; continue; }
+                None => { confirm = None; false }
+            };
+            if follow_up || now < last || now - last >= 86400 || (resume && p.background_install) {
                 let Ok(r) = update::latest() else {
                     wait = retry.next_delay();
                     continue;
                 };
                 resume = false;
                 retry.reset();
-                if !Prefs::load(&app).auto_update { continue; }
-                note_check(&app);
+                let current = Prefs::load(&app);
+                if !current.auto_update { confirm = None; continue; }
+                confirm = None;
+                let stamp = note_check(&app);
                 if let Some(v) = remember_release(&app, &r) {
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.emit("update-available", v);
                     }
+                } else if current.background_install && !follow_up {
+                    confirm = Some(stamp);
+                    wait = RECHECK_SECS;
+                    continue;
                 }
             }
             if !p.background_install { retry.reset(); continue; }
@@ -2697,6 +2722,18 @@ pub fn run() {
 
 #[cfg(all(test, windows))]
 mod screenshot_tests {
+    #[test]
+    fn delayed_confirmation_respects_preferences_and_manual_checks() {
+        use super::{confirmation_wait, RECHECK_SECS};
+        assert_eq!(confirmation_wait(None, 100, 101, true), None);
+        assert_eq!(confirmation_wait(Some(100), 100, 110, true), Some(RECHECK_SECS - 10));
+        assert_eq!(confirmation_wait(Some(100), 100, 100 + RECHECK_SECS, true), Some(0));
+        assert_eq!(confirmation_wait(Some(100), 100, 300, true), Some(0));
+        assert_eq!(confirmation_wait(Some(100), 100, 300, false), None);
+        assert_eq!(confirmation_wait(Some(100), 200, 300, true), None);
+        assert_eq!(confirmation_wait(Some(100), 100, 90, true), None);
+    }
+
     #[test]
     fn checking_only_never_grants_background_install() {
         let p: super::Prefs = serde_json::from_str(r#"{"auto_update":true}"#).unwrap();

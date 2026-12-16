@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "cathide"
-version = "3.4.15"
+version = "3.4.16"
 dependencies = [
  "exr",
  "flate2",
