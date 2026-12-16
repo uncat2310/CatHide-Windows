@@ -62,12 +62,31 @@ fn net(e: windows::core::Error) -> String {
 }
 
 fn client() -> Result<windows::Web::Http::HttpClient, String> {
+    http_client(false)
+}
+
+fn http_client(release_feed: bool) -> Result<windows::Web::Http::HttpClient, String> {
+    use windows::Web::Http::HttpClient;
+    use windows::Web::Http::Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior, HttpCacheWriteBehavior};
     use windows::core::HSTRING;
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
-    let client = windows::Web::Http::HttpClient::new().map_err(net)?;
+    // Only the mutable latest URL needs revalidation. Leave versioned assets
+    // and the resumable download path alone.
+    let client = if release_feed {
+        let filter = HttpBaseProtocolFilter::new().map_err(net)?;
+        let cache = filter.CacheControl().map_err(net)?;
+        cache.SetReadBehavior(HttpCacheReadBehavior::MostRecent).map_err(net)?;
+        cache.SetWriteBehavior(HttpCacheWriteBehavior::NoCache).map_err(net)?;
+        HttpClient::Create(&filter).map_err(net)?
+    } else {
+        HttpClient::new().map_err(net)?
+    };
     let headers = client.DefaultRequestHeaders().map_err(net)?;
+    if release_feed {
+        headers.TryAppendWithoutValidation(&HSTRING::from("Cache-Control"), &HSTRING::from("no-cache")).map_err(net)?;
+    }
     // GitHub's API requires a User-Agent; this one says nothing about the user.
     headers.UserAgent().map_err(net)?.TryParseAdd(&HSTRING::from("CatHide-Windows")).map_err(net)?;
     headers.Accept().map_err(net)?.TryParseAdd(&HSTRING::from("application/vnd.github+json")).map_err(net)?;
@@ -83,7 +102,7 @@ fn get_text(client: &windows::Web::Http::HttpClient, url: &str) -> Result<String
 
 /// The latest published release. Call from a thread of its own (WinRT waits; see paddle.rs).
 pub fn latest() -> Result<Release, String> {
-    let client = client()?;
+    let client = http_client(true)?;
     let json: serde_json::Value = serde_json::from_str(&get_text(&client, API)?).map_err(|_| "GitHub 返回的信息看不懂，请稍后再试".to_string())?;
     let tag = json["tag_name"].as_str().ok_or("没有找到已发布的版本")?;
     let assets = json["assets"].as_array().cloned().unwrap_or_default();
