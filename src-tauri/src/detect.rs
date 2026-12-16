@@ -19,6 +19,9 @@ pub struct Word {
     /// characters and the spaces between them); None for Windows OCR's whole words.
     #[serde(skip)]
     pub space_before: Option<bool>,
+    /// Per-character PaddleOCR confidence, in percent. Not sent to the UI.
+    #[serde(skip)]
+    pub confidence: Option<u8>,
 }
 
 #[derive(Serialize, Clone)]
@@ -102,7 +105,7 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
             if found.is_empty() { return None; }
             // Vertical text (tall boxes) is read column by column; the rest row by row.
             let (tall, flat): (Vec<Rect>, Vec<Rect>) = found.into_iter().partition(|r| r.h >= 1.5 * r.w);
-            let boxes: Vec<Line> = flat.into_iter().map(|rect| Line { words: vec![Word { text: "·".into(), rect, space_before: None }] }).collect();
+            let boxes: Vec<Line> = flat.into_iter().map(|rect| Line { words: vec![Word { text: "·".into(), rect, space_before: None, confidence: None }] }).collect();
             let mut rows = crate::translate::row_rects(&boxes);
             rows.extend(tall);
             let again = crate::paddle::recognize_rects(dir, bgra, width, height, &rows).ok();
@@ -365,7 +368,7 @@ pub(crate) mod ocr {
                         out.push(Word {
                             text: w.Text()?.to_string(),
                             rect: Rect { x: r.X + tx as f32, y: r.Y + ty as f32, w: r.Width, h: r.Height },
-                            space_before: None,
+                            space_before: None, confidence: None,
                         });
                     }
                     if !out.is_empty() {

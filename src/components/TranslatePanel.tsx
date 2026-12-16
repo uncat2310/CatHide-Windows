@@ -62,7 +62,7 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
       )}
       {view.kind === "error" && <p className="tp-error tp-scroll soft-scroll" role="alert">{view.message}</p>}
       {view.kind === "done" && view.ocr && (
-        <TableResult table={view.result.table}>
+        <TableResult table={view.result.table} review={view.result.review}>
           <EditableText key={view.result.text} text={view.result.text} onCopy={onCopy} />
         </TableResult>
       )}

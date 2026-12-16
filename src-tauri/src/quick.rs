@@ -126,7 +126,7 @@ mod tests {
         let rect = Rect { x: 24.5, y: 10.0, w: 140.0, h: 20.0 };
         let mut data = Detection {
             codes: vec![Code { kind: "qr", rect: Rect { y: 100.0, ..rect } }],
-            lines: vec![Line { words: vec![Word { text: "13800138000".into(), rect, space_before: None }] }],
+            lines: vec![Line { words: vec![Word { text: "13800138000".into(), rect, space_before: None, confidence: None }] }],
             language: None, enhanced_error: None,
         };
         let run = |data: &Detection| classify(data, Arc::new(AtomicBool::new(false))).unwrap().boxes;

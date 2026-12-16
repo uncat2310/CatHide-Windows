@@ -1,12 +1,25 @@
+import type { CellReview } from "../lib/translate";
 import { Copy, FileSpreadsheet, Table2, Text } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 /** One editable grid shared by the screenshot popup and the editor. Keep both drafts
  * mounted when switching views. Read the inputs once, at copy/save time. */
-export function TableResult({ table, children }: { table?: string[][] | null; children: ReactNode }) {
+export function TableResult({ table, review, children }: { table?: string[][] | null; review?: CellReview[]; children: ReactNode }) {
   const [plain, setPlain] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [hint, setHint] = useState("");
+  const notes = useMemo(() => {
+    const entries = new Map<number, string>();
+    if (table && review) {
+      for (const { row, col, original, uncertain } of review) {
+        const value = table[row]?.[col];
+        const message = value === original ? "请核对编号" : (uncertain ? "请核对，原识别为 " : "原识别为 ") + original;
+        entries.set(row * table[0].length + col, message);
+      }
+    }
+    return entries;
+  }, [table, review]);
   const grid = useRef<HTMLTableElement>(null);
   useEffect(() => {
     if (!status) return;
@@ -15,6 +28,7 @@ export function TableResult({ table, children }: { table?: string[][] | null; ch
   }, [status]);
   useEffect(() => {
     setPlain(false);
+    setHint("");
     setStatus("");
   }, [table]);
   // Measure a bounded prefix, never thousands of rendered cells.
@@ -66,22 +80,37 @@ export function TableResult({ table, children }: { table?: string[][] | null; ch
           <tbody>
             {table.map((row, i) => (
               <tr key={i}>
-                {row.map((value, j) => (
-                  <td key={j}>
-                    <input defaultValue={value} title={value}
-                      onInput={e => { e.currentTarget.title = e.currentTarget.value; }} aria-label={`第 ${i + 1} 行第 ${j + 1} 列`} spellCheck={false}
-                      onFocus={e => {
-                        e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
-                        e.currentTarget.select();
-                      }}
-                      onKeyDown={e => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                          e.preventDefault();
-                          grid.current?.rows[i + (e.shiftKey ? -1 : 1)]?.cells[j]?.querySelector("input")?.focus();
-                        }
-                      }} />
-                  </td>
-                ))}
+                {row.map((value, j) => {
+                  const note = notes.get(i * columns + j);
+                  return (
+                    <td key={j}>
+                      <input defaultValue={value} title={note ?? value} data-review={note ? "" : undefined}
+                        aria-description={note}
+                        onInput={e => {
+                          const input = e.currentTarget;
+                          input.title = input.value;
+                          if (note) {
+                            delete input.dataset.review;
+                            input.removeAttribute("aria-description");
+                            setHint("");
+                          }
+                        }}
+                        onBlur={() => { if (note) setHint(""); }}
+                        aria-label={`第 ${i + 1} 行第 ${j + 1} 列`} spellCheck={false}
+                        onFocus={e => {
+                          if (note && e.currentTarget.hasAttribute("data-review")) setHint(note);
+                          e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+                          e.currentTarget.select();
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            grid.current?.rows[i + (e.shiftKey ? -1 : 1)]?.cells[j]?.querySelector("input")?.focus();
+                          }
+                        }} />
+                    </td>
+                  );
+                })}
               </tr>
             ))}
           </tbody>
@@ -89,7 +118,7 @@ export function TableResult({ table, children }: { table?: string[][] | null; ch
       </div>
       {!plain && (
         <footer className="ocr-actions">
-          <span role="status" title={status}>{status}</span>
+          <span role="status" title={status || hint}>{status || hint}</span>
           <button className="btn small" disabled={busy} onClick={() => void output(true)}><FileSpreadsheet size={14} />导出 XLSX</button>
           <button className="btn small primary" disabled={busy} onClick={() => void output(false)}><Copy size={14} />复制表格</button>
         </footer>

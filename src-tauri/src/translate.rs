@@ -57,6 +57,8 @@ pub struct Translated {
     pub provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<crate::table::Cells>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review: Vec<crate::table::Review>,
 }
 
 fn is_cjk(c: char) -> bool {
@@ -494,9 +496,16 @@ pub fn read_picture(bgra: &[u8], width: u32, height: u32, only_text: bool) -> Re
             read_by_ai(bgra, width, height, model).map(|text| (text, None))
         };
         match result {
-            Ok((text, table)) => return Ok(Translated {
-                original: text.clone(), text, target: "", provider: format!("AI 识别（{model}）"), table,
-            }),
+            Ok((mut text, mut table)) => {
+                let review = if let Some(cells) = &mut table {
+                    let notes = crate::table::review_vision(bgra, width, height, cells);
+                    if !notes.is_empty() { text = crate::table::plain(cells); }
+                    notes
+                } else { Vec::new() };
+                return Ok(Translated {
+                    original: text.clone(), text, target: "", provider: format!("AI 识别（{model}）"), table, review,
+                });
+            }
             Err(e) if !only_text => return Err(e),
             Err(_) => {} // OCR remains usable offline or with a text-only provider.
         }
@@ -504,13 +513,13 @@ pub fn read_picture(bgra: &[u8], width: u32, height: u32, only_text: bool) -> Re
     let dir = crate::paddle::dir();
     let engine = if dir.is_some() { "PaddleOCR" } else { "Windows OCR" };
     let provider = if ai { format!("AI 未完成，已用本机 {engine}") } else { format!("{engine}（本机）") };
-    let (text, table) = if only_text {
+    let (text, table, review) = if only_text {
         crate::table::read(bgra, width, height, dir)
     } else {
-        (crate::detect::read_text(bgra, width, height, dir), None)
+        (crate::detect::read_text(bgra, width, height, dir), None, Vec::new())
     };
     let text = text.trim().to_owned();
-    Ok(Translated { original: text.clone(), text, target: "", provider, table })
+    Ok(Translated { original: text.clone(), text, target: "", provider, table, review })
 }
 
 const AI_PROMPT: &str = "请识别图片中的所有文字，按阅读顺序原样输出：同一段落的文字接在一起，不同段落、列表项、对话气泡之间换行。只输出图片里的文字，不要翻译，不要解释，不要使用 Markdown。图片里没有文字时什么也不输出。";
@@ -648,7 +657,7 @@ pub fn read_and_translate(bgra: &[u8], width: u32, height: u32, progress: &dyn F
     }
     let target = target_for(&original, "zh");
     Some(match translation.filter(|t| !t.is_empty()) {
-        Some(text) => Ok(Translated { original, text, table: None, target: language_name(target), provider: model.to_string() }),
+        Some(text) => Ok(Translated { original, text, table: None, review: Vec::new(), target: language_name(target), provider: model.to_string() }),
         // It only wrote the text out: translate it as usual.
         None => run(&original, target, false, &|so_far| progress(&original, Some(so_far))),
     })
@@ -876,7 +885,7 @@ fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::
     if out.is_empty() {
         return Err("翻译服务没有返回译文（可能是模型只输出了思考过程，可以关掉思考模式再试）".into());
     }
-    Ok(Translated { original: text.to_string(), text: out, target, provider, table: None })
+    Ok(Translated { original: text.to_string(), text: out, target, provider, table: None, review: Vec::new() })
 }
 
 /// The answer of a chat completion: its content (a string, or a list of parts on some services),
