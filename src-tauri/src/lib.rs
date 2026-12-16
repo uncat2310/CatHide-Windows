@@ -37,6 +37,10 @@ mod translate;
 mod table;
 #[cfg(windows)]
 mod update;
+#[cfg(windows)]
+mod activity;
+#[cfg(windows)]
+use activity::GATE;
 
 const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr"];
 
@@ -345,7 +349,7 @@ fn open_main(app: &AppHandle) {
     // Building a WebView from an event handler can deadlock on Windows; build it off the main thread.
     let app = app.clone();
     #[cfg(windows)]
-    let activity = Activity::start();
+    let Some(activity) = GATE.start() else { return };
     std::thread::spawn(move || {
         #[cfg(windows)]
         let _guard = activity;
@@ -530,11 +534,12 @@ fn tray_menu(app: &AppHandle) {
     if OPEN_NOW.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    let Some(activity) = GATE.start() else { OPEN_NOW.store(false, std::sync::atomic::Ordering::Relaxed); return };
     let entries = tray_entries();
     let app = app.clone();
     // Its own thread: the menu runs a message loop of its own until something is picked.
     std::thread::spawn(move || {
-        let _guard = Activity::start();
+        let _guard = activity;
         let picked = unsafe {
             let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             menu::pick(None, cursor_position(), entries)
@@ -635,7 +640,7 @@ async fn update_install(app: AppHandle, confirmed: u32) -> Result<(), String> {
     {
         let release = UPDATE.lock().unwrap().clone().ok_or("没有可用的新版本")?;
         let a = app.clone();
-        on_own_thread(move || install_release(&a, &release, Some(confirmed))).await?;
+        on_own_thread(move || install_release(&a, &release, Some(confirmed)).map_err(InstallError::message)).await?;
         app.exit(0);
         Ok(())
     }
@@ -850,54 +855,56 @@ fn now_secs() -> u64 {
 
 // Native operations (including pinned images) can outlive the editor WebView.
 #[cfg(windows)]
-static ACTIVITIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(windows)]
-struct Activity;
-
-#[cfg(windows)]
-impl Activity {
-    fn start() -> Self {
-        ACTIVITIES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Activity {
-    fn drop(&mut self) {
-        ACTIVITIES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-#[cfg(windows)]
-fn idle_for_update(app: &AppHandle) -> bool {
+fn idle_windows(app: &AppHandle) -> bool {
     use std::sync::atomic::Ordering::Acquire;
-    !record::active() && ACTIVITIES.load(Acquire) == 0 && !HAS_IMAGES.load(Acquire)
+    !record::active() && !HAS_IMAGES.load(Acquire)
         && UNEXPORTED.load(Acquire) == 0 && app.webview_windows().is_empty()
         && PENDING.lock().unwrap().is_empty() && CAPTURES.lock().unwrap().is_empty()
         && LONG.lock().unwrap().is_none()
 }
 
 #[cfg(windows)]
-fn install_release(app: &AppHandle, release: &update::Release, confirmed: Option<u32>) -> Result<(), String> {
+enum InstallError {
+    Busy(&'static str),
+    Failed(String),
+}
+
+#[cfg(windows)]
+impl InstallError {
+    fn message(self) -> String {
+        match self {
+            Self::Busy(reason) => reason.into(),
+            Self::Failed(reason) => reason,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_release(app: &AppHandle, release: &update::Release, confirmed: Option<u32>) -> Result<(), InstallError> {
+    use InstallError::{Busy, Failed};
     let ready = || {
-        if record::active() { return Err("请先结束录屏，再更新".to_string()); }
+        if record::active() { return Err(Busy("请先结束录屏，再更新")); }
         if UNEXPORTED.load(std::sync::atomic::Ordering::Acquire) > confirmed.unwrap_or(0) {
-            return Err("有新的修改尚未导出，请先保存后再更新".to_string());
+            return Err(Busy("有新的修改尚未导出，请先保存后再更新"));
         }
         if confirmed.is_none() {
             let p = Prefs::load(app);
-            if !p.auto_update || !p.background_install || !idle_for_update(app) {
-                return Err("已推迟后台更新".to_string());
+            if !p.auto_update || !p.background_install || !idle_windows(app) {
+                return Err(Busy("已推迟后台更新"));
             }
         }
         Ok(app.get_webview_window("main").is_none())
     };
     ready()?;
-    update::install(release, |done, total| {
+    let package = update::prepare(release, |done, total| {
         if confirmed.is_some() { let _ = app.emit("update-progress", [done, total]); }
-    }, ready)?;
+    }).map_err(Failed)?;
+    // Do not reserve while downloading or hashing: work started then has priority.
+    let reservation = GATE.reserve().ok_or(Busy("操作进行中，请稍后更新"))?;
+    let tray = ready()?;
+    package.install(tray).map_err(Failed)?;
+    // No further activity may start in this process once the successor exists.
+    std::mem::forget(reservation);
     if snip::helper_active() { snip::helper_off(); }
     Ok(())
 }
@@ -919,22 +926,27 @@ fn note_check(app: &AppHandle) {
 
 #[cfg(windows)]
 fn auto_check(app: &AppHandle) {
-    use std::time::Duration;
     let app = app.clone();
     std::thread::spawn(move || {
         let _ = UPDATE_WORKER.set(std::thread::current());
         let mut wait = 8;
-        let mut retry = 0;
+        let mut retry = update::Backoff::default();
+        let mut resume = update::has_pending();
         loop {
-            std::thread::park_timeout(Duration::from_secs(wait));
+            update::sleep(wait, retry.waiting());
             let p = Prefs::load(&app);
             wait = 3600;
-            if !p.auto_update { continue; }
+            if !p.auto_update { retry.reset(); continue; }
             let last = check_stamp(&app).and_then(|f| std::fs::read_to_string(f).ok())
                 .and_then(|t| t.parse::<u64>().ok()).unwrap_or(p.last_check);
             let now = now_secs();
-            if now < last || now - last >= 86400 {
-                let Ok(r) = update::latest() else { continue };
+            if now < last || now - last >= 86400 || (resume && p.background_install) {
+                let Ok(r) = update::latest() else {
+                    wait = retry.next_delay();
+                    continue;
+                };
+                resume = false;
+                retry.reset();
                 if !Prefs::load(&app).auto_update { continue; }
                 note_check(&app);
                 if let Some(v) = remember_release(&app, &r) {
@@ -943,17 +955,18 @@ fn auto_check(app: &AppHandle) {
                     }
                 }
             }
-            if !p.background_install || now < retry { continue; }
+            if !p.background_install { retry.reset(); continue; }
             let Some(r) = UPDATE.lock().unwrap().clone() else { continue };
-            if !idle_for_update(&app) {
-                wait = 30;
+            if !GATE.idle() || !idle_windows(&app) {
+                retry.reset();
+                wait = 5;
                 continue;
             }
-            if install_release(&app, &r, None).is_ok() {
-                app.exit(0);
-                return;
+            match install_release(&app, &r, None) {
+                Ok(()) => { app.exit(0); return; }
+                Err(InstallError::Busy(_)) => { retry.reset(); wait = 5; }
+                Err(InstallError::Failed(_)) => wait = retry.next_delay(),
             }
-            retry = now_secs() + 3600;
         }
     });
 }
@@ -1114,7 +1127,10 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
     // Click rings are windows of their own, which a window recording does not see.
     let bar = record::BarOptions { follow: window, clicks: p.rec_cursor == 1 && window.is_none() };
     let dir = record_dir(app, &p);
+    // Acquire before returning to the overlay, including the 120 ms start delay.
+    let Some(activity) = GATE.start() else { return };
     std::thread::spawn(move || {
+        let _guard = activity;
         // The overlay is gone from the screen before the first frame.
         std::thread::sleep(std::time::Duration::from_millis(120));
         let Some(dir) = dir else { return };
