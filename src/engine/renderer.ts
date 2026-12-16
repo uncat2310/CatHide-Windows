@@ -14,6 +14,7 @@ export class GlassRenderer {
   readonly gl: WebGL2RenderingContext;
   readonly maxTextureSize: number;
   detail?: (frame: Frame, viewport: number) => { tex: WebGLTexture; start: number; span: number } | null;
+  visibleStrip: { tex: WebGLTexture; start: number; span: number } | null = null;
   private scene: Program;
   private dpr = 1;
   private dummy: WebGLTexture;
@@ -67,6 +68,7 @@ export class GlassRenderer {
     const dark = f.theme.dark ? 1 : 0;
 
     const detail = this.detail?.(f, this.canvas.clientHeight);
+    this.visibleStrip = detail ?? null;
     const u = this.use(this.scene);
     gl.uniform2f(u.uRes, W, H);
     this.bind(0, detail?.tex ?? f.image?.tex ?? this.dummy, u.uImg);

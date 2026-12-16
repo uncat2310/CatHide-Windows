@@ -42,7 +42,7 @@ test("direct and indirect assignments cannot steal a fixed editor key", () => {
   for (const key of ["B", "R", "E"]) assert.equal(changed(defaults, mask, key), null);
   assert.equal(changed(defaults, 4, "A"), null);
   assert.equal(changed(defaults, 5, "A"), null);
-  assert.equal(String.fromCharCode(...defaults), "OTPLREA");
+  assert.equal(String.fromCharCode(...defaults), "OTPLREAC");
 });
 
 test("upgrade prefers the overlay key and only imports a compatible unused editor override", () => {
@@ -53,4 +53,14 @@ test("upgrade prefers the overlay key and only imports a compatible unused edito
   for (const old of [undefined, {}, { key: "o" }, { key: "b" }, { key: "m", ctrl: true }, { key: "f2" }]) {
     assert.equal(migrateMaskKey(defaults, old), defaults);
   }
+});
+
+test("palette shares C, supports remapping and keeps Ctrl+C separate", () => {
+  const sc = editorShortcuts(defaults);
+  const copy = { ...new KeyboardEventStub("C"), ctrlKey: true };
+  assert.equal(matches(copy, sc.combo("palette")), false);
+  assert.equal(matches(copy, sc.combo("copyResult")), true);
+  assert.equal(matches(new KeyboardEventStub("C"), sc.combo("palette")), true);
+  assert.equal(editorShortcuts(changed(defaults, 7, "K")).label("palette"), "K");
+  assert.equal(changed(defaults, 7, "R"), null);
 });

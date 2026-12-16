@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use crate::elevate::{WM_HELPER_HOTKEY, WM_HELPER_QUIT, WM_HELPER_READY, WM_HELPER_REG, WM_HELPER_SET};
 
+mod colors;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -789,6 +790,7 @@ unsafe fn draw_arrow(g: &Gfx, a: P, b: P, argb: u32, scale: f32) {
 enum Item {
     Tool(Tool),
     Mask,
+    Palette,
     Undo,
     Save,
     Edit,
@@ -802,8 +804,8 @@ enum Item {
 }
 
 /// The overlay's own keys, one letter or digit each (设置 → 截图与划词): 识别文字, 翻译, 贴图,
-/// 长截图, 录屏, 精修, 自动打码 — virtual-key codes, which for A–Z and 0–9 are the upper-case characters.
-pub const KEY_DEFAULTS: [u16; 7] = [b'O' as u16, b'T' as u16, b'P' as u16, b'L' as u16, b'R' as u16, b'E' as u16, b'A' as u16];
+/// 长截图, 录屏, 精修, 自动打码, 取色 — virtual-key codes, which for A–Z and 0–9 are the upper-case characters.
+pub const KEY_DEFAULTS: [u16; 8] = [b'O' as u16, b'T' as u16, b'P' as u16, b'L' as u16, b'R' as u16, b'E' as u16, b'A' as u16, b'C' as u16];
 const K_OCR: usize = 0;
 const K_TRANSLATE: usize = 1;
 const K_PIN: usize = 2;
@@ -811,19 +813,21 @@ const K_LONG: usize = 3;
 const K_RECORD: usize = 4;
 const K_EDIT: usize = 5;
 const K_MASK: usize = 6;
-static OVERLAY_KEYS: std::sync::Mutex<[u16; 7]> = std::sync::Mutex::new(KEY_DEFAULTS);
+const K_COLOR: usize = 7;
+static OVERLAY_KEYS: std::sync::Mutex<[u16; 8]> = std::sync::Mutex::new(KEY_DEFAULTS);
 
-pub fn set_keys(keys: [u16; 7]) {
+pub fn set_keys(keys: [u16; 8]) {
     *OVERLAY_KEYS.lock().unwrap() = keys;
 }
 
-fn keys() -> [u16; 7] {
+fn keys() -> [u16; 8] {
     *OVERLAY_KEYS.lock().unwrap()
 }
 
 /// Which of the overlay's own keys a toolbar button has.
 fn key_of(item: Item) -> Option<usize> {
     match item {
+        Item::Palette => Some(K_COLOR),
         Item::Mask => Some(K_MASK),
         Item::Ocr => Some(K_OCR),
         Item::Translate => Some(K_TRANSLATE),
@@ -845,9 +849,9 @@ fn tip_text(item: Item, tip: &str) -> String {
     tip.replacen(&format!("({})", KEY_DEFAULTS[k] as u8 as char), &format!("({now})"), 1)
 }
 
-/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 自动打码 识别文字 翻译 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
+/// 画笔 箭头 模糊 橡皮擦 | 撤销 | 自动打码 识别文字 翻译 取色 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
 /// Icons are Segoe Fluent Icons / MDL2 code points.
-const SLOTS: [Option<(Item, u16, &str)>; 18] = [
+const SLOTS: [Option<(Item, u16, &str)>; 19] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔")),
     Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 · 拖动或两次点击，右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊")),
@@ -858,6 +862,7 @@ const SLOTS: [Option<(Item, u16, &str)>; 18] = [
     Some((Item::Mask, 0xE72E, "自动打码 (A) · Enter 复制")),
     Some((Item::Ocr, 0xE8C1, "识别文字和表格 (O)")),
     Some((Item::Translate, 0xF2B7, "原位翻译 (T)")),
+    Some((Item::Palette, 0xE790, "提取选区主色 (C)")),
     Some((Item::Pin, 0xE718, "贴图 (P)")),
     Some((Item::Long, 0xEC8F, "长截图 (L)")),
     Some((Item::Record, 0xE714, "录屏 (R)")),
@@ -1195,6 +1200,7 @@ struct Overlay {
     sel: Option<RECT>,
     drag: Drag,
     mouse: POINT,
+    picker: colors::Picker,
 
     tool: Option<Tool>,
     marks: Vec<Mark>,
@@ -1339,6 +1345,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             sel: None,
             drag: Drag::None,
             mouse,
+            picker: colors::Picker::default(),
             tool: None,
             marks: Vec::new(),
             privacy: Privacy::Off,
@@ -1681,7 +1688,7 @@ impl Overlay {
         self.toolbar.clear();
         self.toolbar_rect = None;
         let Some(sel) = self.sel else { return };
-        if self.dragging_anything() {
+        if self.dragging_anything() || !self.picker.rows.is_empty() {
             return;
         }
         let (button, pad, gap, sep) = (self.px(30.0), self.px(5.0), self.px(2.0), self.px(11.0));
@@ -1902,6 +1909,7 @@ impl Overlay {
             SelectObject(dc, old);
         }
         self.paint_inplace_status(dc);
+        if !self.picker.rows.is_empty() { self.draw_colors(dc); }
         let _ = BitBlt(target, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
     }
 
@@ -1917,7 +1925,7 @@ impl Overlay {
             Item::Undo => self.can_undo(),
             Item::Mask => !matches!(self.privacy, Privacy::Reading(_)),
             Item::Record if crate::record::active() => true,
-            Item::Record | Item::Long | Item::Translate => !self.privacy.active(),
+            Item::Palette | Item::Record | Item::Long | Item::Translate => !self.privacy.active(),
             _ => !self.privacy.locked(),
         }
     }
@@ -1956,6 +1964,7 @@ impl Overlay {
             Item::Edit => self.perform(Action::Edit),
             Item::Cancel => self.finish(None),
             Item::Copy => self.perform(Action::Copy),
+            Item::Palette => self.pick_color(),
             Item::Mask => self.start_mask(),
             Item::Ocr => self.perform(Action::Text),
             Item::Translate => self.start_inplace(),
@@ -2277,6 +2286,7 @@ impl Overlay {
 
     fn mouse_down(&mut self, p: POINT, double: bool) {
         let p = clamp_point(p, &self.bounds());
+        if !self.picker.rows.is_empty() { return; }
         // The language picker: pressed, its bead becomes a lens that follows the pointer; the
         // language changes on release (mouse_up).
         if self.inplace.is_some() && self.inplace_track.is_some_and(|t| contains(&t, p)) {
@@ -2343,7 +2353,15 @@ impl Overlay {
 
     fn mouse_move(&mut self, raw: POINT) {
         let p = clamp_point(raw, &self.bounds());
+        let moved = self.mouse != p;
         self.mouse = p;
+        if !self.picker.rows.is_empty() {
+            // Redundant mouse events must not undo an arrow-key selection.
+            if moved {
+                if let Some(i @ 3..) = self.color_hit(p) { self.picker.current = i - 3; }
+            }
+            return;
+        }
         match self.drag {
             Drag::None => {
                 if self.sel.is_none() {
@@ -2408,6 +2426,7 @@ impl Overlay {
     }
 
     fn mouse_up(&mut self, p: POINT) {
+        if !self.picker.rows.is_empty() { self.color_click(p); return; }
         let p = clamp_point(p, &self.bounds());
         if std::mem::take(&mut self.seg_drag) {
             let picked = self.inplace_chips.iter().min_by_key(|(r, _)| ((r.left + r.right) / 2 - p.x).abs()).map(|c| c.1);
@@ -2467,6 +2486,7 @@ impl Overlay {
     /// Right click confirms an arrow placed by clicks; otherwise it drops the tool, then the
     /// selection, or leaves when there is none.
     fn right_click(&mut self) {
+        if !self.picker.rows.is_empty() { self.picker = colors::Picker::default(); return; }
         if self.pending_arrow.is_some() {
             self.commit_pending_arrow();
         } else if self.arrow_start.is_some() {
@@ -2484,6 +2504,7 @@ impl Overlay {
     }
 
     fn cursor(&self) -> PCWSTR {
+        if !self.picker.rows.is_empty() { return IDC_ARROW; }
         let p = self.mouse;
         if self.slot_at(p).is_some() {
             return IDC_ARROW;
@@ -2511,6 +2532,12 @@ impl Overlay {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let key = VIRTUAL_KEY(vk);
+        if !self.picker.rows.is_empty() {
+            if ctrl && vk == b'C' as u16 { self.color_key(VK_RETURN); }
+            else if !ctrl { self.color_key(key); }
+            return;
+        }
+        if !ctrl && !shift && vk == keys()[K_COLOR] && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 { self.pick_color(); return; }
         match key {
             VK_ESCAPE => return self.finish(None),
             VK_OEM_5 => {
@@ -2597,7 +2624,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            with(|o| o.paint(dc));
+            with(|o| {
+                let r = ps.rcPaint;
+                if r == o.bounds() || o.color_lens().is_none() {
+                    o.paint(dc);
+                } else {
+                    let _ = BitBlt(dc, r.left, r.top, r.right-r.left, r.bottom-r.top, Some(o.back.dc), r.left, r.top, SRCCOPY);
+                }
+                if let Some(lens) = o.color_lens() { o.draw_lens(dc, lens); }
+            });
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
@@ -2612,10 +2647,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let Some((before, after, changed)) = with(|o| {
                 let (button, hover) = (o.hovered, o.hover);
+                let (old_lens, old_row) = (o.color_lens(), o.picker.current);
                 o.mouse_move(point(lp));
+                if let (Some(old),Some(new)) = (old_lens,o.color_lens()) {
+                    if hover == o.hover {
+                        let _ = InvalidateRect(Some(hwnd),Some(&old),false);
+                        let _ = InvalidateRect(Some(hwnd),Some(&new),false);
+                    }
+                }
                 // The pointer itself is drawn by Windows. While hovering a static selection,
                 // rebuilding and copying the entire virtual desktop changes no pixels.
-                let changed = hover != o.hover || button != o.hovered || o.dragging_anything()
+                let changed = old_row != o.picker.current || hover != o.hover || button != o.hovered || o.dragging_anything()
                     || o.arrow_start.is_some() || o.seg_drag;
                 (button, o.hovered, changed)
             }) else { return LRESULT(0) };

@@ -11,7 +11,7 @@ export const TOOL_TITLE: Record<Tool, string> = { mosaic: "涂抹", rectangle: "
 export const isInkTool = (t: Tool) => t === "pen" || t === "arrow";
 
 /** A few everyday ink colours for the pen and arrow (InkColor in MosaicModels.swift). */
-export type InkColor = "red" | "yellow" | "green" | "blue" | "black" | "white";
+export type InkColor = "red" | "yellow" | "green" | "blue" | "black" | "white" | `#${string}`;
 export const INK_COLORS: { id: InkColor; title: string; rgb: [number, number, number] }[] = [
   { id: "red", title: "红", rgb: [1.0, 0.23, 0.19] },
   { id: "yellow", title: "黄", rgb: [1.0, 0.8, 0.0] },
@@ -20,7 +20,13 @@ export const INK_COLORS: { id: InkColor; title: string; rgb: [number, number, nu
   { id: "black", title: "黑", rgb: [0.11, 0.11, 0.12] },
   { id: "white", title: "白", rgb: [1.0, 1.0, 1.0] },
 ];
-export const inkRgb = (c: InkColor | undefined) => (INK_COLORS.find((x) => x.id === c) ?? INK_COLORS[0]).rgb;
+export function inkRgb(c: InkColor | undefined): [number, number, number] {
+  if (c?.startsWith("#") && /^#[0-9a-f]{6}$/i.test(c)) {
+    const n = parseInt(c.slice(1), 16);
+    return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  }
+  return (INK_COLORS.find(x => x.id === c) ?? INK_COLORS[0]).rgb;
+}
 
 /** 细 / 中 / 粗, scaled to the picture so lines look the same on a screenshot and a photo. */
 export type InkWidth = "thin" | "medium" | "thick";

@@ -32,6 +32,7 @@ import type { Stroke } from "./lib/strokes";
 import { decodeCapture, originalCapture } from "./lib/capture";
 import { formatBytes, formatExt, type CompressResult } from "./lib/compress";
 import { SmartCompressDialog } from "./components/SmartCompressDialog";
+import { Palette } from "./components/Palette";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
 import { codeOfTarget, translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
@@ -115,11 +116,13 @@ export default function App() {
 
   const [images, setImages] = useState<ImageItem[]>([]);
   const [current, setCurrent] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
   const [tool, setTool] = useState<Tool>("mosaic");
   const [effect, setEffect] = useState<Effect>("blur");
   const [granularity, setGranularity] = useState<Granularity>("medium");
   const [brushSize, setBrushSize] = useState(DEFAULT_BRUSH);
-  const [inkColor, setInkColor] = useStoredState<InkColor>("catHide.inkColor", "red", (v) => INK_COLORS.some((c) => c.id === v));
+  const [inkColor, setInkColor] = useStoredState<InkColor>("catHide.inkColor", "red", (v) => INK_COLORS.some((c) => c.id === v) || (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v)));
   const [inkWidth, setInkWidth] = useStoredState<InkWidth>("catHide.inkWidth", "medium", (v) => v === "thin" || v === "medium" || v === "thick");
   const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
   const [comparing, setComparing] = useState(false);
@@ -738,6 +741,16 @@ export default function App() {
   }, [item, inPlace, closeInPlace, translateInPlace]);
   // Another image or page: the panel was about the previous one.
   useEffect(() => closeTranslate(), [item?.id, closeTranslate]);
+  const togglePalette = useCallback(() => {
+    if (!item?.tex || cropping || suggest || busy) return;
+    closeTranslate();
+    if (itemInPlace) closeInPlace(item.id);
+    setPaletteOpen(open => !open);
+  }, [item, cropping, suggest, busy, closeTranslate, itemInPlace, closeInPlace]);
+  useEffect(closePalette, [item?.id, closePalette]);
+  useEffect(() => {
+    if (cropping || translateView || itemInPlace || suggest || busy || settingsOpen || compressOpen || locked) closePalette();
+  }, [cropping, translateView, itemInPlace, suggest, busy, settingsOpen, compressOpen, locked, closePalette]);
   const copyTranslation = useCallback(
     (text: string) =>
       void navigator.clipboard.writeText(text).then(
@@ -1158,7 +1171,7 @@ export default function App() {
           toolRectangle: () => setTool("rectangle"),
           toolEraser: () => setTool("eraser"),
           autoDetect: () => void autoDetect(),
-          ...(inTauri && { ocrText: () => togglePanel(true), translate: toggleInPlace }),
+          ...(inTauri && { ocrText: () => togglePanel(true), translate: toggleInPlace, palette: () => { if (!e.repeat) togglePalette(); } }),
           exportCurrent: () => void exportCurrent(),
           undo,
           redo,
@@ -1200,7 +1213,7 @@ export default function App() {
       window.removeEventListener("blur", letGo);
       letGo();
     };
-  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? {
@@ -1249,6 +1262,8 @@ export default function App() {
               canDetect={canDetect && !busy && !!item?.tex}
               detectActive={!!suggest}
               onDetect={suggest ? cancelSuggest : () => void autoDetect()}
+              onPalette={inTauri ? togglePalette : undefined}
+              paletteActive={paletteOpen}
               onOcr={inTauri ? () => togglePanel(true) : undefined}
               ocrActive={!!translateView?.ocr}
               onTranslate={inTauri ? toggleInPlace : undefined}
@@ -1277,7 +1292,7 @@ export default function App() {
               comparing={comparing}
               rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
               crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
-              disabled={!!cropping || !!suggest || !item?.tex}
+              disabled={paletteOpen || !!cropping || !!suggest || !item?.tex}
               onCommit={commitStrokes}
               compositorRef={compositor}
             />
@@ -1430,6 +1445,15 @@ export default function App() {
                 onCopy={(r) => void copyCompressed(r)}
                 onSave={(r) => void saveCompressed(r)}
               />
+            )}
+            {paletteOpen && engine && item?.tex && !cropping && (
+              <Palette engine={engine} item={item} compositor={compositor} onClose={closePalette}
+                onApply={color => {
+                  setInkColor(color);
+                  if (tool !== "arrow") setTool("pen");
+                  closePalette();
+                  say(tool === "arrow" ? "已用于箭头" : "已用于画笔");
+                }} />
             )}
             {hasImage && translateView && !cropping && <TranslatePanel view={translateView} onCopy={copyTranslation} onClose={closeTranslate} />}
             {hasImage && item && itemInPlace && !translateView && !cropping && (
