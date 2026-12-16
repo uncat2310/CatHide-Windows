@@ -668,7 +668,7 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
             // Spaces are characters of their own here: note them for the next character (text
             // for 识别文字 / 翻译 keeps them), but give them no box.
             let mut space = false;
-            for (j, &(t, class, _)) in picked.iter().enumerate() {
+            for (j, &(t, class, prob)) in picked.iter().enumerate() {
                 let text = chars.get(class).cloned().unwrap_or_default();
                 if text.trim().is_empty() {
                     space = true;
@@ -690,7 +690,7 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
                     r = r.max(p.0);
                     b = b.max(p.1);
                 }
-                words.push(Word { text, rect: Rect { x: l, y: t0, w: r - l, h: b - t0 }, space_before });
+                words.push(Word { text, rect: Rect { x: l, y: t0, w: r - l, h: b - t0 }, space_before, confidence: Some((prob * 100.0).round() as u8) });
             }
             if !words.is_empty() {
                 lines[i] = Some((Line { words }, score));

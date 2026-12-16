@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { inTauri } from "./platform";
 
+export interface CellReview {
+  row: number;
+  col: number;
+  original: string;
+  uncertain: boolean;
+}
+
 /** One translation: the recognised text and its translation. */
 export interface Translated {
   table?: string[][];
+  review?: CellReview[];
   original: string;
   text: string;
   /** "英语" / "简体中文". */

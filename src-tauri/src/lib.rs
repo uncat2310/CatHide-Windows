@@ -2125,6 +2125,8 @@ struct PopupShow {
     provider: String,
     codes: Vec<String>,
     table: Option<Vec<Vec<String>>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    review: Vec<table::Review>,
 }
 
 /// The popup's content (it may still be loading when it is asked to show).
@@ -2153,7 +2155,7 @@ fn ocr_popup(app: &AppHandle, shot: snip::Shot) {
         });
         if POPUP_SHOWN.load(std::sync::atomic::Ordering::Relaxed) != shown { return; }
         let show = match text {
-            Ok(r) => PopupShow { mode: "ocr", text: r.text, provider: r.provider, table: r.table, codes, busy: false },
+            Ok(r) => PopupShow { mode: "ocr", text: r.text, provider: r.provider, table: r.table, review: r.review, codes, busy: false },
             Err(e) => PopupShow { mode: "ocr", provider: e, codes, ..Default::default() },
         };
         show_popup(&app, show, false);

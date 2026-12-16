@@ -1,6 +1,8 @@
 //! Local table layout for the two OCR panels. Never used by translation or privacy detection.
 mod geometry;
+mod glyph;
 use crate::detect::{Line, Rect};
+pub use glyph::Review;
 use std::path::Path;
 
 pub type Cells = Vec<Vec<String>>;
@@ -144,7 +146,7 @@ fn header_edges(p: &Picture, ys: &mut Vec<usize>) {
     }
 }
 
-fn ruled(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Option<Cells> {
+fn ruled(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Option<(Cells, Vec<Review>)> {
     if w < 28 || h < 24 {
         return None;
     }
@@ -185,7 +187,13 @@ fn ruled(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Option<Cells> {
     grid(&rectified, &flat.xs, &flat.ys, dir, 4)
 }
 
-fn grid(p: &Picture, xs: &[usize], ys: &[usize], dir: &Path, inset: usize) -> Option<Cells> {
+fn grid(
+    p: &Picture,
+    xs: &[usize],
+    ys: &[usize],
+    dir: &Path,
+    inset: usize,
+) -> Option<(Cells, Vec<Review>)> {
     if (xs.len() - 1) * (ys.len() - 1) > MAX_CELLS {
         return None;
     }
@@ -323,6 +331,7 @@ fn grid(p: &Picture, xs: &[usize], ys: &[usize], dir: &Path, inset: usize) -> Op
         return None;
     }
     let mut cells = vec![vec![String::new(); xs.len() - 1]; ys.len() - 1];
+    let mut scores = vec![Vec::new(); cells.len() * (xs.len() - 1)];
     let mut boxes = regions.iter().zip(dest);
     for line in lines {
         let r = line.words.first()?.rect;
@@ -337,20 +346,27 @@ fn grid(p: &Picture, xs: &[usize], ys: &[usize], dir: &Path, inset: usize) -> Op
             if word.space_before == Some(true) && !cell.is_empty() {
                 cell.push(' ');
             }
+            if let Some(conf) = word.confidence {
+                scores[j * (xs.len() - 1) + i].push(conf);
+            }
             cell.push_str(&word.text);
         }
     }
+    let mut review = glyph::review(p, xs, ys, &mut cells, Some(&scores));
     if inset == 0 {
         // Gutters between a coloured header and the page can look like columns.
         let first = (0..cells[0].len()).find(|&c| cells.iter().any(|row| !row[c].is_empty()))?;
         let last =
             (first..cells[0].len()).rfind(|&c| cells.iter().any(|row| !row[c].is_empty()))?;
+        for item in &mut review {
+            item.col -= first;
+        }
         for row in &mut cells {
             row.truncate(last + 1);
             row.drain(..first);
         }
     }
-    plausible(&cells).then_some(cells)
+    plausible(&cells).then_some((cells, review))
 }
 
 fn plausible(cells: &Cells) -> bool {
@@ -474,7 +490,7 @@ fn aligned(lines: &[Line]) -> Option<Cells> {
     plausible(&cells).then_some(cells)
 }
 
-fn plain(cells: &Cells) -> String {
+pub fn plain(cells: &Cells) -> String {
     cells
         .iter()
         .map(|row| row.join("\t"))
@@ -482,10 +498,15 @@ fn plain(cells: &Cells) -> String {
         .join("\n")
 }
 
-pub fn read(bgra: &[u8], w: u32, h: u32, dir: Option<&Path>) -> (String, Option<Cells>) {
-    if let Some(cells) = dir.and_then(|d| ruled(bgra, w, h, d)) {
+pub fn read(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    dir: Option<&Path>,
+) -> (String, Option<Cells>, Vec<Review>) {
+    if let Some((cells, review)) = dir.and_then(|d| ruled(bgra, w, h, d)) {
         let text = plain(&cells);
-        return (text, Some(cells));
+        return (text, Some(cells), review);
     }
     let lines = crate::detect::read_lines(bgra, w, h, dir);
     let table = aligned(&lines);
@@ -495,7 +516,31 @@ pub fn read(bgra: &[u8], w: u32, h: u32, dir: Option<&Path>) -> (String, Option<
         }
         _ => crate::translate::text_of(&lines),
     };
-    (text, table)
+    (text, table, Vec::new())
+}
+
+/// Vision providers return strings without boxes. Require grid lines in the
+/// original pixels to independently confirm the row and column count.
+pub fn review_vision(bgra: &[u8], w: u32, h: u32, cells: &mut Cells) -> Vec<Review> {
+    if w < 28
+        || h < 24
+        || w as u64 * h as u64 > 16_000_000
+        || !cells.iter().flatten().any(|v| glyph::code(v))
+    {
+        return Vec::new();
+    }
+    let p = Picture {
+        pixels: bgra,
+        w: w as usize,
+        h: h as usize,
+    };
+    let xs = rules(p.w, p.h, |x, y| p.tone(x, y));
+    if xs.len() != cells[0].len() + 1 {
+        return Vec::new();
+    }
+    let mut ys = rules(p.h, p.w, |y, x| p.tone(x, y));
+    header_edges(&p, &mut ys);
+    glyph::review(&p, &xs, &ys, cells, None)
 }
 
 /// A plain transcript stays editable text. Only a complete rectangular matrix
@@ -694,6 +739,7 @@ mod tests {
                     h: 15.,
                 },
                 space_before: None,
+                confidence: None,
             }],
         }
     }
@@ -715,6 +761,53 @@ mod tests {
         ] {
             assert!(parse_vision(s.into()).is_err());
         }
+    }
+
+    #[test]
+    fn a_stem_needs_two_reference_shapes_in_the_same_column() {
+        let mut img = image::open("../tests/ocr-table/identifiers.png")
+            .unwrap()
+            .into_rgba8();
+        crate::swap_rb(&mut img);
+        let mut cases: std::collections::BTreeMap<String, Option<Cells>> =
+            serde_json::from_str(include_str!("../../tests/ocr-table/expected.json")).unwrap();
+        let truth = cases.remove("identifiers.png").unwrap().unwrap();
+        let review = |cells: &mut Cells| review_vision(&img, img.width(), img.height(), cells);
+        let mut cells = truth.clone();
+        assert!(review(&mut cells).is_empty());
+        assert_eq!(cells, truth);
+        cells[2][2] = "S5-110".into();
+        let changes = review(&mut cells);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(cells, truth);
+        assert!(plain(&cells).contains("S5-1I0"));
+        cells[2][2] = "S5-110".into();
+        cells[5][2].clear();
+        review(&mut cells);
+        assert_eq!(cells[2][2], "S5-110");
+        cells.pop();
+        assert!(review(&mut cells).is_empty());
+    }
+
+    #[test]
+    fn leave_ordinary_values_alone() {
+        for s in [
+            "00110",
+            "001234567890123456",
+            "100.00",
+            "2026-01-10",
+            "-1.0",
+            "0.1%",
+            "Plain1",
+            "IPhone",
+            "=A1",
+            "A 1",
+            "中国1",
+            "I1",
+        ] {
+            assert!(!glyph::code(s), "{s}");
+        }
+        assert!(glyph::code("S5-110"));
     }
 
     #[test]
@@ -795,7 +888,7 @@ mod tests {
             let mut img = image::open(fixtures.join(&name)).unwrap().into_rgba8();
             crate::swap_rb(&mut img);
             let before = std::time::Instant::now();
-            let (text, cells) = read(&img, img.width(), img.height(), Some(dir));
+            let (text, cells, _) = read(&img, img.width(), img.height(), Some(dir));
             println!("{name} {:?}", before.elapsed());
             assert!(!text.is_empty());
             assert_eq!(cells, expected, "{name}");

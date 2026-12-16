@@ -1,3 +1,4 @@
+import type { CellReview } from "../lib/translate";
 import { TableResult } from "./TableResult";
 import { Copy, Languages, Pin, PinOff, TextSelect, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -33,6 +34,7 @@ interface Show {
   /** What QR codes in the picture say. */
   codes: string[];
   table?: string[][] | null;
+  review?: CellReview[];
 }
 
 export function Popup() {
@@ -168,7 +170,7 @@ export function Popup() {
           <X size={14} strokeWidth={2} />
         </button>
       </header>
-      <TableResult table={ocr?.table}>
+      <TableResult table={ocr?.table} review={ocr?.review}>
         <textarea
           className="popup-original soft-scroll"
           aria-label={ocr ? "识别出的文字" : "翻译原文"}

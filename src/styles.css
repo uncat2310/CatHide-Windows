@@ -18,6 +18,8 @@
   --accent: #007aff;
   --accent-06: rgba(0, 122, 255, 0.06);
   --danger: #ff3b30;
+  --review-mark: #a96800;
+  --review-fill: #ffefba;
   --track: rgba(0, 0, 0, 0.075);
   --track-line: rgba(0, 0, 0, 0.11);
   --tip-bg: rgba(32, 32, 36, 0.82);
@@ -67,6 +69,8 @@
     --accent: #0a84ff;
     --accent-06: rgba(10, 132, 255, 0.08);
     --danger: #ff453a;
+    --review-mark: #ffd476;
+    --review-fill: #524122;
     --track: rgba(255, 255, 255, 0.09);
     --track-line: rgba(255, 255, 255, 0.14);
     --tip-bg: rgba(245, 245, 247, 0.9);
@@ -103,6 +107,8 @@
   --accent: #0a84ff;
   --accent-06: rgba(10, 132, 255, 0.08);
   --danger: #ff453a;
+  --review-mark: #ffd476;
+  --review-fill: #524122;
   --track: rgba(255, 255, 255, 0.09);
   --track-line: rgba(255, 255, 255, 0.14);
   --tip-bg: rgba(245, 245, 247, 0.9);
@@ -994,6 +1000,10 @@ html.long-page #root { height: 100%; }
 .ocr-grid tr:hover { background: var(--fg-08); }
 .ocr-grid tr:focus-within { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .ocr-view button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ocr-grid input[data-review] {
+  background-color: var(--review-fill);
+  background-image: linear-gradient(225deg, var(--review-mark) 5px, transparent 5px);
+}
 .ocr-grid input:focus { text-overflow: clip; outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface); }
 .ocr-actions span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .translate-panel:has(.ocr-grid:not([hidden])) { width: min(600px, calc(100% - 36px)); }
