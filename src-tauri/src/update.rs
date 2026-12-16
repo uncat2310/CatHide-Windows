@@ -38,7 +38,10 @@ pub fn current() -> String {
 
 /// True when `a` is a later version than `b` ("2.10.0" > "2.9.1").
 pub fn newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| v.trim_start_matches('v').split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    // The update feed only serves stable releases. A stable build supersedes its local beta.
+    let parts = |v: &str| v.trim_start_matches('v').split(['-', '+']).next().unwrap_or_default()
+        .split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let stable_over_beta = !a.contains('-') && b.contains('-');
     let (a, b) = (parts(a), parts(b));
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
@@ -46,7 +49,7 @@ pub fn newer(a: &str, b: &str) -> bool {
             return x > y;
         }
     }
-    false
+    stable_over_beta
 }
 
 fn net(e: windows::core::Error) -> String {
@@ -269,6 +272,8 @@ mod tests {
         assert!(verify(100, 100, &"b".repeat(64), &hash).is_err());
         assert!(verify(0, 0, "", "").is_err());
         assert!(newer("3.4.10", "3.4.9"));
+        assert!(newer("3.4.12", "3.4.12-beta.1"));
+        assert!(!newer("3.4.11", "3.4.12-beta.1"));
         assert!(!newer("3.4.9", "3.4.10"));
     }
 

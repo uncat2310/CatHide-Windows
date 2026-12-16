@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, TextSelect, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Palette, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, TextSelect, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { Action } from "../lib/shortcuts";
@@ -50,6 +50,8 @@ interface Props {
   detectActive: boolean;
   onDetect: () => void;
   /** 识别文字 / 翻译 the current image / page (Windows app); undefined hides the buttons. */
+  onPalette?: () => void;
+  paletteActive: boolean;
   onOcr?: () => void;
   ocrActive: boolean;
   onTranslate?: () => void;
@@ -194,6 +196,7 @@ function EditTools(p: Props) {
   if (p.onOcr) tools.push({ label: `识别图中文字 (${p.sc("ocrText")})`, icon: <TextSelect {...ICON} />, onSelect: p.onOcr, pressed: p.ocrActive, disabled: busy(p.ocrActive) });
   if (p.onTranslate)
     tools.push({ label: `翻译图中文字 (${p.sc("translate")})`, icon: <Languages {...ICON} />, onSelect: p.onTranslate, pressed: p.translateActive, disabled: busy(p.translateActive) });
+  if (p.onPalette) tools.push({ label: `取色与主色提取 (${p.sc("palette")})`, icon: <Palette {...ICON} />, onSelect: p.onPalette, pressed: p.paletteActive, disabled: busy(p.paletteActive) });
   tools.push({ label: COMPARE, icon: <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />, pressed: p.comparing });
   const held = (e: React.PointerEvent) => (e.target as Element).closest<HTMLElement>(`.lg-toolbar-item[aria-label="${CSS.escape(COMPARE)}"]`);
   return (

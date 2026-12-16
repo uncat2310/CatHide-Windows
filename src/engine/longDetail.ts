@@ -82,6 +82,7 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
   return () => {
     closed = true;
     renderer.detail = undefined;
+    renderer.visibleStrip = null;
     bitmap?.close();
     if (strip) renderer.deleteTexture(strip);
     painter?.dispose();

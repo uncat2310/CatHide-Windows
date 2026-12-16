@@ -156,7 +156,7 @@ export function TranslateSettings() {
             </div>
             <label>
               <span>接口地址</span>
-              <input type="text" spellCheck={false} value={draft.baseUrl} onChange={(e) => edit({ baseUrl: e.target.value })} placeholder="https://api.deepseek.com" />
+              <input type="text" spellCheck={false} value={draft.baseUrl} onChange={(e) => edit({ baseUrl: e.target.value })} placeholder="https://api.example.com/v1" />
             </label>
             <div className="tr-row">
               <span>API Key</span>
@@ -197,11 +197,11 @@ export function TranslateSettings() {
             <label className="tr-switch">
               <span>
                 AI 识图
-                <Help>开启后图片会发给所选服务。自动打码始终在本机完成。</Help>
+                <Help>使用所选服务识别文字和表格。自动打码始终在本机完成。</Help>
               </span>
               <input type="checkbox" role="switch" checked={!!saved.aiOcr} onChange={(e) => void t.setAiOcr(e.target.checked)} />
             </label>
-            {saved.aiOcr && <small className="warn">图片将发送至 {saved.baseUrl || "已保存的接口"}</small>}
+            {saved.aiOcr && <small className="warn">图片会发送给所选 AI 服务</small>}
           </div>
         )}
         <div className="tr-actions">

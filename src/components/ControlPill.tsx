@@ -100,6 +100,7 @@ export function ControlPill(p: Props) {
         </div>
         <div className={ink ? "swap-pane on" : "swap-pane"} aria-hidden={!ink} inert={!ink} role="group" aria-label="标注样式">
           <div className="swatches" data-tip="颜色">
+            {p.inkColor.startsWith("#") && <span className="swatch on" style={{ "--c": p.inkColor } as React.CSSProperties} data-tip={p.inkColor} aria-label={p.inkColor} />}
             {INK_COLORS.map((c) => (
               <button
                 key={c.id}

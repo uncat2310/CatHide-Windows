@@ -50,7 +50,7 @@ const pages = [
 type Page = typeof pages[number]["id"];
 
 const keyGroups = [
-  { label: "截图与精修共用", indices: [0, 1, 6] },
+  { label: "截图与精修共用", indices: [0, 1, 6, 7] },
   { label: "仅截图", indices: [2, 3, 4, 5] },
 ];
 

@@ -5,6 +5,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub mod detect;
 mod erase;
+mod palette;
 #[cfg(windows)]
 mod paddle;
 mod pdf;
@@ -1651,7 +1652,7 @@ struct Prefs {
     rec_countdown: u32,
     /// The mouse in recordings: 0 pointer, 1 pointer and clicks, 2 none.
     rec_cursor: u8,
-    /// Shared with the editor for OCR, translation and automatic masking. Empty = OTPLREA.
+    /// Shared with the editor for OCR, translation, colors and automatic masking. Empty = OTPLREAC.
     snip_keys: Vec<u16>,
 }
 
@@ -1695,15 +1696,15 @@ impl Prefs {
 
     /// The overlay's keys: the saved ones when they make sense, else the defaults.
     #[cfg(windows)]
-    fn snip_keys(&self) -> [u16; 7] {
+    fn snip_keys(&self) -> [u16; 8] {
         let mut k = snip::KEY_DEFAULTS;
         let n = self.snip_keys.len();
-        if matches!(n, 6 | 7) && unique_letters(&self.snip_keys) {
+        if matches!(n, 6..=8) && unique_letters(&self.snip_keys) {
             k[..n].copy_from_slice(&self.snip_keys);
             // An old overlay-only mask key may collide with a fixed editor tool. Repair
-            // just the conflicting slot; a six-key upgrade must also keep an occupied A.
+            // just the conflicting slot. Older lists may already use A or C.
             for i in SHARED_KEYS {
-                if editor_tool(k[i]) || (i == 6 && n == 6 && k[..6].contains(&k[6])) {
+                if editor_tool(k[i]) || (i >= n && k[..i].contains(&k[i])) {
                     k[i] = std::iter::once(snip::KEY_DEFAULTS[i])
                         .chain((b'A'..=b'Z').map(u16::from))
                         .find(|v| !k.contains(v) && !editor_tool(*v)).unwrap();
@@ -1880,14 +1881,14 @@ fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countd
     prefs_state(&p)
 }
 
-const SHARED_KEYS: [usize; 3] = [0, 1, 6];
+const SHARED_KEYS: [usize; 4] = [0, 1, 6, 7];
 
 fn editor_tool(key: u16) -> bool {
     b"BRE".map(u16::from).contains(&key)
 }
 
 fn valid_snip_keys(k: &[u16]) -> bool {
-    k.len() == 7 && unique_letters(k) && SHARED_KEYS.iter().all(|&i| !editor_tool(k[i]))
+    k.len() == 8 && unique_letters(k) && SHARED_KEYS.iter().all(|&i| !editor_tool(k[i]))
 }
 
 fn unique_letters(k: &[u16]) -> bool {
@@ -1900,7 +1901,7 @@ fn snip_keys_of(p: &Prefs) -> Vec<u16> {
     #[allow(unreachable_code)]
     {
         let _ = p;
-        b"OTPLREA".iter().map(|&c| c as u16).collect()
+        b"OTPLREAC".iter().map(|&c| c as u16).collect()
     }
 }
 
@@ -1912,7 +1913,7 @@ fn set_snip_keys(app: AppHandle, keys: Vec<u16>) -> Result<PrefsState, String> {
         return Err("每个功能要用不同的一个字母或数字键".into());
     }
     let mut p = Prefs::load(&app);
-    p.snip_keys = if keys == b"OTPLREA".iter().map(|&c| c as u16).collect::<Vec<_>>() { Vec::new() } else { keys };
+    p.snip_keys = if keys == b"OTPLREAC".iter().map(|&c| c as u16).collect::<Vec<_>>() { Vec::new() } else { keys };
     p.save(&app);
     if Prefs::load(&app).snip_keys != p.snip_keys {
         return Err("功能按键保存失败，请检查设置目录的写入权限".into());
@@ -2600,7 +2601,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -2694,7 +2695,7 @@ mod screenshot_tests {
         let keys = p.snip_keys();
         assert_eq!(&keys[..6], p.snip_keys);
         assert!(super::valid_snip_keys(&keys));
-        assert_eq!(keys[6], u16::from(b'C'));
+        assert_eq!(keys[7], u16::from(b'C'));
         assert_eq!(super::Prefs::default().snip_keys(), super::snip::KEY_DEFAULTS);
     }
 
@@ -2707,8 +2708,11 @@ mod screenshot_tests {
         assert!(!valid_snip_keys(&old.snip_keys));
         assert_eq!(old.snip_keys(), snip::KEY_DEFAULTS);
         let custom = prefs(b"OTPLRE7");
-        assert!(valid_snip_keys(&custom.snip_keys));
-        assert_eq!(custom.snip_keys().as_slice(), custom.snip_keys);
+        assert!(valid_snip_keys(&custom.snip_keys()));
+        assert_eq!(&custom.snip_keys()[..7], custom.snip_keys);
+        let taken = prefs(b"CTPLREA");
+        assert_eq!(&taken.snip_keys()[..7], taken.snip_keys);
+        assert!(valid_snip_keys(&taken.snip_keys()));
         let occupied = prefs(b"OTPLRAB");
         assert_eq!(&occupied.snip_keys()[..6], &occupied.snip_keys[..6]);
         assert!(valid_snip_keys(&occupied.snip_keys()));

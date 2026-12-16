@@ -144,3 +144,13 @@ export function adjustCrop(s: CropRect, handle: Handle, dx: number, dy: number, 
 }
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
+/** Rotated crop mapped back to the unrotated texture for pixel sampling. */
+export function sampleBounds(w: number, h: number, rot: Rotation, crop: CropRect) {
+  const [rw, rh] = rotatedSize(w, h, rot);
+  const [ax, ay] = rotatedToSource(crop.x*rw, crop.y*rh, rot, w, h);
+  const [bx, by] = rotatedToSource((crop.x+crop.w)*rw, (crop.y+crop.h)*rh, rot, w, h);
+  const x = Math.max(0, Math.min(w-1, Math.round(Math.min(ax, bx))));
+  const y = Math.max(0, Math.min(h-1, Math.round(Math.min(ay, by))));
+  return { x, y, right: Math.min(w, Math.max(x+1, Math.round(Math.max(ax,bx)))), bottom: Math.min(h, Math.max(y+1, Math.round(Math.max(ay,by)))) };
+}
