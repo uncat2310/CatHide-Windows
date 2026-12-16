@@ -1,4 +1,4 @@
-//! Snipaste-style screenshots, matching the Mac app: a global hotkey freezes the whole desktop,
+//! Screenshot overlay: a global hotkey freezes the whole desktop,
 //! the user drags a region (or clicks a window), marks it up (画笔 / 箭头 / 模糊 / 橡皮擦), then
 //! copies, saves or sends it to the editor. Plain Win32 + GDI/GDI+ on its own thread, so it pops
 //! up instantly. Only automatic masking calls into the local rule engine.
@@ -248,7 +248,7 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
             match msg.message {
                 WM_HOTKEY if msg.wParam.0 == 2 => {
                     if SELECTION.get().is_some() {
-                        std::thread::spawn(|| (SELECTION.get().unwrap())());
+                        std::thread::spawn(|| { let _guard = crate::Activity::start(); (SELECTION.get().unwrap())(); });
                     }
                 }
                 WM_APP_HOTKEY2 => {
@@ -258,6 +258,7 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
                     }
                 }
                 WM_HOTKEY | WM_APP_SNIP => {
+                    let _guard = crate::Activity::start();
                     let previous = GetForegroundWindow();
                     match run_overlay() {
                         Some((action, shot)) => handler(action, shot, previous),
@@ -848,20 +849,20 @@ fn tip_text(item: Item, tip: &str) -> String {
 /// Icons are Segoe Fluent Icons / MDL2 code points.
 const SLOTS: [Option<(Item, u16, &str)>; 18] = [
     Some((Item::Tool(Tool::Pen), 0xE70F, "画笔")),
-    Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头：拖动画出，或点两下定起点和终点后右键确认")),
+    Some((Item::Tool(Tool::Arrow), 0xE8AD, "箭头 · 拖动或两次点击，右键确认")),
     Some((Item::Tool(Tool::Blur), 0xEB42, "模糊")),
     Some((Item::Tool(Tool::Eraser), 0xE75C, "橡皮擦")),
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
-    Some((Item::Mask, 0xE72E, "自动打码 (A) · 本机识别，检查后按 Enter 复制")),
-    Some((Item::Ocr, 0xE8C1, "识别文字 (O)")),
-    Some((Item::Translate, 0xF2B7, "翻译 (T)：译文直接替换原文")),
-    Some((Item::Pin, 0xE718, "贴图 (P)：钉在屏幕上")),
-    Some((Item::Long, 0xEC8F, "长截图 (L)：自动往下滚动拼接")),
-    Some((Item::Record, 0xE714, "录屏 (R)：录下这块区域，点「完成」结束")),
+    Some((Item::Mask, 0xE72E, "自动打码 (A) · Enter 复制")),
+    Some((Item::Ocr, 0xE8C1, "识别文字和表格 (O)")),
+    Some((Item::Translate, 0xF2B7, "原位翻译 (T)")),
+    Some((Item::Pin, 0xE718, "贴图 (P)")),
+    Some((Item::Long, 0xEC8F, "长截图 (L)")),
+    Some((Item::Record, 0xE714, "录屏 (R)")),
     Some((Item::Save, 0xE74E, "保存 (Ctrl+S)")),
-    Some((Item::Edit, 0xE9E9, "精修 (E)：送进猫猫藏藏继续打码")),
+    Some((Item::Edit, 0xE9E9, "精修 (E)")),
     None,
     Some((Item::Cancel, 0xE711, "取消 (Esc)")),
     Some((Item::Copy, 0xE8FB, "复制到剪贴板 (Enter 或双击)")),
@@ -2464,7 +2465,7 @@ impl Overlay {
     }
 
     /// Right click confirms an arrow placed by clicks; otherwise it drops the tool, then the
-    /// selection, or leaves when there is none (as in Snipaste).
+    /// selection, or leaves when there is none.
     fn right_click(&mut self) {
         if self.pending_arrow.is_some() {
             self.commit_pending_arrow();

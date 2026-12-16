@@ -3,6 +3,7 @@ import { inTauri } from "./platform";
 
 /** One translation: the recognised text and its translation. */
 export interface Translated {
+  table?: string[][];
   original: string;
   text: string;
   /** "英语" / "简体中文". */

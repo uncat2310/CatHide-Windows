@@ -12,6 +12,7 @@ export interface AppPrefs {
   autostart: boolean;
   /** 自动检查更新 (off by default). */
   autoUpdate: boolean;
+  backgroundInstall: boolean;
   /** 在管理员窗口里也能用快捷键: an elevated helper holds the hotkeys. */
   adminHotkeys: boolean;
   /** Waiting for the administrator prompt / the helper. */
@@ -47,7 +48,7 @@ export interface AppPrefs {
   set: (name: PrefName, on: boolean) => void;
 }
 
-export type PrefName = "tray" | "autostart" | "autoUpdate";
+export type PrefName = "tray" | "autostart" | "autoUpdate" | "backgroundInstall";
 
 export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
 
@@ -152,6 +153,7 @@ export function useAppPrefs(migrateEditorKey = false): AppPrefs {
     tray: state?.tray ?? true,
     autostart: state?.autostart ?? false,
     autoUpdate: state?.autoUpdate ?? false,
+    backgroundInstall: state?.backgroundInstall ?? false,
     version: state?.version ?? "",
     message,
     set,

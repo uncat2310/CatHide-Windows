@@ -100,24 +100,32 @@ pub fn latest() -> Result<Release, String> {
     })
 }
 
-/// Where the running exe is, and whether its folder takes new files (Program Files does not).
-pub fn exe_writable() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let probe = exe.with_file_name(".cathide-update-probe");
-    std::fs::write(&probe, b"").ok()?;
-    let _ = std::fs::remove_file(probe);
-    Some(exe)
+/// A failed download or a cancelled restart must not leave a partial executable around.
+struct Pending(PathBuf);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
-/// Downloads the release's CatHide.exe next to this exe, checks size and SHA-256, then swaps it
-/// in. `progress(done, total)` as bytes arrive. Afterwards the caller restarts (`restart`).
-pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), String> {
+fn verify(done: u64, total: u64, actual: &str, expected: &str) -> Result<(), String> {
+    if total == 0 || done != total || expected.len() != 64 || actual != expected {
+        return Err("下载的文件校验失败（不完整或被改动），没有替换，请重试".into());
+    }
+    Ok(())
+}
+
+/// Only one update per process. Keep the path captured before the running file is renamed.
+pub fn install(release: &Release, progress: impl Fn(u64, u64), ready: impl FnOnce() -> Result<bool, String>) -> Result<(), String> {
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALL.try_lock().map_err(|_| "正在更新，请稍候")?;
     use sha2::{Digest, Sha256};
     use std::io::Write;
     use windows::core::HSTRING;
     use windows::Foundation::Uri;
     use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
-    let exe = exe_writable().ok_or("NO_WRITE")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let client = client()?;
     let sums = get_text(&client, &release.sums_url)?;
     let expected = sums
@@ -129,8 +137,10 @@ pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), Str
         })
         .ok_or("校验文件里没有 CatHide.exe")?;
 
-    let part = exe.with_file_name(".CatHide-update.part");
-    let mut file = std::fs::File::create(&part).map_err(|_| "NO_WRITE".to_string())?;
+    let part = exe.with_file_name(format!(".CatHide-{}.part", std::process::id()));
+    let file = std::fs::File::create_new(&part).map_err(|_| "NO_WRITE")?;
+    let part = Pending(part);
+    let mut file = file;
     let mut hash = Sha256::new();
     let total = release.exe_size;
     let (mut done, mut reported) = (0u64, 0u64);
@@ -160,22 +170,28 @@ pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), Str
     })();
     drop(file);
     let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
+    result?;
+    verify(done, total, &digest, &expected)?;
+    let tray = ready()?;
+    replace_and_launch(&exe, &part.0, || restart(&exe, tray))
+}
+
+fn replace_and_launch(exe: &Path, part: &Path, launch: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let old = old_path(exe);
+    if old.exists() {
+        return Err("旧版本仍在使用中，请稍后重试".into());
     }
-    if done != total || digest != expected {
-        let _ = std::fs::remove_file(&part);
-        return Err("下载的文件校验失败（不完整或被改动），没有替换，请重试".into());
+    std::fs::rename(exe, &old).map_err(|e| format!("无法替换旧版本：{e}"))?;
+    let restore = |error: String| {
+        std::fs::rename(&old, exe).map_err(|e| format!("{error}。还原失败：{e}，原程序保留在 {}", old.display()))?;
+        Err(error)
+    };
+    if let Err(e) = std::fs::rename(part, exe) {
+        return restore(format!("无法放入新版本：{e}"));
     }
-    // Swap: the running exe can be renamed but not replaced.
-    let old = old_path(&exe);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).map_err(|e| format!("无法替换旧版本：{e}"))?;
-    if let Err(e) = std::fs::rename(&part, &exe) {
-        let _ = std::fs::rename(&old, &exe);
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("无法放入新版本：{e}"));
+    if let Err(e) = launch() {
+        std::fs::rename(exe, part).map_err(|why| format!("{e}。不能移走新版本：{why}，原程序保留在 {}", old.display()))?;
+        return restore(e);
     }
     Ok(())
 }
@@ -187,9 +203,9 @@ fn old_path(exe: &Path) -> PathBuf {
 }
 
 /// Starts the (new) exe, which waits for this process to end before taking over.
-pub fn restart(tray: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+fn restart(exe: &Path, tray: bool) -> Result<(), String> {
     let mut cmd = std::process::Command::new(exe);
+    cmd.env_remove("CATHIDE_FAKE_VERSION");
     cmd.arg(AFTER_UPDATE).arg(std::process::id().to_string());
     if tray {
         cmd.arg("--tray");
@@ -210,6 +226,8 @@ pub fn finish_update() {
                 let _ = CloseHandle(h);
             }
         }
+    } else {
+        return;
     }
     if let Ok(exe) = std::env::current_exe() {
         let old = old_path(&exe);
@@ -237,4 +255,38 @@ pub fn open_url(url: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let r = unsafe { ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
     if r.0 as isize > 32 { Ok(()) } else { Err("无法打开浏览器".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_requires_size_and_digest() {
+        let hash = "a".repeat(64);
+        assert!(verify(100, 100, &hash, &hash).is_ok());
+        assert!(verify(99, 100, &hash, &hash).is_err());
+        assert!(verify(100, 100, &"b".repeat(64), &hash).is_err());
+        assert!(verify(0, 0, "", "").is_err());
+        assert!(newer("3.4.10", "3.4.9"));
+        assert!(!newer("3.4.9", "3.4.10"));
+    }
+
+    #[test]
+    fn rollback_keeps_the_original_name_and_bytes() {
+        let dir = std::env::temp_dir().join(format!("cathide-swap-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("猫猫藏藏.exe");
+        let part = Pending(dir.join("new.part"));
+        std::fs::write(&exe, b"old").unwrap();
+        assert!(replace_and_launch(&exe, &part.0, || panic!()).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        std::fs::write(&part.0, b"new").unwrap();
+        assert!(replace_and_launch(&exe, &part.0, || Err("start failed".into())).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        replace_and_launch(&exe, &part.0, || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

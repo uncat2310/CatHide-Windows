@@ -37,7 +37,9 @@ const MENU_CLOSE: usize = 4;
 
 /// Pins `rgba` (`w`×`h`) with its top-left at `at` (virtual-screen pixels).
 pub fn show(rgba: Vec<u8>, w: u32, h: u32, at: (i32, i32), copy: Hand, save: Hand) {
+    let activity = crate::Activity::start();
     std::thread::spawn(move || unsafe {
+        let _guard = activity;
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSEXW {
