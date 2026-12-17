@@ -279,7 +279,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                 <label className="switch-row">
                   <span>
                     自动检查更新
-                    <Help>每天检查一次。未开启自动安装时仅提醒。</Help>
+                    <Help>仅提醒时每天检查一次。开启后台自动安装后会定期复查。</Help>
                   </span>
                   <input aria-label="自动检查更新" type="checkbox" role="switch" checked={prefs.autoUpdate} onChange={(e) => prefs.set("autoUpdate", e.target.checked)} />
                 </label>
