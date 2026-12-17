@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 mod download;
+mod schedule;
+pub use schedule::CheckStamp;
 pub use download::{has_pending, prepare};
 
 const API: &str = "https://api.github.com/repos/uncat2310/CatHide-Windows/releases/latest";
