@@ -21,40 +21,53 @@ const HANDLES: Handle[] = ["tl", "t", "tr", "r", "br", "b", "bl", "l"];
 export function CropOverlay({ crop, rw, rh, ratio, onChange }: { crop: CropRect; rw: number; rh: number; ratio: number | null; onChange: (c: CropRect) => void }) {
   const engine = useEngine();
   const [view, setView] = useState<View>(engine.view);
-  const drag = useRef<{ h: Handle; x: number; y: number; start: CropRect } | null>(null);
+  const drag = useRef<{ pointer: number; h: Handle; x: number; y: number; start: CropRect } | null>(null);
   useEffect(() => engine.onView((v) => setView({ ...v })), [engine]);
 
   const W = rw * view.zoom;
   const H = rh * view.zoom;
+  const box = { left: crop.x * W, top: crop.y * H, width: crop.w * W, height: crop.h * H };
+  // Keep the handle on the visible part of an edge, even on a very tall image.
+  const top = view.y + box.top;
+  const handleY = (Math.max(0, -top) + Math.min(box.height, window.innerHeight - top)) / 2;
   const down = (h: Handle) => (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || drag.current) return;
     e.preventDefault();
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    drag.current = { h, x: e.clientX, y: e.clientY, start: crop };
+    drag.current = { pointer: e.pointerId, h, x: e.clientX, y: e.clientY, start: crop };
   };
   const move = (e: React.PointerEvent) => {
     const d = drag.current;
-    if (!d) return;
+    if (!d || d.pointer !== e.pointerId) return;
     onChange(adjustCrop(d.start, d.h, (e.clientX - d.x) / W, (e.clientY - d.y) / H, ratio, rw, rh));
   };
-  const up = () => (drag.current = null);
+  const up = (e: React.PointerEvent) => {
+    const d = drag.current;
+    if (!d || d.pointer !== e.pointerId) return;
+    if (e.type === "pointerup") move(e);
+    else onChange(d.start);
+    drag.current = null;
+  };
 
   return (
-    <div className="crop-area" style={{ left: view.x, top: view.y, width: W, height: H }} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+    <div className="crop-area" style={{ left: view.x, top: view.y, width: W, height: H }} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}>
+      <div className="crop-shade"><i style={box} /></div>
       <div
         className="crop-box"
-        style={{ left: crop.x * W, top: crop.y * H, width: crop.w * W, height: crop.h * H }}
+        style={box}
         onPointerDown={down("move")}
         role="group"
-        aria-label="裁剪区域，拖动移动，拖动边角调整大小"
+        aria-label="拖动裁剪框移动，拖动四边或四角调整大小"
       >
         <i className="third v1" />
         <i className="third v2" />
         <i className="third h1" />
         <i className="third h2" />
         {HANDLES.map((h) => (
-          <span key={h} className={`grip ${h}`} onPointerDown={down(h)} />
+          <span key={h} className={`grip ${h}`} onPointerDown={down(h)}>
+            {(h === "l" || h === "r") && <i style={{ top: handleY }} />}
+          </span>
         ))}
       </div>
     </div>

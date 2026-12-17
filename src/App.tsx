@@ -830,9 +830,10 @@ export default function App() {
         if (!c || !item) return c;
         const [rw, rh] = rotatedSize(item.texWidth, item.texHeight, c.rot);
         const r = aspectRatio(preset, rw, rh);
-        return { ...c, preset, draft: r ? fittedCrop(FULL_CROP, r, rw, rh) : c.draft };
+        const area = preset === "original" ? FULL_CROP : engine?.cropViewport() ?? FULL_CROP;
+        return { ...c, preset, draft: r ? fittedCrop(area, r, rw, rh) : c.draft };
       }),
-    [item],
+    [engine, item],
   );
   const rotateInCrop = useCallback(() => setCropping((c) => c && { ...c, rot: ((c.rot + 1) % 4) as CropDraft["rot"], draft: rotateCropCW(c.draft), preset: "free" }), []);
 

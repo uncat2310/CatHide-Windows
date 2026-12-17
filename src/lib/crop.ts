@@ -50,7 +50,7 @@ export function aspectRatio(p: AspectPreset, w: number, h: number): number | nul
 
 /** rotateNormalizedCropClockwise */
 export function rotateCropCW(c: CropRect): CropRect {
-  return { x: clamp01(1 - c.y - c.h), y: clamp01(c.x), w: Math.max(0.01, Math.min(1, c.h)), h: Math.max(0.01, Math.min(1, c.w)) };
+  return { x: clamp01(1 - c.y - c.h), y: clamp01(c.x), w: c.h, h: c.w };
 }
 
 /** fittedCropRect: largest rect of `ratio` (pixels) centred inside `within`. */
@@ -86,61 +86,30 @@ export function adjustCrop(s: CropRect, handle: Handle, dx: number, dy: number, 
   const mR = handle.includes("r");
   const mT = handle.includes("t");
   const mB = handle.includes("b");
-  if (mL) left = Math.max(0, Math.min(right - MIN_SIZE, s.x + dx));
-  if (mR) right = Math.min(1, Math.max(left + MIN_SIZE, s.x + s.w + dx));
-  if (mT) top = Math.max(0, Math.min(bottom - MIN_SIZE, s.y + dy));
-  if (mB) bottom = Math.min(1, Math.max(top + MIN_SIZE, s.y + s.h + dy));
+  // A 16:9 box on a long screenshot may occupy far less than 6% of the image height.
+  const nr = ratio && ratio > 0 ? ratio * (h / w) : 0;
+  const minW = Math.min(s.w, MIN_SIZE * Math.min(1, nr || 1));
+  const minH = Math.min(s.h, MIN_SIZE / Math.max(1, nr));
+  if (mL) left = Math.max(0, Math.min(right - minW, left + dx));
+  if (mR) right = Math.min(1, Math.max(left + minW, right + dx));
+  if (mT) top = Math.max(0, Math.min(bottom - minH, top + dy));
+  if (mB) bottom = Math.min(1, Math.max(top + minH, bottom + dy));
 
-  if (ratio && ratio > 0) {
-    const nr = ratio * (h / w); // ratio in normalised units
-    let cw = right - left;
-    let ch = bottom - top;
-    if ((mL || mR) && !(mT || mB)) {
-      ch = cw / nr;
-      const mid = (top + bottom) / 2;
-      top = Math.max(0, Math.min(1 - ch, mid - ch / 2));
-      bottom = top + ch;
-      if (bottom > 1) {
-        bottom = 1;
-        ch = bottom - top;
-        cw = ch * nr;
-        if (mL) left = right - cw;
-        else right = left + cw;
-      }
-    } else if ((mT || mB) && !(mL || mR)) {
-      cw = ch * nr;
-      const mid = (left + right) / 2;
-      left = Math.max(0, Math.min(1 - cw, mid - cw / 2));
-      right = left + cw;
-      if (right > 1) {
-        right = 1;
-        cw = right - left;
-        ch = cw / nr;
-        if (mT) top = bottom - ch;
-        else bottom = top + ch;
-      }
-    } else {
-      // corner: keep the opposite corner anchored
-      const maxW = mL ? right : 1 - left;
-      const maxH = mT ? bottom : 1 - top;
-      if (cw / Math.max(1e-4, ch) > nr) ch = cw / nr;
-      else cw = ch * nr;
-      if (cw > maxW) [cw, ch] = [maxW, maxW / nr];
-      if (ch > maxH) [ch, cw] = [maxH, maxH * nr];
-      if (cw < MIN_SIZE) [cw, ch] = [MIN_SIZE, MIN_SIZE / nr];
-      if (ch < MIN_SIZE) [ch, cw] = [MIN_SIZE, MIN_SIZE * nr];
-      if (mL) left = right - cw;
-      else right = left + cw;
-      if (mT) top = bottom - ch;
-      else bottom = top + ch;
-    }
+  if (nr) {
+    const horizontal = mL || mR, vertical = mT || mB;
+    // Constrain both axes together. Anchor the opposite corner or centre the other axis.
+    const maxW = mL ? right : mR ? 1 - left : 1;
+    const maxH = mT ? bottom : mB ? 1 - top : 1;
+    const desired = Math.max(horizontal ? right - left : 0, vertical ? (bottom - top) * nr : 0);
+    const width = Math.min(maxW, maxH * nr, Math.max(desired, minW, minH * nr));
+    const height = width / nr;
+    if (mL) left = right - width;
+    if (mT) top = bottom - height;
+    if (!horizontal) left = Math.min(1 - width, (left + right - width) / 2);
+    if (!vertical) top = Math.min(1 - height, (top + bottom - height) / 2);
+    return { x: Math.max(0, left), y: Math.max(0, top), w: width, h: height };
   }
-  return {
-    x: Math.max(0, left),
-    y: Math.max(0, top),
-    w: Math.max(MIN_SIZE, Math.min(1 - Math.max(0, left), right - left)),
-    h: Math.max(MIN_SIZE, Math.min(1 - Math.max(0, top), bottom - top)),
-  };
+  return { x: left, y: top, w: right - left, h: bottom - top };
 }
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));

@@ -1318,8 +1318,12 @@ struct LongShot {
 static LONG: std::sync::Mutex<Option<Arc<LongShot>>> = std::sync::Mutex::new(None);
 
 impl LongShot {
-    fn kept_rows(&self, ranges: &[(u32, u32)]) -> Result<(Arc<Vec<u8>>, u32), String> {
-        if ranges == [(0, self.h)] {
+    fn crop(&self, ranges: &[(u32, u32)], (left, right): (u32, u32)) -> Result<(Arc<Vec<u8>>, u32), String> {
+        if left >= right || right > self.w {
+            return Err("长截图裁剪宽度无效".into());
+        }
+        let full_width = left == 0 && right == self.w;
+        if full_width && ranges == [(0, self.h)] {
             return Ok((self.rgba.clone(), self.h));
         }
         let mut end = 0;
@@ -1332,9 +1336,18 @@ impl LongShot {
         if rows == 0 { return Err("什么都没留下".into()); }
         let row = self.w as usize * 4;
         let mut out = Vec::new();
-        out.try_reserve_exact(rows as usize * row).map_err(|_| "裁剪长截图时可用内存不足")?;
+        let x0 = left as usize * 4;
+        let x1 = right as usize * 4;
+        out.try_reserve_exact(rows as usize * (x1 - x0)).map_err(|_| "裁剪长截图时可用内存不足")?;
         for &(a, b) in ranges {
-            out.extend_from_slice(&self.rgba[a as usize * row..b as usize * row]);
+            let strip = &self.rgba[a as usize * row..b as usize * row];
+            if full_width {
+                out.extend_from_slice(strip);
+            } else {
+                for line in strip.chunks_exact(row) {
+                    out.extend_from_slice(&line[x0..x1]);
+                }
+            }
         }
         Ok((Arc::new(out), rows))
     }
@@ -1469,10 +1482,10 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn long_action(app: AppHandle, window: tauri::WebviewWindow, id: u32, action: String, ranges: Vec<(u32, u32)>) -> Result<(), String> {
+async fn long_action(app: AppHandle, window: tauri::WebviewWindow, id: u32, action: String, ranges: Vec<(u32, u32)>, columns: (u32, u32)) -> Result<(), String> {
     let shot = LONG.lock().unwrap().clone().filter(|l| l.id == id).ok_or("长截图已更新，请重试")?;
-    let (rgba, h) = shot.kept_rows(&ranges)?;
-    let w = shot.w;
+    let (rgba, h) = shot.crop(&ranges, columns)?;
+    let w = columns.1 - columns.0;
     #[cfg(windows)]
     match action.as_str() {
         "copy" => clipboard_image(w, h, &rgba)?,
@@ -1481,7 +1494,7 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, id: u32, acti
             return Ok(());
         }
         "edit" => {
-            let png = if h == shot.h && shot.full_preview { shot.preview.clone() } else { encode_png(w, h, &rgba)? };
+            let png = if Arc::ptr_eq(&rgba, &shot.rgba) && shot.full_preview { shot.preview.clone() } else { encode_png(w, h, &rgba)? };
             send_capture(&app, png, &[])?;
         }
         _ => return Err("不支持的长截图操作".into()),
@@ -2806,14 +2819,24 @@ mod screenshot_tests {
     #[test]
     fn long_shot_keeps_exact_rows_and_shares_the_uncut_source() {
         let shot = LongShot { id: 1, rgba: Arc::new((0..60).collect()), w: 3, h: 5, preview: vec![], full_preview: false, note: "" };
-        let (all, h) = shot.kept_rows(&[(0, 5)]).unwrap();
+        let (all, h) = shot.crop(&[(0, 5)], (0, 3)).unwrap();
         assert_eq!(h, 5);
         assert!(Arc::ptr_eq(&shot.rgba, &all));
-        let (cut, h) = shot.kept_rows(&[(1, 2), (3, 5)]).unwrap();
+        let (cut, h) = shot.crop(&[(1, 2), (3, 5)], (0, 3)).unwrap();
         assert_eq!(h, 3);
         assert_eq!(*cut, [all[12..24].to_vec(), all[36..60].to_vec()].concat());
+        let (stripe, h) = shot.crop(&[(0, 5)], (1, 2)).unwrap();
+        assert_eq!(h, 5);
+        assert!(!Arc::ptr_eq(&stripe, &all));
+        assert_eq!(*stripe, (0..5).flat_map(|y| (12*y+4)..(12*y+8)).collect::<Vec<u8>>());
+        let (cut, h) = shot.crop(&[(1, 2), (3, 5)], (1, 3)).unwrap();
+        assert_eq!(h, 3);
+        assert_eq!(*cut, [&all[16..24], &all[40..48], &all[52..60]].concat());
+        for columns in [(0, 0), (2, 1), (1, 4), (0, u32::MAX)] {
+            assert!(shot.crop(&[(0, 5)], columns).is_err());
+        }
         for invalid in [vec![], vec![(0, 6)], vec![(1, 1)], vec![(0, 3), (2, 5)]] {
-            assert!(shot.kept_rows(&invalid).is_err());
+            assert!(shot.crop(&invalid, (0, 3)).is_err());
         }
     }
 }
