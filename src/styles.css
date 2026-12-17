@@ -474,11 +474,13 @@ button:disabled { cursor: default; }
 }
 
 /* ================= crop & rotate ================= */
-/* The box's huge shadow dims everything outside it; the area clips it to the image. */
-.crop-area { position: absolute; overflow: hidden; z-index: 3; }
+/* Clip the dimming layer, not the hit targets straddling the image boundary. */
+.crop-area { position: absolute; z-index: 3; }
+.crop-shade { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.crop-shade i { position: absolute; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.52); }
 .crop-box {
   position: absolute; cursor: move; touch-action: none;
-  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.52); outline: 1.5px solid rgba(255, 255, 255, 0.96);
+  outline: 1.5px solid rgba(255, 255, 255, 0.96);
 }
 .crop-box .third { position: absolute; background: rgba(255, 255, 255, 0.35); pointer-events: none; }
 .crop-box .third.v1, .crop-box .third.v2 { top: 0; bottom: 0; width: 0.75px; }
@@ -487,20 +489,26 @@ button:disabled { cursor: default; }
 .crop-box .third.h1 { top: 33.333%; } .crop-box .third.h2 { top: 66.667%; }
 /* Grips: L-shaped corners and short edge bars, with a generous hit area. */
 .grip { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; touch-action: none; }
-.grip::before, .grip::after { content: ""; position: absolute; background: #fff; border-radius: 2px; box-shadow: 0 0 2px rgba(0, 0, 0, 0.4); }
+.grip::before, .grip::after, .grip i { content: ""; position: absolute; background: #fff; border-radius: 2px; box-shadow: 0 0 2px rgba(0, 0, 0, 0.4); }
 .grip.tl { left: 0; top: 0; cursor: nwse-resize; } .grip.br { left: 100%; top: 100%; cursor: nwse-resize; }
 .grip.tr { left: 100%; top: 0; cursor: nesw-resize; } .grip.bl { left: 0; top: 100%; cursor: nesw-resize; }
-.grip.t { left: 50%; top: 0; cursor: ns-resize; } .grip.b { left: 50%; top: 100%; cursor: ns-resize; }
-.grip.l { left: 0; top: 50%; cursor: ew-resize; } .grip.r { left: 100%; top: 50%; cursor: ew-resize; }
+.grip:is(.tl, .tr, .bl, .br) { z-index: 1; }
+.grip:is(.t, .b) { left: 0; width: 100%; margin-left: 0; cursor: ns-resize; }
+.grip:is(.l, .r) { top: 0; height: 100%; margin-top: 0; cursor: ew-resize; }
+.grip.t { top: 0; } .grip.b { top: 100%; }
+.grip.l { left: 0; } .grip.r { left: 100%; }
 .grip.tl::before, .grip.tr::before, .grip.bl::before, .grip.br::before { width: 18px; height: 3px; }
 .grip.tl::after, .grip.tr::after, .grip.bl::after, .grip.br::after { width: 3px; height: 18px; }
 .grip.tl::before, .grip.tl::after { left: 13px; top: 13px; }
 .grip.tr::before { right: 13px; top: 13px; } .grip.tr::after { left: 12px; top: 13px; }
 .grip.bl::before { left: 13px; bottom: 13px; } .grip.bl::after { left: 13px; top: -3px; }
 .grip.br::before { right: 13px; bottom: 13px; } .grip.br::after { left: 12px; top: -3px; }
-.grip.t::before, .grip.b::before { width: 16px; height: 3px; left: 6px; top: 12.5px; }
-.grip.l::before, .grip.r::before { width: 3px; height: 16px; left: 12.5px; top: 6px; }
-.grip.t::after, .grip.b::after, .grip.l::after, .grip.r::after { display: none; }
+.grip:is(.t, .b)::before { width: 24px; height: 4px; left: calc(50% - 12px); top: 12px; }
+.grip:is(.l, .r) i { width: 4px; height: 24px; left: 12px; margin-top: -12px; }
+.grip:is(.l, .r)::before { display: none; }
+.grip:is(.t, .b, .l, .r)::after { display: none; background: var(--accent); box-shadow: none; }
+.grip:is(.t, .b):hover::after { display: block; inset: 13px 0; }
+.grip:is(.l, .r):hover::after { display: block; inset: 0 13px; }
 
 .pill-btn {
   display: flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; flex: none; white-space: nowrap; border: 0; border-radius: 999px;
@@ -934,10 +942,11 @@ html.long-page #root { height: 100%; }
 /* Room for the scrollbar on both sides, so the picture, the seam's 恢复 and the tool bar share
    the window's centre. */
 .long-scroll { position: absolute; inset: 0; overflow-y: auto; padding: 40px 16px 110px; scrollbar-gutter: stable both-edges; }
-.long-stage { position: relative; margin: 0 auto; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--fg-08); user-select: none; }
-.long.cutting .long-stage { cursor: row-resize; }
+.long-stage { position: relative; margin: 0 auto; user-select: none; }
+.long-frame { position: absolute; top: 0; bottom: 0; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--fg-08); user-select: none; }
+.long.cut .long-frame { cursor: row-resize; touch-action: none; }
+.long.cut .long-edge { display: none; }
 .long-seg { background-repeat: no-repeat; }
-/* Where two parts were joined: a thin seam; 恢复 brings the cut back. */
 /* The seam: 恢复 in the middle, a dashed line either side stopping short of it. */
 .long-seam { position: absolute; left: 0; right: 0; height: 0; z-index: 2; }
 .long-seam::before, .long-seam::after { content: ""; position: absolute; top: -1px; height: 2px; }
@@ -952,14 +961,20 @@ html.long-page #root { height: 100%; }
   display: inline-flex; align-items: center; gap: 4px; transition: transform 0.15s;
 }
 .long-band { position: absolute; left: 0; right: 0; background: rgba(255, 70, 60, 0.3); border-top: 2px solid #ff5a52; border-bottom: 2px solid #ff5a52; pointer-events: none; z-index: 2; }
-/* The picture's top and bottom edges: a grip in the middle, grab and drag to trim. */
-.long-edge { position: absolute; left: 0; right: 0; height: 22px; cursor: ns-resize; touch-action: none; z-index: 3; display: grid; place-items: center; }
+/* Drag anywhere on an edge. Side grips follow the visible section while scrolling. */
+.long-edge { position: absolute; touch-action: none; z-index: 3; }
+.long-edge:is(.top, .bottom) { left: 0; right: 0; height: 22px; cursor: ns-resize; display: grid; place-items: center; }
 .long-edge.top { top: -11px; }
 .long-edge.bottom { bottom: -11px; }
-.long-edge::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 2px; margin-top: -1px; background: var(--accent); opacity: 0; transition: opacity 0.15s; }
-.long-edge:hover::before { opacity: 0.8; }
-.long-edge i { width: 44px; height: 6px; border-radius: 3px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.35); transition: width 0.15s; }
-.long-edge:hover i { width: 60px; }
+.long-edge:is(.left, .right) { top: 0; bottom: 0; width: 22px; cursor: ew-resize; }
+.long-edge.left { left: -11px; clip-path: inset(0 max(0px, 11px - var(--half-width)) 0 0); }
+.long-edge.right { right: -11px; clip-path: inset(0 0 0 max(0px, 11px - var(--half-width))); }
+.long-edge::before { content: ""; position: absolute; background: var(--accent); opacity: 0; transition: opacity 0.15s; }
+.long-edge:is(.top, .bottom)::before { inset: 10px 0; }
+.long-edge:is(.left, .right)::before { inset: 0 10px; }
+.long-edge:is(:hover, :active)::before { opacity: 0.8; }
+.long-edge i { display: block; width: 44px; height: 6px; border-radius: 3px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.35); }
+.long-edge:is(.left, .right) i { position: sticky; top: calc(50vh - 22px); width: 6px; height: min(44px, 100%); margin: 0 auto; }
 .long-pill {
   position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 4;
   display: flex; align-items: center; gap: 2px; padding: 6px; border-radius: 999px; white-space: nowrap; isolation: isolate;

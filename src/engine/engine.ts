@@ -154,6 +154,15 @@ export class GlassEngine {
   }
 
   // ---- image & view ----
+  /** A preset on a reading-width long image should start where the user can see it. */
+  cropViewport(): CropRect | undefined {
+    if (!this.image || !this.isLong()) return;
+    const height = visibleSize(this.image)[1] * this.view.zoom;
+    const y = Math.max(0, (TOP_INSET + 14 - this.view.y) / height);
+    const bottom = Math.min(1, (TOP_INSET + this.viewportHeight() - 14 - this.view.y) / height);
+    if (bottom > y) return { x: 0, y, w: 1, h: bottom - y };
+  }
+
   /** Swap the texture shown (composite / original) without refitting the view. */
   setSceneTexture(tex: WebGLTexture) {
     if (!this.image || this.image.tex === tex) {

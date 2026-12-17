@@ -1,12 +1,14 @@
 export type Range = [number, number];
 export interface Edit {
+  left: number;
+  right: number;
   top: number;
   bottom: number;
   cuts: Range[];
 }
 
 /** What is kept: [top, bottom] without the cuts, as whole-row ranges in order. */
-export function kept({ top, bottom, cuts }: Edit): Range[] {
+export function kept({ top, bottom, cuts }: Pick<Edit, "top" | "bottom" | "cuts">): Range[] {
   const out: Range[] = [];
   let at = Math.round(top);
   const end = Math.round(bottom);
@@ -18,6 +20,23 @@ export function kept({ top, bottom, cuts }: Edit): Range[] {
   }
   if (end > at) out.push([at, end]);
   return out;
+}
+
+export type Edge = "left" | "right" | "top" | "bottom";
+
+/** Half-open original pixels. Keep the opposite edge fixed and never cross a seam. */
+export function trimEdge(start: Edit, edge: Edge, delta: number, w: number, h: number): Edit {
+  const value = Math.round(start[edge] + delta);
+  const min = 24;
+  if (edge === "left") return { ...start, left: Math.max(0, Math.min(value, start.right - min)) };
+  if (edge === "right") return { ...start, right: Math.min(w, Math.max(value, start.left + min)) };
+  const rows = kept(start);
+  if (edge === "top") {
+    const max = Math.max(start.top, rows[0][1] - min);
+    return { ...start, top: Math.max(0, Math.min(value, max)) };
+  }
+  const floor = Math.min(start.bottom, rows[rows.length - 1][0] + min);
+  return { ...start, bottom: Math.min(h, Math.max(value, floor)) };
 }
 
 /** Visible, unrotated rows in the original screenshot. */
