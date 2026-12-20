@@ -1,6 +1,7 @@
 {
   "name": "cathide-windows",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "version": "3.4.18",
   "type": "module",
   "scripts": {

@@ -247,4 +247,4 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib -- --ig
 - 图片、PDF 和系统集成使用 [exrs](https://github.com/johannesvollmer/exrs)、Windows.Data.Pdf、[windows-rs](https://github.com/microsoft/windows-rs)、[webview2-com](https://github.com/wravery/webview2-rs) 和 Microsoft Edge WebView2。
 - XLSX 导出使用 [rust_xlsxwriter](https://github.com/jmcnamara/rust_xlsxwriter)。默认翻译服务为[哔哩哔哩 Index-Translate](https://github.com/bilibili/Index-Translate)。
 
-本项目采用 [MIT 许可证](LICENSE)。裁剪示例来自 Windows v3.4.17，船票、行程和时刻表均为虚构示例。
+本项目采用 [MITNC-1.0](LICENSE)。裁剪示例来自 Windows v3.4.17，船票、行程和时刻表均为虚构示例。
