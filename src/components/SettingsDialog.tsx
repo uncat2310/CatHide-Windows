@@ -7,6 +7,7 @@ import { Help } from "./Help";
 import { SnipKey } from "./SnipKey";
 import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { useSnipHotkey } from "../lib/snipHotkey";
+import { useDialogFocus } from "../lib/useDialogFocus";
 import { Combo } from "./Combo";
 
 const REC_QUALITY = ["小文件 · 每分钟约 8 MB", "标准 · 每分钟约 19 MB", "清晰 · 60 帧 · 每分钟约 38 MB", "2K · 60 帧 · 每分钟约 60 MB", "2K · 120 帧 · 每分钟约 90 MB"];
@@ -57,7 +58,7 @@ const keyGroups = [
 export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, newVersion, onUpdateStarted, onWelcome, onClose }: Props) {
   const [page, setPage] = useState<Page>("general");
   const [translationOpened, setTranslationOpened] = useState(false);
-  const dialog = useRef<HTMLDivElement>(null);
+  const dialog = useDialogFocus<HTMLDivElement>('[aria-selected="true"]');
   const upd = useUpdate(focusUpdate, newVersion);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
   const updateSec = useRef<HTMLElement>(null);
@@ -87,11 +88,6 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
           : us.kind === "downloading"
             ? `正在下载 ${us.release.version}`
             : null;
-  useEffect(() => {
-    const prior = document.activeElement;
-    dialog.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
-    return () => { if (prior instanceof HTMLElement) prior.focus({ preventScroll: true }); };
-  }, []);
 
   // The screenshot overlay's keys: which one is waiting for a key, and what happened.
   const [snipRec, setSnipRec] = useState<number | null>(null);
@@ -139,15 +135,6 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Tab" && dialog.current) {
-        const items = [...dialog.current.querySelectorAll<HTMLElement>(":is(button, input, [tabindex]):not(:disabled, [tabindex='-1'])")]
-          .filter(el => el.getClientRects().length);
-        const first = items[0], last = items[items.length - 1];
-        if (document.activeElement === (e.shiftKey ? first : last)) {
-          e.preventDefault();
-          (e.shiftKey ? last : first)?.focus();
-        }
-      }
       if (us.kind !== "downloading" && e.key === "Escape" && !document.querySelector(".combo.open, .help-pop, .kbd.recording")) onClose();
     };
     window.addEventListener("keydown", handleKey, true);

@@ -50,31 +50,28 @@ export function suggestions(found: Detection): Suggestion[] {
   return dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
 }
 
-function margin(s: Suggestion) {
+function cover(s: Suggestion) {
   // A recognizer often stops a few pixels short of the first/last glyph.
-  const y = s.kind === "code" ? 3 : Math.max(2, s.rect.h * 0.18);
-  const x = s.kind === "code" ? 3 : Math.max(4, s.rect.h * 0.38);
-  return { x, y };
+  const { x, y, w, h } = s.rect;
+  const dx = s.kind === "code" ? 3 : Math.max(4, h * 0.38);
+  const dy = s.kind === "code" ? 3 : Math.max(2, h * 0.18);
+  return [Math.floor(x - dx), Math.floor(y - dy), Math.ceil(x + w + dx), Math.ceil(y + h + dy)];
 }
 
 /** Cover fractional OCR bounds outwards, including the same margin as the editor. */
 export function quickBoxes(found: Detection) {
-  return suggestions(found).map((s) => {
-    const { x, y, w, h } = s.rect;
-    const pad = margin(s);
-    return [Math.floor(x - pad.x), Math.floor(y - pad.y), Math.ceil(x + w + pad.x), Math.ceil(y + h + pad.y)];
-  });
+  return suggestions(found).map(cover);
 }
 
 /** Rectangle stroke covering a suggestion, with a little margin, in original pixels. */
 export function suggestionStroke(s: Suggestion, item: ImageItem, effect: Effect, granularity: Granularity, group: number): Stroke {
   const k = item.width / item.texWidth;
   const ky = item.height / item.texHeight;
-  const pad = margin(s);
-  const x0 = Math.max(0, (s.rect.x - pad.x) * k);
-  const y0 = Math.max(0, (s.rect.y - pad.y) * ky);
-  const x1 = Math.min(item.width, (s.rect.x + s.rect.w + pad.x) * k);
-  const y1 = Math.min(item.height, (s.rect.y + s.rect.h + pad.y) * ky);
+  const [left, top, right, bottom] = cover(s);
+  const x0 = Math.max(0, Math.floor(left * k));
+  const y0 = Math.max(0, Math.floor(top * ky));
+  const x1 = Math.min(item.width, Math.ceil(right * k));
+  const y1 = Math.min(item.height, Math.ceil(bottom * ky));
   return { tool: "rectangle", diameter: 0, points: [], rect: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, effect, granularity, group };
 }
 

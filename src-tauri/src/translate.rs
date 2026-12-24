@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub const BILIBILI_URL: &str = "https://index-translate.bilibili.com/v1";
 pub const BILIBILI_MODEL: &str = "Index-Translate-35B-A3B";
+const INDEX_LABEL: &str = "哔哩哔哩 Index-Translate";
 const KEY_TARGET: &str = "CatHide/translate-api-key";
 const TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -704,13 +705,65 @@ pub fn translate_streaming_to(text: &str, target: Option<&str>, partial: &dyn Fn
     run(text, target, false, partial)
 }
 
+/// OCR reads BGRA. Restore RGBA for sampling the foreground and background in both editors.
+pub fn read_paragraphs(rgba: &mut [u8], w: u32, h: u32) -> Vec<Paragraph> {
+    crate::swap_rb(rgba);
+    let lines = crate::detect::read_lines(rgba, w, h, crate::paddle::dir());
+    crate::swap_rb(rgba);
+    paragraphs_of(&lines)
+}
+
+// Only retain completed Index-Translate replies, never a screenshot, source or custom request.
+struct RecentReply {
+    key: [u8; 32],
+    expires: Instant,
+    lines: Vec<Option<String>>,
+}
+static RECENT: std::sync::Mutex<Vec<RecentReply>> = std::sync::Mutex::new(Vec::new());
+
+fn reply_key(cfg: &Config, texts: &[String], target: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    if cfg.provider != "bilibili" || texts.len() > 128 || texts.iter().map(String::len).sum::<usize>() > 16_384 {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(target);
+    for line in texts {
+        hash.update(line.len().to_le_bytes());
+        hash.update(line);
+    }
+    Some(hash.finalize().into())
+}
+
+pub(crate) fn expire_replies() {
+    if let Ok(mut replies) = RECENT.lock() {
+        let now = Instant::now();
+        replies.retain(|r| r.expires > now);
+    }
+}
+
+fn remember(key: [u8; 32], lines: &[Option<String>]) {
+    if lines.iter().flatten().any(|s| s.trim().is_empty())
+        || lines.iter().flatten().map(String::len).sum::<usize>() > 16_384 { return; }
+    if let Ok(mut replies) = RECENT.lock() {
+        crate::watch_idle_caches();
+        replies.retain(|r| r.key != key);
+        if replies.len() == 4 { replies.remove(0); }
+        replies.push(RecentReply { key, expires: Instant::now() + Duration::from_secs(45), lines: lines.to_vec() });
+    }
+}
+
 /// A page's paragraphs translated in place: one request, each paragraph numbered "[n]", the
 /// numbers read back out of the answer. Paragraphs already in the target language stay `None`;
 /// any the answer lost are asked for again one by one. `partial` gets those done so far.
-/// `picture` (BGRA, width, height): with AI 识别 on it goes along, so the model can put right
-/// what was misread here before translating.
-pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Option<(&[u8], u32, u32)>, partial: &dyn Fn(&[Option<String>])) -> Result<(Vec<Option<String>>, &'static str, String), String> {
+/// The owned RGBA buffer is released before waiting for the network.
+pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Option<(Vec<u8>, u32, u32)>, partial: &dyn Fn(&[Option<String>]) -> bool) -> Result<(Vec<Option<String>>, &'static str, String), String> {
     let picked = code(target);
+    let cfg = config();
+    let image = picture.filter(|_| cfg.ai_ocr && cfg.provider == "custom").and_then(|(mut pixels, w, h)| {
+        crate::swap_rb(&mut pixels);
+        ai_image(&pixels, w, h).ok()
+    });
     // Only paragraphs not already in the chosen language (and with letters to translate: times
     // and numbers stay). A page all in that language goes into English (or, from English, Chinese).
     let todo_for = |target: &str| -> Vec<usize> {
@@ -732,39 +785,49 @@ pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Opt
     if todo.is_empty() {
         return Err(if picked.is_some() { format!("图里的文字已经是{}", language_name(chosen)) } else { "图里没有需要翻译的文字".into() });
     }
-    let numbered: String = todo.iter().enumerate().map(|(k, &i)| format!("[{}] {}", k + 1, texts[i].trim())).collect::<Vec<_>>().join("\n");
-    let fill = |answer: &str, out: &mut Vec<Option<String>>| {
-        for (n, t) in parse_numbered(answer) {
-            if let Some(&i) = n.checked_sub(1).and_then(|k| todo.get(k)) {
-                out[i] = Some(t);
-            }
-        }
-    };
-    let show = |so_far: &str| {
-        let mut now = vec![None; texts.len()];
-        fill(so_far, &mut now);
-        partial(&now);
-    };
-    let cfg = config();
-    let image = picture.filter(|_| cfg.ai_ocr && cfg.provider == "custom").and_then(|(b, w, h)| ai_image(b, w, h).ok());
-    let r = run_with(&numbered, chosen, true, image, &show)?;
-    fill(&r.text, &mut out);
-    let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
-    // One answer for everything (the model dropped the numbers) only fits a single paragraph.
-    if todo.len() == 1 && missing.len() == 1 {
-        out[todo[0]] = Some(strip_number(&r.text));
-    } else {
-        for i in missing.into_iter().take(16) {
-            if let Ok(t) = run(&texts[i], chosen, false, &|_| {}) {
-                out[i] = Some(t.text);
-            }
+    let key = reply_key(&cfg, texts, chosen);
+    if let (Some(id), Ok(replies)) = (key, RECENT.lock()) {
+        if let Some(hit) = replies.iter().find(|r| r.key == id && r.expires > Instant::now()) {
+            return Ok((hit.lines.clone(), language_name(chosen), INDEX_LABEL.into()));
         }
     }
+    let numbered: String = todo.iter().enumerate().map(|(k, &i)| format!("[{}] {}", k + 1, texts[i].trim())).collect::<Vec<_>>().join("\n");
+    let show = |so_far: &str| {
+        let mut now = vec![None; texts.len()];
+        fill_numbered(so_far, &todo, &mut now);
+        partial(&now);
+    };
+    let r = run_with(&cfg, &numbered, chosen, true, image, &show, &|| partial(&out))?;
+    let numbered_reply = fill_numbered(&r.text, &todo, &mut out);
+    let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
+    // One answer for everything (the model dropped the numbers) only fits a single paragraph.
+    if todo.len() == 1 && !numbered_reply {
+        out[todo[0]] = Some(r.text.trim().to_owned());
+    } else {
+        // Bound fallback work. Do not call the provider up to 16 times or report
+        // success when the service dropped paragraphs.
+        if missing.len() > 4 { return Err("译文分段不完整".into()); }
+        for i in missing {
+            if !partial(&out) { return Err("翻译已取消".into()); }
+            out[i] = Some(run_with(&cfg, &texts[i], chosen, false, None, &|_| {}, &|| false)?.text);
+        }
+    }
+    if let Some(id) = key { remember(id, &out); }
     Ok((out, r.target, r.provider))
 }
 
-fn strip_number(t: &str) -> String {
-    parse_numbered(t).into_iter().map(|(_, t)| t).next().unwrap_or_else(|| t.trim().to_string())
+/// Never let duplicate numbers replace an earlier paragraph. Ambiguous rows
+/// stay blank until the bounded per-row recovery completes.
+fn fill_numbered(text: &str, todo: &[usize], out: &mut [Option<String>]) -> bool {
+    let rows = parse_numbered(text);
+    if rows.is_empty() { return false; }
+    let mut seen = vec![false; todo.len()];
+    for (n, t) in rows {
+        let Some(k) = n.checked_sub(1).filter(|&k| k < todo.len()) else { continue };
+        out[todo[k]] = (!seen[k] && !t.is_empty()).then_some(t);
+        seen[k] = true;
+    }
+    true
 }
 
 /// "[1] …\n[2] …" back into (1, "…"), (2, "…"); lines without a number continue the one before.
@@ -801,17 +864,16 @@ fn parse_numbered(answer: &str) -> Vec<(usize, String)> {
 /// One request to the configured service: `text` into `target` ("zh", "en", "ja", "ko");
 /// `numbered`: text is "[n] …" paragraphs whose numbers the answer must keep.
 fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Result<Translated, String> {
-    run_with(text, target, numbered, None, partial)
+    run_with(&config(), text, target, numbered, None, partial, &|| false)
 }
 
 /// `run`, with the picture the text was read from (custom service only).
-fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::Value>, partial: &dyn Fn(&str)) -> Result<Translated, String> {
+fn run_with(cfg: &Config, text: &str, target: &str, numbered: bool, image: Option<serde_json::Value>, partial: &dyn Fn(&str), active: &dyn Fn() -> bool) -> Result<Translated, String> {
     let had_image = image.is_some();
     let text = text.trim();
     if text.is_empty() {
         return Err("没有识别到文字".into());
     }
-    let cfg = config();
     let target = language_name(target);
     let custom = cfg.provider == "custom";
     let (url, model, provider) = if custom {
@@ -820,7 +882,7 @@ fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::
         }
         (endpoint(&cfg.base_url, "chat/completions")?, cfg.model.trim().to_string(), cfg.model.trim().to_string())
     } else {
-        (format!("{BILIBILI_URL}/chat/completions"), BILIBILI_MODEL.to_string(), "哔哩哔哩 Index-Translate".to_string())
+        (format!("{BILIBILI_URL}/chat/completions"), BILIBILI_MODEL.to_string(), INDEX_LABEL.to_string())
     };
     let mut body = if custom {
         let mut system = if numbered {
@@ -848,7 +910,7 @@ fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::
         serde_json::json!({
             "model": model,
             "temperature": 0,
-            "max_tokens": if numbered { 4096 } else { 2048 },
+            "max_tokens": if text.chars().count() >= 700 { 4096 } else { 2048 },
             "stream": true,
             "enable_thinking": false,
             "messages": [{ "role": "user", "content": if numbered {
@@ -871,14 +933,18 @@ fn run_with(text: &str, target: &str, numbered: bool, image: Option<serde_json::
         }
     }
     let show = |text: &str| show_partial(text, partial);
-    let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)) {
+    let initial = retry_unanswered(
+        || !custom && numbered && active(),
+        || request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)),
+    );
+    let json = match initial {
         // A service that doesn't know the thinking switch: once more without it.
         Err(Failure::Status(400, _)) if thinking.is_some() => request("POST", &url, Some(&body), key.as_deref(), timeout, Some(&show)),
         r => r,
     };
     let json = match json {
         // A model that takes no pictures: the text alone.
-        Err(Failure::Status(400, _)) if had_image => return run_with(text, target, numbered, None, partial),
+        Err(Failure::Status(400, _)) if had_image => return run_with(cfg, text, target, numbered, None, partial, active),
         r => r.map_err(|f| f.message(timeout))?,
     };
     let out = answer_of(&json).trim().to_string();
@@ -923,17 +989,29 @@ enum Failure {
     Garbled,
 }
 
+// Only an explicit gateway timeout before any translation was received is
+// safe to replay. Recheck the selection before sending its text again.
+fn retry_unanswered<T>(active: impl FnOnce() -> bool, mut send: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
+    let first = send();
+    if matches!(first, Err(Failure::Status(408 | 504, _))) && active() {
+        return send();
+    }
+    first
+}
+
 impl Failure {
     fn message(self, timeout: Duration) -> String {
         match self {
             Failure::Net(m) => format!("连接翻译服务失败（{m}）"),
-            Failure::Timeout => format!("翻译服务超过 {} 秒没有回应，请稍后再试（开着思考模式时会慢很多）", timeout.as_secs()),
+            Failure::Timeout => format!("翻译服务响应超时（{} 秒）", timeout.as_secs()),
             Failure::Garbled => "翻译服务返回的内容看不懂，请检查接口地址".into(),
             Failure::Status(status, msg) => match status {
                 401 | 403 => format!("翻译服务拒绝了请求（{status}），请检查 API Key：{msg}"),
                 402 => format!("账户余额不足（402）：{msg}"),
                 404 => format!("找不到接口或模型（404），请检查接口地址和模型名：{msg}"),
                 429 => "请求太频繁或额度用完了（429），请稍后再试".into(),
+                408 | 504 => "翻译服务响应超时".into(),
+                502 | 503 => "翻译服务暂不可用".into(),
                 _ => format!("翻译服务出错（{status}）：{msg}"),
             },
         }
@@ -966,6 +1044,29 @@ fn wait<T: windows::core::RuntimeType + 'static, P: windows::core::RuntimeType +
             _ => return op.GetResults().map_err(net),
         }
     }
+}
+
+/// Chunks can split a 'data:' prefix or a UTF-8 character. Keep just the unfinished line.
+fn consume_sse(pending: &mut Vec<u8>, content: &mut String, eof: bool) -> Result<bool, Failure> {
+    if eof && !pending.is_empty() { pending.push(b'\n'); }
+    let mut used = 0;
+    for line in pending.split_inclusive(|b| *b == b'\n') {
+        if !line.ends_with(b"\n") { break; }
+        used += line.len();
+        let line = std::str::from_utf8(line).map_err(|_| Failure::Garbled)?.trim();
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+        if data == "[DONE]" { return Ok(true); }
+        if data.is_empty() { continue; }
+        let v = serde_json::from_str::<serde_json::Value>(data).map_err(|_| Failure::Garbled)?;
+        if let Some(msg) = v["error"]["message"].as_str() {
+            return Err(Failure::Status(500, msg.to_string()));
+        }
+        if let Some(d) = v["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(d);
+        }
+    }
+    pending.drain(..used);
+    Ok(eof)
 }
 
 /// Sends one request. With `partial`, a streamed ("text/event-stream") answer is read as it
@@ -1001,44 +1102,30 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
     let status = resp.StatusCode().map_err(net)?.0 as u16;
     let input = wait(&resp.Content().map_err(net)?.ReadAsInputStreamAsync().map_err(net)?, timeout)?;
     let mut bytes = Vec::new();
-    let mut pending: Vec<u8> = Vec::new(); // a stream's unfinished line (bytes: a chunk may end mid-character)
     let mut content = String::new();
     let mut streamed = false;
-    let mut last_partial = Instant::now();
+    let mut last_partial: Option<Instant> = None;
+    let buf = Buffer::Create(16 * 1024).map_err(net)?;
     loop {
-        let buf = Buffer::Create(16 * 1024).map_err(net)?;
         let got = wait(&input.ReadAsync(&buf, 16 * 1024, InputStreamOptions::Partial).map_err(net)?, timeout)?;
         let n = got.Length().map_err(net)? as usize;
         if n == 0 {
+            if streamed { consume_sse(&mut bytes, &mut content, true)?; }
             break;
         }
-        let mut chunk = vec![0u8; n];
-        DataReader::FromBuffer(&got).map_err(net)?.ReadBytes(&mut chunk).map_err(net)?;
-        bytes.extend_from_slice(&chunk);
+        let start = bytes.len();
+        if start + n + content.len() > 16 * 1024 * 1024 { return Err(Failure::Garbled); }
+        bytes.resize(start + n, 0);
+        DataReader::FromBuffer(&got).map_err(net)?.ReadBytes(&mut bytes[start..]).map_err(net)?;
         // Server-sent events: "data: {json}" lines, then "data: [DONE]".
-        if (200..300).contains(&status) && (streamed || bytes.starts_with(b"data:") || bytes.starts_with(b": ") || bytes.starts_with(b"event:")) {
+        let head = bytes.trim_ascii_start();
+        if (200..300).contains(&status) && (streamed || head.starts_with(b"data:") || head.starts_with(b":") || head.starts_with(b"event:")) {
             streamed = true;
-            pending.extend_from_slice(&chunk);
-            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&pending[..end]).trim().to_string();
-                pending.drain(..=end);
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
-                if data == "[DONE]" {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                    if let Some(msg) = v["error"]["message"].as_str() {
-                        return Err(Failure::Status(500, msg.to_string()));
-                    }
-                    if let Some(d) = v["choices"][0]["delta"]["content"].as_str() {
-                        content.push_str(d);
-                    }
-                }
-            }
+            let before = content.len();
+            if consume_sse(&mut bytes, &mut content, false)? { break; }
             if let Some(p) = partial {
-                // A few updates a second are plenty for the panel.
-                if last_partial.elapsed() > Duration::from_millis(80) && !content.is_empty() {
-                    last_partial = Instant::now();
+                if content.len() != before && last_partial.is_none_or(|t| t.elapsed() > Duration::from_millis(80)) {
+                    last_partial = Some(Instant::now());
                     p(&content);
                 }
             }
@@ -1167,6 +1254,87 @@ pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect,
 
 #[cfg(test)]
 mod endpoint_tests {
+    #[test]
+    fn only_unanswered_active_batches_retry_once() {
+        use super::{Failure, retry_unanswered};
+        for (status, live, expected) in [(408, true, 2), (504, true, 2), (504, false, 1), (429, true, 1), (400, true, 1)] {
+            let mut calls = 0;
+            let result: Result<(), Failure> = retry_unanswered(|| live, || {
+                calls += 1;
+                Err(Failure::Status(status, String::new()))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected);
+        }
+        let mut calls = 0;
+        let ok = retry_unanswered(|| true, || {
+            calls += 1;
+            if calls == 1 { Err(Failure::Status(504, String::new())) } else { Ok("ok") }
+        });
+        assert!(matches!(ok, Ok("ok")));
+        let broken: Result<(), Failure> = retry_unanswered(|| panic!("broken stream"), || Err(Failure::Timeout));
+        assert!(broken.is_err());
+    }
+
+    #[test]
+    fn ambiguous_numbering_does_not_move_other_paragraphs() {
+        let mut out = vec![None; 4];
+        assert!(super::fill_numbered("[3] 尾行\n[1] 首行\n[2] 疑问\n【2】冲突\n[0] 忽略", &[0, 2, 3], &mut out));
+        assert_eq!(out, [Some("首行".into()), None, None, Some("尾行".into())]);
+        assert!(!super::fill_numbered("未编号", &[0], &mut [None]));
+    }
+
+    #[test]
+    fn only_matching_index_pages_can_reuse_replies() {
+        use super::*;
+        let cfg = Config::default();
+        let source = ["a".into(), "bc".into()];
+        let key = reply_key(&cfg, &source, "zh").unwrap();
+        assert_ne!(Some(key), reply_key(&cfg, &source, "en"));
+        assert_ne!(Some(key), reply_key(&cfg, &["ab".into(), "c".into()], "zh"));
+        assert!(reply_key(&cfg, &["x".repeat(16_385)], "zh").is_none());
+        let custom = Config { provider: "custom".into(), ..cfg };
+        assert!(reply_key(&custom, &source, "zh").is_none());
+        remember(key, &[Some("".into())]);
+        remember(key, &[Some("x".repeat(16_385))]);
+        assert!(RECENT.lock().unwrap().is_empty());
+        for i in 0..5 { remember([i;32], &[Some("完成".into())]); }
+        {
+            let mut entries = RECENT.lock().unwrap();
+            assert_eq!(entries.len(), 4);
+            assert!(entries.iter().all(|e| e.key != [0; 32]));
+            for e in entries.iter_mut() { e.expires = Instant::now(); }
+        }
+        expire_replies();
+        assert!(RECENT.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stream_keeps_split_prefix_and_multibyte_text_and_stops_on_done() {
+        let mut pending = Vec::new();
+        let mut text = String::new();
+        let mut finished = false;
+        for &b in ": ping\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"译文\"}}]}\r\n\ndata: [DONE]\n\n".as_bytes() {
+            pending.push(b);
+            if matches!(super::consume_sse(&mut pending, &mut text, false), Ok(true)) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
+        assert_eq!(text, "译文");
+        let mut tail = br#"data: {"choices":[{"delta":{"content":"!"}}]}"#.to_vec();
+        assert!(matches!(super::consume_sse(&mut tail, &mut text, true), Ok(true)));
+        assert_eq!(text, "译文!");
+    }
+
+    #[test]
+    fn stream_rejects_dropped_or_malformed_text() {
+        for line in ["data: {bad", "data: {\"error\":{\"message\":\"stop\"}}"] {
+            assert!(super::consume_sse(&mut line.as_bytes().to_vec(), &mut String::new(), true).is_err());
+        }
+    }
+
     #[test]
     fn stream_suppresses_reasoning() {
         let visible = std::cell::RefCell::new(Vec::new());

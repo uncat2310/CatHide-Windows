@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { quickBoxes, suggestions } from "../src/lib/sensitive.ts";
+import { quickBoxes, suggestions, suggestionStroke } from "../src/lib/sensitive.ts";
 
 const box = { x: 30.4, y: 26.5, w: 150.2, h: 25.1 };
 const line = (text, rect = box) => ({ words: [{ text, rect }] });
@@ -21,4 +21,15 @@ test("code-only screenshots need no language pack and can touch an edge", () => 
 
 test("do not invent masks for an ordinary heading", () => {
   assert.deepEqual(quickBoxes({ lines: [line("今天的天气很好")], codes: [] }), []);
+});
+
+test("the editor covers the same full email pixels as quick capture, including on scaled images", () => {
+  const data = { lines: [line("demo@example.com")], codes: [] };
+  const [hit] = suggestions(data);
+  const [edges] = quickBoxes(data);
+  assert.equal(hit.kind, "email");
+  assert.deepEqual(edges, [20, 21, 191, 57]);
+  const item = { width: 600, height: 162, texWidth: 300, texHeight: 100 };
+  const { rect } = suggestionStroke(hit, item, "solid", "medium", 1);
+  assert.deepEqual(rect, { x: 40, y: 34, w: 342, h: 59 });
 });

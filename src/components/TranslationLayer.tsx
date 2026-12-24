@@ -66,15 +66,22 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
 }
 
 /** What 原位翻译 is doing, and what can be done with it. */
-export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () => void; onCompare: (on: boolean) => void; onTarget: (t: TargetLang) => void; onClose: () => void }) {
+export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () => void; onCompare: (on: boolean) => void; onTarget: (t: TargetLang) => void; onRetry: () => void; onClose: () => void }) {
   const { state } = p;
   const total = state.blocks.length;
   const done = state.translated.filter(Boolean).length;
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    setWaiting(false);
+    if (state.status !== "translating" || done) return;
+    const timer = window.setTimeout(() => setWaiting(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [state.status, state.lang, done]);
   const title =
     state.status === "reading"
       ? "正在识别文字…"
       : state.status === "translating"
-        ? total
+        ? waiting && !done ? "等待服务响应…" : total
           ? `正在翻译 ${done}/${total} 段…`
           : "正在翻译…"
         : state.status === "error"
@@ -94,6 +101,7 @@ export function InPlaceBar(p: { state: InPlace; onCopy: () => void; onList: () =
       {state.status === "error" && <p className="tp-error">{state.message}</p>}
       <footer>
           <LangPicker value={codeOfTarget(state.lang)} onPick={p.onTarget} />
+          {state.status === "error" && <button className="btn small" onClick={p.onRetry}>重试</button>}
           {state.status === "done" && (
             <>
           <button

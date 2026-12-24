@@ -165,7 +165,6 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
                 pt(450, 180),
                 Surface::new(w, h).unwrap(),
                 Surface::new(w, h).unwrap(),
-                Surface::new(w, h).unwrap(),
                 vec![Screen {
                     rect: scr,
                     dpi: (96 * scale) as u32,
@@ -177,7 +176,6 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
                 .as_chunks_mut::<4>()
                 .0
                 .fill([251, 248, 246, 0]);
-            o.dim.dim_from(&o.src, scr);
             o.line_bar.style = Settings::default();
             let at = |x, y| pt(x * scale, y * scale);
             o.mouse_down(at(136, 66), false);
@@ -218,6 +216,7 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
             button(&mut o, Control::Width(2));
             let target = Surface::new(w, h).unwrap();
             o.mouse_move(at(350, 170));
+            verify_partial_redraw(&mut o, &target, sel, scale);
             for dark in [false, true] {
                 o.dark = dark;
                 o.glass_cache.clear();
@@ -294,22 +293,24 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
             tool(&mut o, Tool::Arrow);
             assert_eq!(o.line_bar.width(), 2);
             assert!(o.line_bar.style.curved);
-            // The drag borrows only the covered region of the dim layer.
+            // The drag only caches the selection, leaving the frozen screen intact.
             // Verify that committed ink survives, but no preview survives a
             // new selection, undo or mouse-up.
-            let original_dim = o.dim.pixels().to_vec();
+            let original_source = o.src.pixels().to_vec();
             let committed = o.output(Action::Copy, sel).unwrap().rgba;
             for t in [Tool::Pen, Tool::Arrow] {
                 tool(&mut o, t);
                 o.mouse_down(at(303, 202), false);
                 o.mouse_move(at(455, 214));
                 o.paint(target.dc);
-                assert_eq!(o.drag_base, Some(sel));
+                assert_eq!(o.drag_base.as_ref().map(|(r, _)| *r), Some(sel));
+                let (_, base) = o.drag_base.as_ref().unwrap();
+                assert_eq!((base.w, base.h), (sel.right - sel.left, sel.bottom - sel.top));
                 o.mouse_move(at(576, 223));
                 o.paint(target.dc);
                 o.mouse_up(at(579, 223));
                 assert!(o.drag_base.is_none());
-                assert!(original_dim == o.dim.pixels());
+                assert!(original_source == o.src.pixels());
                 o.undo();
                 o.paint(target.dc);
                 assert!(committed == o.output(Action::Copy, sel).unwrap().rgba);
@@ -363,7 +364,7 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
             assert!(o.drag_base.is_some());
             o.reset_marks();
             assert!(o.drag_base.is_none());
-            assert!(original_dim == o.dim.pixels());
+            assert!(original_source == o.src.pixels());
             o.drag = Drag::None;
             check_mask_strokes(&mut o, &target, sel, scale);
         }
@@ -413,6 +414,25 @@ fn arrowhead_follows_the_bend_and_hit_testing_ignores_empty_corners() {
     assert!(width < 3.);
 }
 
+/// A fresh render must match the retained one even when a previous label, tool
+/// row or resize handle no longer falls within the selection.
+unsafe fn verify_partial_redraw(o: &mut Overlay, target: &Surface, sel: RECT, scale: i32) {
+    let mut check = |r| {
+        o.sel = Some(r);
+        o.paint(target.dc);
+        assert!(GdiFlush().as_bool());
+        let incremental = o.back.pixels().to_vec();
+        o.dirty = o.bounds();
+        o.paint(target.dc);
+        assert!(GdiFlush().as_bool());
+        assert!(incremental == o.back.pixels(), "stale pixels at {scale}x for {r:?}");
+    };
+    for (l, t, r, b) in [(0, 0, 968, 566), (720, 483, 943, 553), (12, 32, 83, 106), (630, 6, 920, 540)] {
+        check(RECT { left: l * scale, top: t * scale, right: r * scale, bottom: b * scale });
+    }
+    check(sel);
+}
+
 /// A textured selection at a non-zero offset reveals sampling-origin and DPI errors.
 unsafe fn check_mask_strokes(o: &mut Overlay, target: &Surface, sel: RECT, scale: i32) {
     let at = |x, y| pt((x + 136) * scale, (y + 66) * scale);
@@ -433,7 +453,7 @@ unsafe fn check_mask_strokes(o: &mut Overlay, target: &Surface, sel: RECT, scale
             0,
         ];
     }
-    o.dim.dim_from(&o.src, o.bounds());
+    o.dirty = o.bounds();
     o.layout_toolbar();
     let bar = o.toolbar_rect;
     o.key(b'M' as u16);
@@ -568,11 +588,11 @@ unsafe fn check_mask_strokes(o: &mut Overlay, target: &Surface, sel: RECT, scale
     }
     o.undo();
     assert!(before.rgba == o.output(Action::Copy, sel).unwrap().rgba);
-    let dim_before = o.dim.pixels().to_vec();
+    let source_before = o.src.pixels().to_vec();
     o.mouse_down(at(350, 14), false);
     o.mouse_move(at(350, 309));
     o.paint(target.dc);
-    assert_eq!(o.drag_base, Some(sel));
+    assert_eq!(o.drag_base.as_ref().map(|(r, _)| *r), Some(sel));
     let _ = GdiFlush();
     let preview = rgba_region(target.pixels(), o.w, sel);
     for y in [56, 156, 256] {
@@ -583,7 +603,7 @@ unsafe fn check_mask_strokes(o: &mut Overlay, target: &Surface, sel: RECT, scale
     }
     o.mouse_up(at(350, 309));
     assert!(o.drag_base.is_none());
-    assert!(o.dim.pixels() == dim_before);
+    assert!(o.src.pixels() == source_before);
     assert!(wiped.rgba == o.output(Action::Copy, sel).unwrap().rgba);
     o.undo();
     o.layout_toolbar();

@@ -409,17 +409,35 @@ fn watch_main(w: &tauri::WebviewWindow) {
     });
 }
 
+/// One low-frequency sweep for both OCR and completed in-place translations.
+#[cfg(windows)]
+fn watch_idle_caches() {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            translate::expire_replies();
+            paddle::unload_idle();
+        });
+    });
+}
+
 /// Once the WebView has shut down, hand the pages the process no longer touches back to Windows,
 /// so the resident tray process stays small.
 #[cfg(windows)]
 fn trim_memory_soon() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SCHEDULED: AtomicBool = AtomicBool::new(false);
+    if SCHEDULED.swap(true, Ordering::Relaxed) { return; }
     std::thread::spawn(|| {
         for secs in [2, 10] {
             std::thread::sleep(std::time::Duration::from_secs(secs));
+            if !GATE.idle() || HAS_IMAGES.load(Ordering::Relaxed) { continue; }
             unsafe {
                 let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
             }
         }
+        SCHEDULED.store(false, Ordering::Relaxed);
     });
 }
 
@@ -810,12 +828,9 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
     let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
-        let rgba = rgba.clone();
+        let mut rgba = rgba.clone();
         on_own_thread(move || {
-            let mut bgra = rgba.clone();
-            swap_rb(&mut bgra);
-            let lines = detect::read_lines(&bgra, w, h, paddle::dir());
-            let paras = translate::paragraphs_of(&lines);
+            let paras = translate::read_paragraphs(&mut rgba, w, h);
             if paras.is_empty() {
                 return Err("图里没有识别到文字".to_string());
             }
@@ -832,7 +847,9 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
                 })
                 .collect();
             let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
-            let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), Some((&bgra, w, h)), &|so_far| drop(window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far }))))?;
+            let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), Some((rgba, w, h)), &|so_far| {
+                window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far })).is_ok()
+            })?;
             Ok(serde_json::json!({ "blocks": blocks, "translated": done, "target": target, "provider": provider }))
         })
         .await
@@ -1633,9 +1650,16 @@ enum Clip {
 /// Replaces the clipboard with these formats.
 #[cfg(windows)]
 fn set_clipboard(items: Vec<(Clip, Vec<u8>)>) -> Result<(), String> {
+    write_clipboard(items, None)
+}
+
+/// A temporary selection copy must not overwrite anything copied since.
+/// The sequence check and the write share the same exclusive clipboard lock.
+#[cfg(windows)]
+fn write_clipboard(items: Vec<(Clip, Vec<u8>)>, expected: Option<u32>) -> Result<(), String> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
     struct Block(HGLOBAL);
@@ -1670,6 +1694,9 @@ fn set_clipboard(items: Vec<(Clip, Vec<u8>)>) -> Result<(), String> {
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
             let result = (|| {
+                if expected.is_some_and(|seq| seq != GetClipboardSequenceNumber()) {
+                    return Err("剪贴板已更新".into());
+                }
                 EmptyClipboard().map_err(|e| e.to_string())?;
                 for (id, block) in prepared {
                     SetClipboardData(id, Some(HANDLE(block.0.0))).map_err(|e| e.to_string())?;
@@ -2197,7 +2224,11 @@ static POPUP_TEXT: std::sync::Mutex<Option<PopupShow>> = std::sync::Mutex::new(N
 /// The hotkey: the selected text into the popup beside the mouse pointer.
 #[cfg(windows)]
 fn selection_popup(app: &AppHandle) {
-    let text = selection::selected_text().map(|t| t.trim().to_string()).unwrap_or_default();
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let source = unsafe { GetForegroundWindow() };
+    if source.is_invalid() { return; }
+    let text = selection::selected_text(source).map(|t| t.trim().to_string()).unwrap_or_default();
+    if unsafe { GetForegroundWindow() } != source { return; }
     show_popup(app, PopupShow { mode: "translate", text, ..Default::default() }, true);
 }
 
@@ -2788,6 +2819,22 @@ mod screenshot_tests {
         let (preview, w, h) = shrink(&rgba, 3, 3, (2, 2));
         assert_eq!((w, h), (2, 2));
         assert_eq!(&preview[12..], &rgba[32..]);
+    }
+
+    #[test]
+    fn screenshot_png_and_clipboard_bitmap_preserve_all_channels() {
+        let (w, h) = (257u32, 89u32);
+        let rgba: Vec<u8> = (0..w*h).flat_map(|i| [i as u8, (i * 47) as u8, (i >> 3) as u8, 255]).collect();
+        let png = encode_png(w, h, &rgba).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (w, h));
+        assert_eq!(*decoded.as_raw(), rgba);
+        let dib = clipboard_dib(w, h, &rgba);
+        for (saved, source) in dib[40..].chunks_exact(w as usize * 4).rev().zip(rgba.chunks_exact(w as usize * 4)) {
+            let mut row = saved.to_vec();
+            swap_rb(&mut row);
+            assert_eq!(row, source);
+        }
     }
 
     #[test]
