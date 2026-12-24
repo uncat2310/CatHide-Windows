@@ -23,6 +23,7 @@ export type TargetLang = "zh" | "en" | "ja" | "ko";
 
 export interface TranslateConfig {
   provider: "bilibili" | "custom";
+  indexModel: "2B" | "9B" | "35B-A3B";
   baseUrl: string;
   model: string;
   target: TargetLang;
@@ -86,7 +87,7 @@ export function useTranslateConfig() {
   const test = useCallback(async (next: Omit<TranslateConfig, "hasKey">, key: string) => {
     const { provider, baseUrl, model, thinking, aiOcr } = next;
     const vision = provider === "custom" && aiOcr;
-    const draft = { provider, base_url: baseUrl.trim(), model: model.trim(), thinking, ai_ocr: vision };
+    const draft = { provider, index_model: next.indexModel, base_url: baseUrl.trim(), model: model.trim(), thinking, ai_ocr: vision };
     setTesting(true);
     setNote(null);
     try {

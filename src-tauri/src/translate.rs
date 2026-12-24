@@ -9,16 +9,37 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 pub const BILIBILI_URL: &str = "https://index-translate.bilibili.com/v1";
-pub const BILIBILI_MODEL: &str = "Index-Translate-35B-A3B";
 const INDEX_LABEL: &str = "哔哩哔哩 Index-Translate";
 const KEY_TARGET: &str = "CatHide/translate-api-key";
 const TIMEOUT: Duration = Duration::from_secs(40);
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+pub enum IndexModel {
+    #[default]
+    #[serde(rename = "2B")]
+    Fast,
+    #[serde(rename = "9B")]
+    Balanced,
+    #[serde(rename = "35B-A3B")]
+    Large,
+}
+
+impl IndexModel {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Fast => "2B",
+            Self::Balanced => "9B",
+            Self::Large => "35B-A3B",
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Config {
     /// "bilibili" or "custom".
     pub provider: String,
+    pub index_model: IndexModel,
     /// Custom service: base URL ("https://api.deepseek.com", ".../v1") or the full
     /// ".../chat/completions" address.
     pub base_url: String,
@@ -34,7 +55,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { provider: "bilibili".into(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false, ai_ocr: false }
+        Config { provider: "bilibili".into(), index_model: IndexModel::default(), base_url: String::new(), model: String::new(), target: "zh".into(), thinking: false, ai_ocr: false }
     }
 }
 
@@ -658,7 +679,7 @@ fn read_by_ai(cfg: &Config, bgra: &[u8], width: u32, height: u32) -> Result<Stri
 /// A draft is independent of the current global configuration, even on error.
 pub fn probe(cfg: &Config, key: Option<String>, picture: Option<String>) -> Result<String, String> {
     if cfg.provider == "bilibili" && picture.is_none() {
-        return run_with(&Config::default(), "Hello", "zh", false, None, &|_| {}, &|| false).map(|v| v.text);
+        return run_with(cfg, "Hello", "zh", false, None, &|_| {}, &|| false).map(|v| v.text);
     }
     let (image, prompt) = match picture {
         Some(url) if cfg.ai_ocr && url.len() < 192 * 1024 && url.starts_with("data:image/png;base64,iVBORw0KGgo") => (
@@ -716,7 +737,7 @@ pub fn read_and_translate(bgra: &[u8], width: u32, height: u32, progress: &dyn F
     Some(match translation.filter(|t| !t.is_empty()) {
         Some(text) => Ok(Translated { original, text, table: None, review: Vec::new(), target: language_name(target), provider: model.to_string() }),
         // It only wrote the text out: translate it as usual.
-        None => run(&original, target, false, &|so_far| progress(&original, Some(so_far))),
+        None => run_with(&cfg, &original, target, false, None, &|so_far| progress(&original, Some(so_far)), &|| false),
     })
 }
 
@@ -752,7 +773,18 @@ pub fn code(target: Option<&str>) -> Option<&'static str> {
 /// already in Chinese).
 pub fn translate_streaming_to(text: &str, target: Option<&str>, partial: &dyn Fn(&str)) -> Result<Translated, String> {
     let target = code(target).unwrap_or_else(|| target_for(text.trim(), "zh"));
-    run(text, target, false, partial)
+    let cfg = config();
+    let text = text.trim();
+    // A selection has a different prompt from a numbered screenshot row.
+    let key = (cfg.provider == "bilibili" && text.len() <= 16_384)
+        .then(|| reply_key(&cfg, &[text.to_owned()], &format!("selection/{target}"))).flatten();
+    if let Some(translated) = key.and_then(recalled).and_then(|mut rows| rows.pop().flatten()) {
+        return Ok(Translated { original: text.into(), text: translated, target: language_name(target),
+            provider: INDEX_LABEL.into(), table: None, review: Vec::new() });
+    }
+    let reply = run_with(&cfg, text, target, false, None, partial, &|| false)?;
+    if let Some(key) = key { remember(key, &[Some(reply.text.clone())]); }
+    Ok(reply)
 }
 
 /// OCR reads BGRA. Restore RGBA for sampling the foreground and background in both editors.
@@ -777,12 +809,18 @@ fn reply_key(cfg: &Config, texts: &[String], target: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut hash = Sha256::new();
+    hash.update(cfg.index_model.code());
     hash.update(target);
     for line in texts {
         hash.update(line.len().to_le_bytes());
         hash.update(line);
     }
     Some(hash.finalize().into())
+}
+
+fn recalled(key: [u8; 32]) -> Option<Vec<Option<String>>> {
+    let replies = RECENT.lock().ok()?;
+    replies.iter().find(|r| r.key == key && r.expires > Instant::now()).map(|r| r.lines.clone())
 }
 
 pub(crate) fn expire_replies() {
@@ -805,7 +843,7 @@ fn remember(key: [u8; 32], lines: &[Option<String>]) {
 
 /// A page's paragraphs translated in place: one request, each paragraph numbered "[n]", the
 /// numbers read back out of the answer. Paragraphs already in the target language stay `None`;
-/// any the answer lost are asked for again one by one. `partial` gets those done so far.
+/// any the answer lost are requested together once. `partial` gets those done so far.
 /// The owned RGBA buffer is released before waiting for the network.
 pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Option<(Vec<u8>, u32, u32)>, partial: &dyn Fn(&[Option<String>]) -> bool) -> Result<(Vec<Option<String>>, &'static str, String), String> {
     let cfg = config();
@@ -844,39 +882,57 @@ pub(crate) fn work_for(texts: &[String], target: Option<&str>) -> Result<(&'stat
 pub(crate) fn translate_prepared(cfg: &Config, texts: &[String], target: Option<&str>, image: Option<serde_json::Value>, partial: &dyn Fn(&[Option<String>]) -> bool) -> Result<(Vec<Option<String>>, &'static str, String), String> {
     let (chosen, todo) = work_for(texts, target)?;
     let mut out = vec![None; texts.len()];
-    let key = reply_key(&cfg, texts, chosen);
-    if let (Some(id), Ok(replies)) = (key, RECENT.lock()) {
-        if let Some(hit) = replies.iter().find(|r| r.key == id && r.expires > Instant::now()) {
-            return Ok((hit.lines.clone(), language_name(chosen), INDEX_LABEL.into()));
-        }
+    let key = reply_key(cfg, texts, chosen);
+    if let Some(lines) = key.and_then(recalled) {
+        return Ok((lines, language_name(chosen), INDEX_LABEL.into()));
     }
-    let numbered: String = todo.iter().enumerate().map(|(k, &i)| format!("[{}] {}", k + 1, texts[i].trim())).collect::<Vec<_>>().join("\n");
+    let numbered = number_rows(texts, &todo);
     let show = |so_far: &str| {
         let mut now = vec![None; texts.len()];
         fill_numbered(so_far, &todo, &mut now);
         partial(&now);
     };
-    let r = run_with(&cfg, &numbered, chosen, true, image, &show, &|| partial(&out))?;
+    let r = run_with(cfg, &numbered, chosen, true, image, &show, &|| partial(&out))?;
     let numbered_reply = fill_numbered(&r.text, &todo, &mut out);
-    let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
     // One answer for everything (the model dropped the numbers) only fits a single paragraph.
     if todo.len() == 1 && !numbered_reply {
         out[todo[0]] = Some(r.text.trim().to_owned());
     } else {
-        // Bound fallback work. Do not call the provider up to 16 times or report
-        // success when the service dropped paragraphs.
-        if missing.len() > 4 { return Err("译文分段不完整".into()); }
-        for i in missing {
-            if !partial(&out) { return Err("翻译已取消".into()); }
-            out[i] = Some(run_with(&cfg, &texts[i], chosen, false, None, &|_| {}, &|| false)?.text);
-        }
+        repair_rows(texts, &todo, &mut out, partial, |prompt, numbered| {
+            run_with(cfg, prompt, chosen, numbered, None, &|_| {}, &|| false).map(|r| r.text)
+        })?;
     }
     if let Some(id) = key { remember(id, &out); }
     Ok((out, r.target, r.provider))
 }
 
+fn number_rows(texts: &[String], positions: &[usize]) -> String {
+    positions.iter().enumerate()
+        .map(|(k, &i)| format!("[{}] {}", k + 1, texts[i].trim().replace(['\n', '\r'], " ")))
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn repair_rows(texts: &[String], todo: &[usize], out: &mut [Option<String>],
+    active: &dyn Fn(&[Option<String>]) -> bool,
+    send: impl FnOnce(&str, bool) -> Result<String, String>) -> Result<(), String> {
+    let missing: Vec<usize> = todo.iter().copied().filter(|&i| out[i].is_none()).collect();
+    if missing.is_empty() { return Ok(()); }
+    if missing.len() > 4 { return Err("译文分段不完整".into()); }
+    if !active(out) { return Err("翻译已取消".into()); }
+    if let [i] = missing[..] {
+        out[i] = Some(send(&texts[i], false)?);
+    } else {
+        let reply = send(&number_rows(texts, &missing), true)?;
+        fill_numbered(&reply, &missing, out);
+    }
+    if missing.iter().any(|&i| out[i].as_deref().is_none_or(|s| s.trim().is_empty())) {
+        return Err("译文分段不完整".into());
+    }
+    Ok(())
+}
+
 /// Never let duplicate numbers replace an earlier paragraph. Ambiguous rows
-/// stay blank until the bounded per-row recovery completes.
+/// stay blank until the bounded recovery completes.
 fn fill_numbered(text: &str, todo: &[usize], out: &mut [Option<String>]) -> bool {
     let rows = parse_numbered(text);
     if rows.is_empty() { return false; }
@@ -922,11 +978,7 @@ fn parse_numbered(answer: &str) -> Vec<(usize, String)> {
 
 /// One request to the configured service: `text` into `target` ("zh", "en", "ja", "ko");
 /// `numbered`: text is "[n] …" paragraphs whose numbers the answer must keep.
-fn run(text: &str, target: &str, numbered: bool, partial: &dyn Fn(&str)) -> Result<Translated, String> {
-    run_with(&config(), text, target, numbered, None, partial, &|| false)
-}
-
-/// `run`, with the picture the text was read from (custom service only).
+/// Only a custom service can receive a picture.
 fn run_with(cfg: &Config, text: &str, target: &str, numbered: bool, image: Option<serde_json::Value>, partial: &dyn Fn(&str), active: &dyn Fn() -> bool) -> Result<Translated, String> {
     let had_image = image.is_some();
     let text = text.trim();
@@ -941,7 +993,7 @@ fn run_with(cfg: &Config, text: &str, target: &str, numbered: bool, image: Optio
         }
         (endpoint(&cfg.base_url, "chat/completions")?, cfg.model.trim().to_string(), cfg.model.trim().to_string())
     } else {
-        (format!("{BILIBILI_URL}/chat/completions"), BILIBILI_MODEL.to_string(), INDEX_LABEL.to_string())
+        (format!("{BILIBILI_URL}/chat/completions"), format!("Index-Translate-{}", cfg.index_model.code()), INDEX_LABEL.to_string())
     };
     let mut body = if custom {
         let mut system = if numbered {
@@ -976,7 +1028,7 @@ fn run_with(cfg: &Config, text: &str, target: &str, numbered: bool, image: Optio
             "temperature": 0,
             "max_tokens": if text.chars().count() >= 700 { 4096 } else { 2048 },
             "stream": true,
-            "enable_thinking": false,
+            "chat_template_kwargs": { "enable_thinking": false },
             "messages": [{ "role": "user", "content": if numbered {
                 format!("请将以下文本逐行翻译为{target}，每行开头的 [编号] 原样保留，行数不变，直接输出翻译结果，不要进行任何解释。\n\n{text}")
             } else {
@@ -1406,11 +1458,49 @@ mod endpoint_tests {
     }
 
     #[test]
+    fn old_configs_use_fast_index_without_changing_custom_models() {
+        use super::*;
+        let cfg: Config = serde_json::from_str(r#"{"provider":"custom","model":"deepseek-flash","ai_ocr":true}"#).unwrap();
+        assert_eq!(cfg.index_model, IndexModel::Fast);
+        assert_eq!(cfg.model, "deepseek-flash");
+        assert!(cfg.ai_ocr);
+        assert_eq!(cfg.provider, "custom");
+        for model in [IndexModel::Fast, IndexModel::Balanced, IndexModel::Large] {
+            let saved = Config { index_model: model, ..cfg.clone() };
+            let value = serde_json::to_value(&saved).unwrap();
+            assert_eq!(value["index_model"], model.code());
+            assert_eq!(serde_json::from_value::<Config>(value).unwrap().index_model, model);
+        }
+    }
+
+    #[test]
+    fn repair_only_missing_rows_together_and_refuse_ambiguous_answers() {
+        use super::repair_rows;
+        let inputs = ["red", "green", "blue", "yellow", "white", "black"].map(String::from);
+        let ids = [0, 1, 2, 3, 4, 5];
+        let mut rows = vec![None, Some("绿".into()), None, None, Some("白".into()), None];
+        repair_rows(&inputs, &ids, &mut rows, &|_| true, |text, numbered| {
+            assert!(numbered);
+            assert_eq!(text, "[1] red\n[2] blue\n[3] yellow\n[4] black");
+            Ok("[4] 黑\n[1] 红\n[3] 黄\n[2] 蓝".into())
+        }).unwrap();
+        assert_eq!(rows, ["红", "绿", "蓝", "黄", "白", "黑"].map(|s| Some(s.into())));
+        rows[0] = None;
+        rows[4] = None;
+        assert!(repair_rows(&inputs, &ids, &mut rows, &|_| false, |_, _| panic!("cancelled")).is_err());
+        assert!(repair_rows(&inputs, &ids, &mut rows, &|_| true, |_, _| Ok("[1] 红\n[1] 白".into())).is_err());
+        assert!(repair_rows(&inputs, &ids, &mut vec![None; 6], &|_| true, |_, _| panic!("too many missing")).is_err());
+    }
+
+    #[test]
     fn only_matching_index_pages_can_reuse_replies() {
         use super::*;
         let cfg = Config::default();
         let source = ["a".into(), "bc".into()];
         let key = reply_key(&cfg, &source, "zh").unwrap();
+        let other = Config { index_model: IndexModel::Large, ..cfg.clone() };
+        assert_ne!(Some(key), reply_key(&other, &source, "zh"));
+        assert_ne!(Some(key), reply_key(&cfg, &source, "selection/zh"));
         assert_ne!(Some(key), reply_key(&cfg, &source, "en"));
         assert_ne!(Some(key), reply_key(&cfg, &["ab".into(), "c".into()], "zh"));
         assert!(reply_key(&cfg, &["x".repeat(16_385)], "zh").is_none());

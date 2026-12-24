@@ -92,19 +92,12 @@ pub fn look(rgba: &[u8], width: u32, height: u32, para: &Rect, lines: &[Rect], r
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = px(x, y);
-                let text = if contrast < 24.0 {
-                    // Text hardly differs from what is around it: take the whole row.
-                    true
+                let i = ((y - wy) * ww + (x - wx)) as usize;
+                if contrast < 24.0 {
+                    ink[i] = true;
                 } else {
                     let t = ((p[0] - bgf[0]) * axis[0] + (p[1] - bgf[1]) * axis[1] + (p[2] - bgf[2]) * axis[2]) / len2;
-                    t > 0.2 || (dist(p, bgf) > 0.5 * contrast && dist(p, fgf) < dist(p, bgf))
-                };
-                let i = ((y - wy) * ww + (x - wx)) as usize;
-                if text {
-                    ink[i] = true;
-                }
-                if contrast >= 24.0 {
-                    let t = ((p[0] - bgf[0]) * axis[0] + (p[1] - bgf[1]) * axis[1] + (p[2] - bgf[2]) * axis[2]) / len2;
+                    ink[i] |= t > 0.2 || (dist(p, bgf) > 0.5 * contrast && dist(p, fgf) < dist(p, bgf));
                     core[i] = t > 0.6;
                 }
             }
@@ -140,19 +133,23 @@ pub fn look(rgba: &[u8], width: u32, height: u32, para: &Rect, lines: &[Rect], r
 
     // 4. Grow the text a little (its anti-aliased edge) and fill it in from around it.
     let grow = ((rh * 0.08).round() as i32).max(1);
-    let mut mask = vec![false; ink.len()];
+    // Expand each contiguous run once. Reuse the boldness scratch buffer.
+    let mut mask = core;
+    mask.fill(false);
     for y in 0..wh {
-        for x in 0..ww {
+        let mut x = 0;
+        while x < ww {
             if !ink[(y * ww + x) as usize] {
+                x += 1;
                 continue;
             }
-            for dy in -grow..=grow {
-                for dx in -grow..=grow {
-                    let (nx, ny) = (x + dx, y + dy);
-                    if nx >= 0 && ny >= 0 && nx < ww && ny < wh {
-                        mask[(ny * ww + nx) as usize] = true;
-                    }
-                }
+            let start = (x - grow).max(0);
+            while x < ww && ink[(y * ww + x) as usize] {
+                x += 1;
+            }
+            let end = (x + grow).min(ww);
+            for ny in (y - grow).max(0)..(y + grow + 1).min(wh) {
+                mask[(ny * ww + start) as usize..(ny * ww + end) as usize].fill(true);
             }
         }
     }
@@ -162,18 +159,62 @@ pub fn look(rgba: &[u8], width: u32, height: u32, para: &Rect, lines: &[Rect], r
             colour.push(px(wx + x, wy + y));
         }
     }
-    let known: Vec<f32> = mask.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
-    let filled = push_pull(&colour, &known, ww as usize, wh as usize);
+    // Exclude rule pixels from the fill as well as preserving their exact colour.
+    // Otherwise a blue separator can leak into the repaired white space.
+    let mut rules = ink;
+    rules.fill(false);
+    for l in lines {
+        let bounds = clamp_rect(l.x - wx as f32, l.y - wy as f32, l.w, l.h, ww, wh);
+        preserve_rules(&mut rules, &colour, ww, bounds, rh, bgf);
+    }
+    let known = mask.into_iter().zip(&rules).map(|(m, &rule)| if m || rule { 0.0 } else { 1.0 }).collect();
+    let filled = push_pull(colour, known, ww as usize, wh as usize);
 
     let (ox, oy, ow, oh) = out;
     let mut patch = Vec::with_capacity((ow * oh * 4) as usize);
     for y in oy..oy + oh {
         for x in ox..ox + ow {
-            let c = filled[((y - wy) * ww + (x - wx)) as usize];
+            let i = ((y - wy) * ww + (x - wx)) as usize;
+            let c = if rules[i] { px(x, y) } else { filled[i] };
             patch.extend_from_slice(&[c[0].round().clamp(0.0, 255.0) as u8, c[1].round().clamp(0.0, 255.0) as u8, c[2].round().clamp(0.0, 255.0) as u8, 255]);
         }
     }
     Look { bg: to_u8(bgf), fg: to_u8(fgf), bold, align, patch: Some(Patch { x: ox, y: oy, w: ow, h: oh, rgba: patch }) }
+}
+
+/// OCR padding and dilation can reach into a separator. Only preserve a continuous
+/// line near the edge that extends beyond the text, so characters like 一 still erase.
+fn preserve_rules(rules: &mut [bool], pixels: &[[f32; 3]], width: i32, (x, y, w, h): (i32, i32, i32, i32), rh: f32, bg: [f32; 3]) {
+    let height = pixels.len() as i32 / width;
+    let reach = (rh * 0.22).ceil().max(3.0) as i32;
+    let mut protect = |offset: i32, step: i32, start: i32, len: i32, limit: i32| {
+        if len < 4 { return; }
+        let index = |pos| (offset + pos * step) as usize;
+        let mid = start + len / 2;
+        let c = pixels[index(mid)];
+        if dist(c, bg) < 20.0 { return; }
+        let same = |pos| dist(pixels[index(pos)], c) < 16.0;
+        let mut left = mid;
+        let mut right = mid + 1;
+        while left > 0 && same(left - 1) { left -= 1; }
+        while right < limit && same(right) { right += 1; }
+        if left <= start + len / 10 && right >= start + len - len / 10
+            && (start - left >= reach || right - start - len >= reach)
+        {
+            for pos in left..right { rules[index(pos)] = true; }
+        }
+    };
+    for edge in [y, y + h] {
+        for row in (edge - reach).max(0)..(edge + reach).min(height) {
+            protect(row * width, 1, x, w, width);
+        }
+    }
+    // The horizontal OCR padding is wider, especially on short labels.
+    for edge in [x, x + w] {
+        for col in (edge - 2 * reach).max(0)..(edge + 2 * reach).min(width) {
+            protect(col, width, y, h, height);
+        }
+    }
 }
 
 /// The background (the most common colour, in bins of 16 levels, on a thin ring just outside
@@ -204,19 +245,28 @@ fn local_colours(px: &dyn Fn(i32, i32) -> [f32; 3], lines: &[Rect], rh: f32) -> 
     if ring.len() < 20 || inside.len() < 10 {
         return None;
     }
-    let mut bins: std::collections::HashMap<(u8, u8, u8), (u32, [f32; 3])> = std::collections::HashMap::new();
-    for p in &ring {
-        let e = bins.entry(((p[0] as u8) >> 4, (p[1] as u8) >> 4, (p[2] as u8) >> 4)).or_insert((0, [0.0; 3]));
-        e.0 += 1;
-        for c in 0..3 {
-            e.1[c] += p[c];
+    fn dominant(samples: &[[f32; 3]]) -> Option<[f32; 3]> {
+        let mut bins: std::collections::HashMap<(u8, u8, u8), (u32, [f32; 3])> = std::collections::HashMap::new();
+        for p in samples {
+            let e = bins.entry(((p[0] as u8) >> 4, (p[1] as u8) >> 4, (p[2] as u8) >> 4)).or_insert((0, [0.0; 3]));
+            e.0 += 1;
+            for c in 0..3 {
+                e.1[c] += p[c];
+            }
         }
+        let (n, sum) = bins.into_values().max_by_key(|(n, _)| *n)?;
+        if (n as usize) * 5 < samples.len() {
+            return None;
+        }
+        Some(sum.map(|v| v / n as f32))
     }
-    let (n, sum) = bins.into_values().max_by_key(|(n, _)| *n)?;
-    if (n as usize) * 5 < ring.len() {
-        return None;
+    let mut bg = dominant(&ring)?;
+    // A tight table cell may put both sample rows on the borders. In that case
+    // the sampled colour is absent from the cell, so use the paper inside it.
+    let min_paper = inside.len() / 10;
+    if inside.iter().filter(|p| dist(**p, bg) < 24.0).take(min_paper).count() < min_paper {
+        bg = dominant(&inside)?;
     }
-    let bg = [sum[0] / n as f32, sum[1] / n as f32, sum[2] / n as f32];
     let far = inside.iter().map(|p| dist(*p, bg)).fold(0.0, f32::max);
     if far < 40.0 {
         return None;
@@ -287,14 +337,14 @@ fn alignment(px: &dyn Fn(i32, i32) -> [f32; 3], para: &Rect, lines: &[Rect], rh:
 /// Fills the pixels with `known` 0 from the others: averaged down a pyramid (each level from the
 /// known pixels below it), then back up, each unknown pixel taking the smooth value from the
 /// level above.
-fn push_pull(colour: &[[f32; 3]], known: &[f32], w: usize, h: usize) -> Vec<[f32; 3]> {
+fn push_pull(colour: Vec<[f32; 3]>, known: Vec<f32>, w: usize, h: usize) -> Vec<[f32; 3]> {
     struct Level {
         w: usize,
         h: usize,
         c: Vec<[f32; 3]>,
         a: Vec<f32>,
     }
-    let mut levels = vec![Level { w, h, c: colour.to_vec(), a: known.to_vec() }];
+    let mut levels = vec![Level { w, h, c: colour, a: known }];
     while {
         let l = levels.last().unwrap();
         (l.w > 1 || l.h > 1) && l.a.iter().any(|&a| a < 1.0)
@@ -401,6 +451,36 @@ mod tests {
         }
         assert!(worst < 12.0, "worst difference {worst}");
         assert!(!got.bold);
+    }
+
+    #[test]
+    fn keeps_table_rules_next_to_expanded_ocr_boxes() {
+        let (w, h) = (180, 80);
+        let row = (32, 22, 106, 32);
+        let r = Rect { x: 32.0, y: 22.0, w: 106.0, h: 32.0 };
+        for (paper, ink, rule) in [
+            ([255; 3], [19, 35, 63], [14, 137, 220]),
+            ([28; 3], [240; 3], [200; 3]),
+        ] {
+            let border = |x, y| (17..20).contains(&y) || (56..58).contains(&y)
+                || (28..30).contains(&x) || (141..143).contains(&x);
+            let img = picture(w, h, |x, y| {
+                if border(x, y) { rule } else if texty(x, y, row, 2) { ink } else { paper }
+            });
+            let cell = look(&img, w, h, &r, &[r], 40.0, paper, ink);
+            assert_eq!(cell.bg, paper);
+            assert_eq!(cell.fg, ink);
+            let p = cell.patch.unwrap();
+            for (i, pix) in p.rgba.chunks_exact(4).enumerate() {
+                let x = (p.x + i as i32 % p.w) as u32;
+                let y = (p.y + i as i32 / p.w) as u32;
+                if border(x, y) {
+                    assert_eq!(pix[..3], rule, "rule damaged at {x},{y}");
+                } else {
+                    assert_eq!(pix[..3], paper, "ink or border colour left at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

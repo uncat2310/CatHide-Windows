@@ -698,6 +698,8 @@ fn load_translate_config(app: &AppHandle) -> translate::Config {
 struct TranslateState {
     #[serde(rename = "aiOcr")]
     ai_ocr: bool,
+    #[serde(rename = "indexModel")]
+    index_model: &'static str,
     provider: String,
     #[serde(rename = "baseUrl")]
     base_url: String,
@@ -713,7 +715,7 @@ struct TranslateState {
 fn translate_state() -> TranslateState {
     let c = translate::config();
     let has_key = translate::load_key(&c.base_url).is_some_and(|k| !k.is_empty());
-    TranslateState { ai_ocr: c.ai_ocr, provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key }
+    TranslateState { ai_ocr: c.ai_ocr, index_model: c.index_model.code(), provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key }
 }
 
 #[tauri::command]
@@ -734,12 +736,16 @@ fn store_translation(app: &AppHandle, c: translate::Config) -> TranslateState {
 /// Saves the service settings; `key`: None keeps the saved key, "" deletes it.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn set_translate_config(app: AppHandle, provider: String, base_url: String, model: String, target: String, thinking: bool, ai_ocr: bool, key: Option<String>) -> Result<TranslateState, String> {
+fn set_translate_config(app: AppHandle, provider: String, base_url: String, model: String, index_model: Option<String>, target: String, thinking: bool, ai_ocr: bool, key: Option<String>) -> Result<TranslateState, String> {
     #[cfg(windows)]
     {
         let target = if ["zh", "en", "ja", "ko"].contains(&target.as_str()) { target } else { "zh".into() };
         let now = translate::config();
-        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking, ai_ocr };
+        let index_model = match index_model {
+            Some(name) => serde_json::from_value(name.into()).map_err(|_| "请选择可用的哔哩哔哩模型")?,
+            None => now.index_model,
+        };
+        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), index_model, target, thinking, ai_ocr };
         if c.provider == "custom" {
             translate::endpoint(&c.base_url, "chat/completions")?;
         }
@@ -751,7 +757,7 @@ fn set_translate_config(app: AppHandle, provider: String, base_url: String, mode
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, provider, base_url, model, target, thinking, ai_ocr, key);
+        let _ = (app, provider, base_url, model, index_model, target, thinking, ai_ocr, key);
         Err("这个平台暂不支持翻译".into())
     }
 }
