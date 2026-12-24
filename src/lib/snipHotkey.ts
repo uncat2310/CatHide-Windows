@@ -27,9 +27,16 @@ interface State {
   ok: boolean;
 }
 
-async function call(cmd: string, args?: Record<string, unknown>) {
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<State | null>(cmd, args);
+// Windows acknowledges both registrations on the same message loop. Preserve
+// pause → save/restore order, including rapid focus changes and a reset of both keys.
+let pending: Promise<unknown> = Promise.resolve();
+function call(cmd: string, args?: Record<string, unknown>) {
+  const result = pending.then(async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<State | null>(cmd, args);
+  });
+  pending = result.catch(() => undefined);
+  return result;
 }
 
 /** `kind`: the screenshot hotkey (default F1) or 划词翻译's (default Ctrl+Alt+D). */

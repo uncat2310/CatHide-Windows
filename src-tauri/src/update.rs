@@ -35,7 +35,48 @@ pub struct Release {
     #[serde(skip)]
     sums_url: String,
     #[serde(skip)]
+    asset_id: u64,
+    #[serde(skip)]
     checksum: Arc<OnceLock<String>>,
+    #[serde(serialize_with = "serialize_stage")]
+    stage: Arc<std::sync::Mutex<Stage>>,
+}
+
+/// UI state only. The installer still re-opens and verifies the file before a swap.
+#[derive(serde::Serialize, Clone, Copy, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Stage {
+    #[default]
+    Available,
+    Fetching { done: u64 },
+    Ready,
+    Retry,
+}
+
+fn serialize_stage<S: serde::Serializer>(v: &std::sync::Mutex<Stage>, s: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&*v.lock().unwrap(), s)
+}
+
+impl Release {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.version == other.version && self.exe_url == other.exe_url &&
+            self.exe_size == other.exe_size && self.sums_url == other.sums_url &&
+            self.asset_id == other.asset_id
+    }
+
+    pub fn stage(&self) -> Stage { *self.stage.lock().unwrap() }
+
+    pub fn set_stage(&self, status: Stage) -> bool {
+        std::mem::replace(&mut *self.stage.lock().unwrap(), status) != status
+    }
+
+    #[cfg(test)]
+    pub fn testing() -> Self {
+        Self { version: "9.0.0".into(), page: String::new(), notes: String::new(),
+            exe_url: String::new(), exe_size: 128, sums_url: String::new(), asset_id: 42,
+            checksum: Arc::default(), stage: Arc::default() }
+    }
+
 }
 
 /// This build's version; `CATHIDE_FAKE_VERSION` pretends to be another one (used to test updating).
@@ -107,6 +148,11 @@ pub fn latest() -> Result<Release, String> {
     let client = http_client(true)?;
     let json: serde_json::Value = serde_json::from_str(&get_text(&client, API)?).map_err(|_| "GitHub 返回的信息看不懂，请稍后再试".to_string())?;
     let tag = json["tag_name"].as_str().ok_or("没有找到已发布的版本")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if json["draft"] == true || json["prerelease"] == true ||
+        version.split('.').count() != 3 || version.split('.').any(|n| n.parse::<u32>().is_err()) {
+        return Err("未找到稳定版".into());
+    }
     let assets = json["assets"].as_array().cloned().unwrap_or_default();
     let asset = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name)).cloned();
     let exe = asset(EXE_ASSET).ok_or("这个版本没有 CatHide.exe")?;
@@ -114,9 +160,10 @@ pub fn latest() -> Result<Release, String> {
     let page = json["html_url"].as_str().unwrap_or_default().to_string();
     let url = |a: &serde_json::Value| a["browser_download_url"].as_str().unwrap_or_default().to_string();
     // Only this repository's own files.
-    let ours = |u: &str| u.starts_with(PAGE_PREFIX);
     let (exe_url, sums_url) = (url(&exe), url(&sums));
-    if !ours(&exe_url) || !ours(&sums_url) || !ours(&page) {
+    let prefix = format!("{PAGE_PREFIX}releases/download/{tag}/");
+    if exe_url != format!("{prefix}{EXE_ASSET}") || sums_url != format!("{prefix}{SUMS_ASSET}")
+        || page != format!("{PAGE_PREFIX}releases/tag/{tag}") {
         return Err("更新地址不对，已停止".into());
     }
     Ok(Release {
@@ -126,6 +173,8 @@ pub fn latest() -> Result<Release, String> {
         exe_url,
         exe_size: exe["size"].as_u64().unwrap_or(0),
         sums_url,
+        asset_id: exe["id"].as_u64().unwrap_or_default(),
+        stage: Arc::default(),
         checksum: Arc::default(),
     })
 }
@@ -256,6 +305,23 @@ pub fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_same_download_shares_readiness() {
+        let release = Release::testing();
+        let mut copy = release.clone();
+        assert!(release.matches(&copy));
+        assert!(release.set_stage(Stage::Fetching { done: 44 }));
+        let data = serde_json::to_value(&copy).unwrap();
+        assert_eq!(data["stage"]["kind"], "fetching");
+        assert_eq!(data["stage"]["done"], 44);
+        assert!(data.get("sums_url").is_none());
+        copy.set_stage(Stage::Ready);
+        assert_eq!(release.stage(), Stage::Ready);
+        copy.asset_id += 1;
+        assert!(!release.matches(&copy));
+        assert_eq!(Release::testing().stage(), Stage::Available);
+    }
 
     #[test]
     fn verify_requires_size_and_digest() {

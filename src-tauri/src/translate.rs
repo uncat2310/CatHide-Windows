@@ -40,8 +40,14 @@ impl Default for Config {
 
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
 
+static REVISION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn revision() -> u32 { REVISION.load(std::sync::atomic::Ordering::Acquire) }
+
 pub fn set_config(c: Config) {
-    *CONFIG.write().unwrap() = Some(c);
+    let mut slot = CONFIG.write().unwrap();
+    *slot = Some(c);
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub fn config() -> Config {
@@ -260,6 +266,13 @@ pub struct Paragraph {
 
 /// The paragraphs of `text_of`, in reading order, with where each one is.
 pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
+    let (lines, columns) = split_orientation(lines);
+    let mut out = horizontal_paragraphs(&lines);
+    out.extend(vertical_paragraphs(&columns));
+    out
+}
+
+fn split_orientation(lines: &[crate::detect::Line]) -> (Vec<crate::detect::Line>, Vec<&crate::detect::Line>) {
     // Vertical columns (top to bottom, right to left) are paragraphs of their own kind.
     let vertical = |l: &&crate::detect::Line| {
         let r = rect_of(&l.words);
@@ -267,7 +280,14 @@ pub fn paragraphs_of(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
     };
     let (columns, lines): (Vec<&crate::detect::Line>, Vec<&crate::detect::Line>) = lines.iter().partition(vertical);
     let lines: Vec<crate::detect::Line> = lines.into_iter().cloned().collect();
-    let mut out = horizontal_paragraphs(&lines);
+    (lines, columns)
+}
+
+pub(crate) fn isolated_rows(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
+    let (rows, columns) = split_orientation(lines);
+    let mut out: Vec<_> = row_items(&rows).into_iter().map(|(r, text)| Paragraph {
+        rect: r, row_h: type_height(r.h, &text), text, rows: 1, lines: vec![r], vertical: false,
+    }).collect();
     out.extend(vertical_paragraphs(&columns));
     out
 }
@@ -386,8 +406,11 @@ pub(crate) fn row_items(lines: &[crate::detect::Line]) -> Vec<(crate::detect::Re
 }
 
 fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
+    paragraphs_from_rows(&row_items(lines))
+}
+
+pub(crate) fn paragraphs_from_rows(texts: &[(crate::detect::Rect, String)]) -> Vec<Paragraph> {
     use crate::detect::Rect;
-    let texts = row_items(lines);
 
     // 3. Columns: a row joins the column right above it when they overlap sideways and sit close
     //    (a chat's contact list and its messages, a page's two columns stay apart).
@@ -491,10 +514,10 @@ pub fn read_picture(bgra: &[u8], width: u32, height: u32, only_text: bool) -> Re
     if ai {
         let result = if only_text {
             ai_image(bgra, width, height)
-                .and_then(|img| ask_vision(img, OCR_PROMPT, model, false, &|_| {}))
+                .and_then(|img| ask_vision(&cfg, img, OCR_PROMPT, false, &|_| {}))
                 .and_then(crate::table::parse_vision)
         } else {
-            read_by_ai(bgra, width, height, model).map(|text| (text, None))
+            read_by_ai(&cfg, bgra, width, height).map(|text| (text, None))
         };
         match result {
             Ok((mut text, mut table)) => {
@@ -529,7 +552,7 @@ const OCR_PROMPT: &str = "识别图片中的表格。只输出 JSON 二维字符
 
 /// The picture as an OpenAI `image_url` part: at most about 2048 px on the long side (averaging
 /// blocks of pixels), enough to read and fewer tokens.
-fn ai_image(bgra: &[u8], width: u32, height: u32) -> Result<serde_json::Value, String> {
+pub(crate) fn ai_image(bgra: &[u8], width: u32, height: u32) -> Result<serde_json::Value, String> {
     let k = width.max(height).div_ceil(2048).max(1) as usize;
     let (w, h) = (width as usize, height as usize);
     let (ow, oh) = (w.div_ceil(k), h.div_ceil(k));
@@ -570,13 +593,26 @@ fn show_partial(so_far: &str, partial: &dyn Fn(&str)) {
 
 /// One request to the custom service's vision model with the picture and `prompt`; `partial`
 /// gets the answer so far (without a reasoning model's <think> preamble).
-fn ask_vision(image: serde_json::Value, prompt: &str, model: &str, thinking: bool, partial: &dyn Fn(&str)) -> Result<String, String> {
-    let cfg = config();
+fn ask_vision(cfg: &Config, image: serde_json::Value, prompt: &str, thinking: bool, partial: &dyn Fn(&str)) -> Result<String, String> {
+    ask_custom(cfg, Some(image), prompt, thinking, None, partial)
+}
+
+fn ask_custom(cfg: &Config, image: Option<serde_json::Value>, prompt: &str, thinking: bool,
+              draft_key: Option<String>, partial: &dyn Fn(&str)) -> Result<String, String> {
+    let model = cfg.model.trim();
+    if cfg.provider != "custom" || (image.is_some() && !cfg.ai_ocr) || model.is_empty() {
+        return Err("请先选择模型".into());
+    }
     let url = endpoint(&cfg.base_url, "chat/completions")?;
+    let vision = image.is_some();
+    let content = match image {
+        Some(image) => serde_json::json!([image, { "type": "text", "text": prompt }]),
+        None => serde_json::json!(prompt),
+    };
     let mut body = serde_json::json!({
         "model": model,
         "stream": true,
-        "messages": [{ "role": "user", "content": [image, { "type": "text", "text": prompt }] }],
+        "messages": [{ "role": "user", "content": content }],
     });
     if !thinking {
         body["temperature"] = 0.into();
@@ -590,13 +626,14 @@ fn ask_vision(image: serde_json::Value, prompt: &str, model: &str, thinking: boo
         }
     }
     let show = |text: &str| show_partial(text, partial);
-    let key = load_key().filter(|k| !k.is_empty());
+    let key = draft_key.filter(|k| !k.trim().is_empty()).or_else(|| load_key(&cfg.base_url));
     let timeout = if thinking { Duration::from_secs(120) } else { Duration::from_secs(90) };
     let json = match request("POST", &url, Some(&with), key.as_deref(), timeout, Some(&show)) {
         Err(Failure::Status(400, _)) if has_fields => request("POST", &url, Some(&body), key.as_deref(), timeout, Some(&show)),
         r => r,
     }
     .map_err(|f| match f {
+        f if !vision => f.message(timeout),
         // Text-only models reject pictures.
         Failure::Status(400, _) => format!("{}（这个模型可能不支持看图，请换一个视觉模型）", f.message(timeout).replacen("翻译服务", "AI 识别服务", 1)),
         f => f.message(timeout).replacen("翻译服务", "AI 识别服务", 1),
@@ -610,11 +647,30 @@ fn ask_vision(image: serde_json::Value, prompt: &str, model: &str, thinking: boo
 }
 
 /// The picture's text read by a vision model of the custom service.
-fn read_by_ai(bgra: &[u8], width: u32, height: u32, model: &str) -> Result<String, String> {
-    if model.is_empty() {
+fn read_by_ai(cfg: &Config, bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+    if cfg.model.trim().is_empty() {
         return Err("AI 识别需要先在设置 →「翻译」里填好能看图的模型".into());
     }
-    ask_vision(ai_image(bgra, width, height)?, AI_PROMPT, model, false, &|_| {})
+    ask_vision(cfg, ai_image(bgra, width, height)?, AI_PROMPT, false, &|_| {})
+}
+
+/// The generated challenge only appears in the pixels, never in the prompt.
+/// A draft is independent of the current global configuration, even on error.
+pub fn probe(cfg: &Config, key: Option<String>, picture: Option<String>) -> Result<String, String> {
+    if cfg.provider == "bilibili" && picture.is_none() {
+        return run_with(&Config::default(), "Hello", "zh", false, None, &|_| {}, &|| false).map(|v| v.text);
+    }
+    let (image, prompt) = match picture {
+        Some(url) if cfg.ai_ocr && url.len() < 192 * 1024 && url.starts_with("data:image/png;base64,iVBORw0KGgo") => (
+            Some(serde_json::json!({ "type": "image_url", "image_url": { "url": url } })),
+            "仅返回图中六位数字，不要解释。",
+        ),
+        None if !cfg.ai_ocr => (None, "将 Hello 译为中文，只返回译文。"),
+        _ => return Err("请检查测试图片".into()),
+    };
+    let text = ask_custom(cfg, image, prompt, cfg.thinking, key, &|_| {})?;
+    if text.is_empty() { return Err("模型没有返回内容".into()); }
+    Ok(text)
 }
 
 /// Between the original and the translation in a one-request answer.
@@ -645,7 +701,7 @@ pub fn read_and_translate(bgra: &[u8], width: u32, height: u32, progress: &dyn F
         Ok(i) => i,
         Err(e) => return Some(Err(e)),
     };
-    let answer = match ask_vision(image, &prompt, model, cfg.thinking, &|so_far| {
+    let answer = match ask_vision(&cfg, image, &prompt, cfg.thinking, &|so_far| {
         let (original, translation) = split(so_far);
         progress(&original, translation.as_deref().filter(|t| !t.is_empty()));
     }) {
@@ -676,13 +732,7 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Translates `text` with the configured service. Call from a thread of its own (WinRT waits).
-pub fn translate(text: &str) -> Result<Translated, String> {
-    translate_streaming(text, &|_| {})
-}
-
-/// Like `translate`, calling `partial` with the translation so far as it streams in, so the panel
-/// can show the first sentence long before a large model has finished.
+/// Stream the translation into the reading panel as it arrives.
 pub fn translate_streaming(text: &str, partial: &dyn Fn(&str)) -> Result<Translated, String> {
     translate_streaming_to(text, None, partial)
 }
@@ -758,12 +808,16 @@ fn remember(key: [u8; 32], lines: &[Option<String>]) {
 /// any the answer lost are asked for again one by one. `partial` gets those done so far.
 /// The owned RGBA buffer is released before waiting for the network.
 pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Option<(Vec<u8>, u32, u32)>, partial: &dyn Fn(&[Option<String>]) -> bool) -> Result<(Vec<Option<String>>, &'static str, String), String> {
-    let picked = code(target);
     let cfg = config();
     let image = picture.filter(|_| cfg.ai_ocr && cfg.provider == "custom").and_then(|(mut pixels, w, h)| {
         crate::swap_rb(&mut pixels);
         ai_image(&pixels, w, h).ok()
     });
+    translate_prepared(&cfg, texts, target, image, partial)
+}
+
+pub(crate) fn work_for(texts: &[String], target: Option<&str>) -> Result<(&'static str, Vec<usize>), String> {
+    let picked = code(target);
     // Only paragraphs not already in the chosen language (and with letters to translate: times
     // and numbers stay). A page all in that language goes into English (or, from English, Chinese).
     let todo_for = |target: &str| -> Vec<usize> {
@@ -781,10 +835,15 @@ pub fn translate_paragraphs(texts: &[String], target: Option<&str>, picture: Opt
         chosen = "en";
         todo = todo_for(chosen);
     }
-    let mut out: Vec<Option<String>> = vec![None; texts.len()];
     if todo.is_empty() {
         return Err(if picked.is_some() { format!("图里的文字已经是{}", language_name(chosen)) } else { "图里没有需要翻译的文字".into() });
     }
+    Ok((chosen, todo))
+}
+
+pub(crate) fn translate_prepared(cfg: &Config, texts: &[String], target: Option<&str>, image: Option<serde_json::Value>, partial: &dyn Fn(&[Option<String>]) -> bool) -> Result<(Vec<Option<String>>, &'static str, String), String> {
+    let (chosen, todo) = work_for(texts, target)?;
+    let mut out = vec![None; texts.len()];
     let key = reply_key(&cfg, texts, chosen);
     if let (Some(id), Ok(replies)) = (key, RECENT.lock()) {
         if let Some(hit) = replies.iter().find(|r| r.key == id && r.expires > Instant::now()) {
@@ -893,7 +952,12 @@ fn run_with(cfg: &Config, text: &str, target: &str, numbered: bool, image: Optio
         let user = match image {
             Some(image) => {
                 system.push_str("用户还附上了这些文字所在的截图：文本是从截图里自动识别出来的，可能有错字、漏字，请对照截图纠正后再翻译。");
-                serde_json::json!([image, { "type": "text", "text": text }])
+                let mut parts = match image {
+                    serde_json::Value::Array(parts) => parts,
+                    part => vec![part],
+                };
+                parts.push(serde_json::json!({ "type": "text", "text": text }));
+                serde_json::Value::Array(parts)
             }
             None => text.into(),
         };
@@ -924,7 +988,7 @@ fn run_with(cfg: &Config, text: &str, target: &str, numbered: bool, image: Optio
     if custom && !cfg.thinking {
         body["temperature"] = 0.into();
     }
-    let key = if custom { load_key().filter(|k| !k.is_empty()) } else { None };
+    let key = if custom { load_key(&cfg.base_url).filter(|k| !k.is_empty()) } else { None };
     let timeout = if custom && cfg.thinking { Duration::from_secs(120) } else if numbered { Duration::from_secs(90) } else { TIMEOUT };
     let mut with = body.clone();
     if let Some(f) = &thinking {
@@ -969,9 +1033,9 @@ fn answer_of(json: &serde_json::Value) -> String {
 }
 
 /// The models a custom service offers (GET /models), for the settings' picker.
-pub fn models(base_url: &str) -> Result<Vec<String>, String> {
+pub fn models(base_url: &str, draft_key: Option<String>) -> Result<Vec<String>, String> {
     let url = endpoint(base_url, "models")?;
-    let key = load_key().filter(|k| !k.is_empty());
+    let key = draft_key.filter(|k| !k.trim().is_empty()).or_else(|| load_key(base_url));
     let json = request("GET", &url, None, key.as_deref(), TIMEOUT, None).map_err(|f| f.message(TIMEOUT))?;
     let mut ids: Vec<String> = json["data"].as_array().or(json["models"].as_array()).map(|a| a.iter().filter_map(|m| m["id"].as_str().or(m["name"].as_str()).map(String::from)).collect()).unwrap_or_default();
     ids.sort();
@@ -1025,7 +1089,12 @@ fn client() -> Result<windows::Web::Http::HttpClient, windows::core::Error> {
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let c = windows::Web::Http::HttpClient::new()?;
+    use windows::Web::Http::Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior, HttpCacheWriteBehavior};
+    let filter = HttpBaseProtocolFilter::new()?;
+    filter.SetAllowAutoRedirect(false)?;
+    filter.CacheControl()?.SetReadBehavior(HttpCacheReadBehavior::MostRecent)?;
+    filter.CacheControl()?.SetWriteBehavior(HttpCacheWriteBehavior::NoCache)?;
+    let c = windows::Web::Http::HttpClient::Create(&filter)?;
     Ok(CLIENT.get_or_init(|| c).clone())
 }
 
@@ -1148,20 +1217,45 @@ fn request(method: &str, url: &str, body: Option<&serde_json::Value>, key: Optio
 
 // ----- API key in Windows' Credential Manager (per user, never in a file)
 
-pub fn load_key() -> Option<String> {
-    // Test instances run with this set, so they never read (or send) the user's real key.
-    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_some() {
-        return None;
-    }
-    load_saved_key()
+// Different providers (and different paths on a gateway) have separate credentials.
+// Match the actual chat endpoint, including scheme, port and path.
+fn key_target(base: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let url = endpoint(base, "chat/completions")?;
+    Ok(format!("{KEY_TARGET}/{:x}", Sha256::digest(url.as_bytes())))
 }
 
-fn load_saved_key() -> Option<String> {
+pub fn load_key(base: &str) -> Option<String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_some() { return None; }
+    let target = key_target(base).ok()?;
+    load_saved_key(&target).or_else(|| {
+        let active = key_target(&config().base_url).ok()?;
+        if target == active { load_saved_key(KEY_TARGET) } else { None }
+    })
+}
+
+/// The original single credential belongs only to the previously configured endpoint.
+/// Copy it before a provider switch. Never use it as a fallback for a new address.
+pub fn migrate_key(previous: &str) -> Result<(), String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_some() { return Ok(()); }
+    if let Some(legacy) = load_saved_key(KEY_TARGET) {
+        if !previous.is_empty() {
+            let target = key_target(previous)?;
+            if load_saved_key(&target).is_none() { write_key(&target, &legacy)?; }
+            write_key(KEY_TARGET, "")?;
+        } else {
+            return Err("请先确认原接口的密钥".into());
+        }
+    }
+    Ok(())
+}
+
+fn load_saved_key(name: &str) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
     unsafe {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(&HSTRING::from(KEY_TARGET), CRED_TYPE_GENERIC, None, &mut p).ok()?;
+        CredReadW(&HSTRING::from(name), CRED_TYPE_GENERIC, None, &mut p).ok()?;
         let c = &*p;
         let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
         let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
@@ -1171,15 +1265,22 @@ fn load_saved_key() -> Option<String> {
 }
 
 /// Saves the key; an empty one deletes it.
-pub fn save_key(key: &str) -> Result<(), String> {
+pub fn save_key(base: &str, key: &str) -> Result<(), String> {
+    if std::env::var_os("CATHIDE_TEST_NO_KEY").is_some() { return Err("测试实例不保存密钥".into()); }
+    write_key(&key_target(base)?, key)
+}
+
+fn write_key(name: &str, key: &str) -> Result<(), String> {
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Security::Credentials::{CredDeleteW, CredWriteW, CREDENTIALW, CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
     unsafe {
         if key.is_empty() {
-            let _ = CredDeleteW(&HSTRING::from(KEY_TARGET), CRED_TYPE_GENERIC, None);
+            if let Err(e) = CredDeleteW(&HSTRING::from(name), CRED_TYPE_GENERIC, None) {
+                if load_saved_key(name).is_some() { return Err(format!("无法删除密钥：{}", e.message())); }
+            }
             return Ok(());
         }
-        let mut target: Vec<u16> = KEY_TARGET.encode_utf16().chain([0]).collect();
+        let mut target: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut user: Vec<u16> = "CatHide".encode_utf16().chain([0]).collect();
         let mut blob: Vec<u8> = key.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         let cred = CREDENTIALW {
@@ -1254,6 +1355,26 @@ pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect,
 
 #[cfg(test)]
 mod endpoint_tests {
+    #[test]
+    fn draft_probe_rejects_missing_images_and_remote_urls_without_switching_service() {
+        use super::{Config, probe, revision};
+        let before = revision();
+        let cfg = Config { provider: "custom".into(), model: "vision".into(), ai_ocr: true, ..Config::default() };
+        assert!(probe(&cfg, None, None).is_err());
+        assert!(probe(&cfg, None, Some("https://example.com/test.png".into())).is_err());
+        assert!(probe(&Config::default(), None, Some("data:image/png;base64,iVBORw0KGgo=".into())).is_err());
+        assert_eq!(before, revision());
+    }
+
+    #[test]
+    fn api_secrets_belong_to_the_actual_endpoint() {
+        let key = super::key_target("https://example.org/v1").unwrap();
+        assert_eq!(key, super::key_target("https://example.org/v1/chat/completions").unwrap());
+        assert_ne!(key, super::key_target("https://example.org/v2").unwrap());
+        assert_ne!(key, super::key_target("https://example.com/v1").unwrap());
+        assert!(super::key_target("").is_err());
+    }
+
     #[test]
     fn only_unanswered_active_batches_retry_once() {
         use super::{Failure, retry_unanswered};

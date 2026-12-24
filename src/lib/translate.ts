@@ -74,7 +74,7 @@ export function useTranslateConfig() {
     if (inTauri) void invoke<TranslateConfig>("translate_config").then(setCfg, () => undefined);
   }, []);
   /** `key`: undefined keeps the saved key, "" removes it. */
-  const save = useCallback(async (next: Omit<TranslateConfig, "hasKey" | "aiOcr">, key?: string) => {
+  const save = useCallback(async (next: Omit<TranslateConfig, "hasKey">, key?: string) => {
     try {
       setCfg(await invoke<TranslateConfig>("set_translate_config", { ...next, key: key ?? null }));
       return true;
@@ -83,29 +83,40 @@ export function useTranslateConfig() {
       return false;
     }
   }, []);
-  const test = useCallback(async () => {
+  const test = useCallback(async (next: Omit<TranslateConfig, "hasKey">, key: string) => {
+    const { provider, baseUrl, model, thinking, aiOcr } = next;
+    const vision = provider === "custom" && aiOcr;
+    const draft = { provider, base_url: baseUrl.trim(), model: model.trim(), thinking, ai_ocr: vision };
     setTesting(true);
     setNote(null);
     try {
-      const text = await invoke<string>("translate_test");
-      setNote({ ok: true, text: `连接正常，测试译文：${text}` });
+      let sample = "", picture: string | null = null;
+      if (vision) {
+        // Only the bitmap leaves this page. The answer never goes into the prompt.
+        sample = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+        const canvas = document.createElement("canvas");
+        canvas.width = 420;
+        canvas.height = 128;
+        const g = canvas.getContext("2d")!;
+        g.fillStyle = "white";
+        g.fillRect(0, 0, 420, 128);
+        g.font = "bold 84px Consolas, monospace";
+        g.textAlign = "center";
+        g.fillStyle = "black";
+        g.fillText(sample, 210, 92);
+        picture = canvas.toDataURL("image/png");
+      }
+      const reply = await invoke<string>("translate_test", { draft, key: provider === "custom" ? key.trim() || null : null, picture });
+      if (vision && reply.trim() !== sample) throw "未能读出测试图，请检查模型";
+      setNote({ ok: true, text: vision ? "识图成功" : "连接成功" });
     } catch (e) {
       setNote({ ok: false, text: String(e) });
     } finally {
       setTesting(false);
     }
   }, []);
-  const models = useCallback((baseUrl: string) => invoke<string[]>("translate_models", { baseUrl }), []);
-  const setAiOcr = useCallback(async (on: boolean) => {
-    try {
-      setCfg(await invoke<TranslateConfig>("set_ai_ocr", { on }));
-      return true;
-    } catch (e) {
-      setNote({ ok: false, text: String(e) });
-      return false;
-    }
-  }, []);
-  return { cfg, save, test, testing, note, setNote, models, setAiOcr };
+  const models = useCallback((baseUrl: string, key: string) => invoke<string[]>("translate_models", { baseUrl, key: key || null }), []);
+  return { cfg, save, test, testing, note, setNote, models };
 }
 
 /** The languages a result can be switched to, and the codes of the names the service reports. */

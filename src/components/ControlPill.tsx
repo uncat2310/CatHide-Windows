@@ -59,7 +59,7 @@ interface Props {
   effect: Effect;
   granularity: Granularity;
   inkColor: InkColor;
-  inkWidth: number;
+  widthFor: (tool: Tool) => number;
   curved: boolean;
   onCurved: (curved: boolean) => void;
   onTool: (t: Tool) => void;
@@ -74,21 +74,23 @@ interface Props {
  * 画笔 / 箭头, colour and line width — and zoom.
  */
 export function ControlPill(p: Props) {
-  const ink = isInkTool(p.tool);
+  const [preview, setPreview] = useState<Tool | null>(null);
+  const tool = preview ?? p.tool;
+  const ink = isInkTool(tool), width = p.widthFor(tool);
   return (
     <Glass className="pill" role="toolbar" aria-label="打码工具">
-      <SegmentedControl options={TOOL_OPTIONS} value={p.tool} onChange={p.onTool} ariaLabel="工具" segment={58} />
+      <SegmentedControl options={TOOL_OPTIONS} value={p.tool} onChange={p.onTool} onPreview={setPreview} ariaLabel="工具" segment={58} />
       <Divider />
       {/* Both sets stay mounted in one grid cell and cross-fade, so the capsule keeps its width
           and nothing under the pointer jumps while the tool switcher is being dragged. */}
-      <div className="swap">
+      <div className="swap" data-tool={tool} inert={preview !== null}>
         <div className={ink ? "swap-pane" : "swap-pane on"} aria-hidden={ink} inert={ink}>
-          <BrushSize key={p.tool} size={p.inkWidth} eraser={p.tool === "eraser"} disabled={p.tool === "rectangle"} onChange={p.onInkWidth} />
+          <BrushSize key={tool} size={width} eraser={tool === "eraser"} disabled={tool === "rectangle"} onChange={p.onInkWidth} />
           <Divider />
-          {p.tool === "eraser" ? (
+          {tool === "eraser" ? (
             <div className="ink-controls eraser" role="group" aria-label="橡皮擦粗细">
               {ERASER_PRESETS.map((px, i) => (
-                <button key={px} aria-label={px + " 像素"} data-tip={px + " px"} aria-pressed={px === p.inkWidth}
+                <button key={px} aria-label={px + " 像素"} data-tip={px + " px"} aria-pressed={px === width}
                   onClick={() => p.onInkWidth(px)}>
                   <span aria-hidden="true" style={{ width: 5 + 3 * i, height: 5 + 3 * i }} />
                 </button>
@@ -112,7 +114,7 @@ export function ControlPill(p: Props) {
             ))}
           </div>
           <Divider />
-          <InkControls arrow={p.tool === "arrow"} inkWidth={ink ? p.inkWidth : 1} curved={p.curved}
+          <InkControls arrow={tool === "arrow"} inkWidth={ink ? width : 1} curved={p.curved}
             onInkWidth={p.onInkWidth} onCurved={p.onCurved} />
         </div>
       </div>

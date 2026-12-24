@@ -1,5 +1,5 @@
 import { ChevronDown, Check } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 interface Props {
   value: string;
@@ -28,6 +28,7 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
   const [active, setActive] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
+  const listId = useId();
 
   const shown = useMemo(() => {
     const all = emptyLabel !== undefined ? ["", ...options] : options;
@@ -44,9 +45,45 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
     window.addEventListener("pointerdown", close, true);
     return () => window.removeEventListener("pointerdown", close, true);
   }, [open]);
-  useEffect(() => {
-    if (open) list.current?.querySelector<HTMLElement>(`[data-i="${active}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [active, open]);
+  // A compact settings window may end just below its only field. Keep the
+  // popup in the WebView's top layer, including in a scrolled settings tab.
+  useLayoutEffect(() => {
+    const menu = list.current, anchor = box.current;
+    if (!open || !menu || !anchor || !menu.showPopover) return;
+    menu.showPopover();
+    const position = () => {
+      const r = anchor.getBoundingClientRect();
+      const above = r.top - 12, below = innerHeight - r.bottom - 12;
+      const up = below < Math.min(232, menu.scrollHeight) && above > below;
+      const width = Math.min(innerWidth - 16, Math.max(160, r.width));
+      Object.assign(menu.style, {
+        left: `${Math.max(8, Math.min(innerWidth - width - 8, r.right - width))}px`,
+        width: `${width}px`, maxHeight: `${Math.min(232, Math.max(24, up ? above : below))}px`,
+        top: up ? "auto" : `${r.bottom + 4}px`, bottom: up ? `${innerHeight - r.top + 4}px` : "auto",
+      });
+    };
+    const scroll = (e: Event) => { if (e.target !== menu) setOpen(false); };
+    position();
+    const resize = new ResizeObserver(position);
+    resize.observe(menu);
+    resize.observe(anchor);
+    window.addEventListener("resize", position);
+    window.addEventListener("scroll", scroll, true);
+    return () => {
+      resize.disconnect();
+      window.removeEventListener("resize", position);
+      window.removeEventListener("scroll", scroll, true);
+      if (menu.isConnected && menu.matches(":popover-open")) menu.hidePopover();
+    };
+  }, [open]);
+  useLayoutEffect(() => {
+    const menu = list.current;
+    const item = menu?.querySelector<HTMLElement>(`[data-i="${active}"]`);
+    if (!open || !menu || !item) return;
+    const bottom = item.offsetTop + item.offsetHeight;
+    if (item.offsetTop < menu.scrollTop) menu.scrollTop = item.offsetTop;
+    else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+  }, [active, open, shown.length]);
 
   const show = () => {
     setQuery(null);
@@ -88,6 +125,8 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
           aria-label={ariaLabel}
           aria-expanded={open}
           role="combobox"
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open && shown[active] !== undefined ? `${listId}-${active}` : undefined}
           onChange={(e) => {
             onChange(e.target.value);
             setQuery(e.target.value);
@@ -97,7 +136,7 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
           onClick={() => (open ? setOpen(false) : show())}
         />
       ) : (
-        <button type="button" className="combo-face" aria-label={ariaLabel} aria-expanded={open} aria-haspopup="listbox" onClick={() => (open ? setOpen(false) : show())}>
+        <button type="button" className="combo-face" aria-label={ariaLabel} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? listId : undefined} onClick={() => (open ? setOpen(false) : show())}>
           {label(value) || placeholder}
         </button>
       )}
@@ -105,11 +144,12 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
         <ChevronDown size={14} strokeWidth={2.2} />
       </button>
       {open && (
-        <ul className="combo-list" role="listbox" ref={list}>
+        <ul className="combo-list" role="listbox" popover="manual" id={listId} aria-label={ariaLabel} ref={list}>
           {shown.length === 0 && <li className="combo-empty">{options.length ? "没有匹配的选项，可以直接使用输入的名字" : (emptyHint ?? "没有可选的项")}</li>}
           {shown.map((o, i) => (
             <li
               key={o || "__empty"}
+              id={`${listId}-${i}`}
               data-i={i}
               role="option"
               aria-selected={o === value}

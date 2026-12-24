@@ -1,6 +1,7 @@
 import { useDialogFocus } from "../lib/useDialogFocus";
 import appIcon from "../assets/app-icon.png";
 import type { AppPrefs } from "../lib/appPrefs";
+import { useSnipHotkey } from "../lib/snipHotkey";
 import { SnipKey } from "./SnipKey";
 
 const SEEN = "catHide.welcomeSeen.v1";
@@ -15,6 +16,7 @@ export function shouldWelcome() {
 }
 
 export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: () => void }) {
+  const hotkey = useSnipHotkey();
   const dialog = useDialogFocus<HTMLDialogElement>(".btn.primary");
   const done = () => {
     try {
@@ -24,7 +26,7 @@ export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: ()
     }
     onClose();
   };
-  const [ocr, translate, , , , edit, mask] = prefs.snipKeys.map(code => String.fromCharCode(code));
+  const [ocr, translate, , , , edit, mask] = prefs.snipKeys.map(code => code ? String.fromCharCode(code) : "");
   const features = [[mask, "打码"], [ocr, "识别"], [translate, "翻译"], [edit, "精修"]];
   return (
       <dialog ref={dialog} className="dialog welcome acrylic soft-scroll" aria-labelledby="welcome-title"
@@ -39,13 +41,13 @@ export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: ()
             <div className="welcome-keys">
               <span>框选后</span>
               {features.map(([key, title]) => (
-                <span key={title}><kbd>{key}</kbd>{title}</span>
+                <span key={title}>{key && <kbd>{key}</kbd>}{title}</span>
               ))}
             </div>
           </div>
         </header>
         <div className="sc-card">
-          <SnipKey compact>截图快捷键</SnipKey>
+          <SnipKey hotkey={hotkey} label="截图">截图快捷键</SnipKey>
           {prefs.available && (
             <>
               <label className="switch-row">

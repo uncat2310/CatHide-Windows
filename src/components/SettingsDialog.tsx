@@ -1,4 +1,4 @@
-import { Keyboard, Languages, RotateCcw, Settings2, Video, X } from "lucide-react";
+import { ArrowDownUp, CircleDot, Keyboard, Languages, Pin, Pipette, ScanText, Settings2, Shield, SlidersHorizontal, Video, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { assignSnipKey, SNIP_KEY_DEFAULTS, SNIP_KEY_TITLES } from "../lib/shortcuts";
 import type { AppPrefs } from "../lib/appPrefs";
@@ -50,10 +50,14 @@ const pages = [
 ] as const;
 type Page = typeof pages[number]["id"];
 
-const keyGroups = [
-  { label: "截图与精修共用", indices: [0, 1, 6, 7] },
-  { label: "仅截图", indices: [2, 3, 4, 5] },
-];
+// Display order follows the paired screenshot tools on both desktops.
+// Keep the native command indices stable for existing shortcuts.
+const toolKeys = [
+  [0, "识别文字", ScanText], [1, "翻译", Languages],
+  [6, "自动打码", Shield], [7, "取色", Pipette],
+  [2, "贴图", Pin], [3, "长截图", ArrowDownUp],
+  [4, "录屏", CircleDot], [5, "精修", SlidersHorizontal],
+] as const;
 
 export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, newVersion, onUpdateStarted, onWelcome, onClose }: Props) {
   const [page, setPage] = useState<Page>("general");
@@ -70,7 +74,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
   const started = useRef(false);
   useEffect(() => {
     if (!focusUpdate) { started.current = false; return; }
-    if (started.current || us.kind !== "available") return;
+    if (started.current || us.kind !== "available" || us.release.stage.kind === "fetching") return;
     started.current = true;
     setPage("general");
     onUpdateStarted();
@@ -78,13 +82,20 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
     else void upd.install(us.release, 0);
   }, [focusUpdate, us, unsaved, upd.install, onUpdateStarted]);
 
+  const background = us.kind === "available" && prefs.backgroundInstall ? us.release.stage : undefined;
   const updateNote =
     us.kind === "checking"
       ? "正在检查…"
       : us.kind === "latest"
         ? "已是最新版本。"
         : us.kind === "available"
-          ? `新版 ${us.release.version} · ${sizeMB(us.release.exe_size)}，安装后重启`
+          ? background?.kind === "fetching"
+            ? `后台下载 ${us.release.version} · ${Math.floor(100 * background.done / Math.max(1, us.release.exe_size))}%`
+            : background?.kind === "ready"
+              ? `${us.release.version} 已就绪，托盘空闲后安装`
+              : background?.kind === "retry"
+                ? "更新暂未完成，将自动重试"
+                : `新版 ${us.release.version} · ${sizeMB(us.release.exe_size)}`
           : us.kind === "downloading"
             ? `正在下载 ${us.release.version}`
             : null;
@@ -92,7 +103,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
   // The screenshot overlay's keys: which one is waiting for a key, and what happened.
   const [snipRec, setSnipRec] = useState<number | null>(null);
   const [snipNote, setSnipNote] = useState<string | null>(null);
-  const keyName = (code: number) => String.fromCharCode(code);
+  const keyName = (code: number) => code ? String.fromCharCode(code) : "—";
   const cancelKey = () => {
     setSnipRec(null);
     setSnipNote(null);
@@ -109,7 +120,9 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
       if (e.key === "Tab") return cancelKey();
       e.preventDefault();
       e.stopImmediatePropagation();
+      if (e.repeat) return;
       if (e.key === "Escape") return cancelKey();
+      if (e.key === "Backspace" || e.key === "Delete") return assign(snipRec, 0);
       if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
       const m = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(e.code);
       if (!m || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
@@ -123,6 +136,19 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
   }, [snipRec, prefs]);
   const snipKey = (i: number) => keyName(prefs.snipKeys[i] ?? SNIP_KEY_DEFAULTS[i]);
   const snip = useSnipHotkey();
+  const selection = useSnipHotkey("select");
+  const globals = [snip, selection];
+  const defaultTools = prefs.snipKeys.every((key, i) => key === SNIP_KEY_DEFAULTS[i]);
+  const defaultGlobals = globals.every(h => h.enabled && h.label === h.defaultLabel);
+  const resetKeys = () => {
+    cancelKey();
+    if (!defaultGlobals) {
+      // Release both before assigning defaults, even when the two keys were swapped.
+      globals.forEach(h => h.pause());
+      globals.forEach(h => h.setDefault());
+    }
+    if (!defaultTools) prefs.setSnipKeys(SNIP_KEY_DEFAULTS);
+  };
   const tabs = pages.filter(({ id }) => id === "general" || (prefs.available && (id === "translate" || snip.available)));
   const switchPage = (next: Page) => {
     setPage(next);
@@ -146,9 +172,9 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
       <div ref={dialog} className="dialog settings acrylic" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <header className="settings-head">
           <h2 id="settings-title">设置</h2>
-          <p className="key-feedback" role="status">{snipNote || (snipRec !== null ? "按一个字母或数字，Esc 取消" : "")}</p>
+          <p className="key-feedback" role="status">{snipNote || (snipRec !== null ? "按键替换，Backspace 清空，Esc 取消" : "")}</p>
           {onWelcome && (
-            <button className="btn small link" disabled={us.kind === "downloading"} onClick={onWelcome}>
+            <button className="settings-welcome" disabled={us.kind === "downloading"} onClick={onWelcome}>
               欢迎页
             </button>
           )}
@@ -175,19 +201,6 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
           ))}
         </div>
         <div {...panel("general")}>
-          <section className="settings-sec">
-            <h3>导出</h3>
-            <div className="sc-card">
-              <label className="switch-row">
-                <span>
-                  导出时移除照片信息
-                  <Help>移除拍摄位置、时间和相机信息。</Help>
-                </span>
-                <input type="checkbox" role="switch" checked={stripExif} onChange={(e) => onStripExif(e.target.checked)} />
-              </label>
-            </div>
-          </section>
-
           {prefs.available && (
             <section className="settings-sec">
               <h3>启动与常驻</h3>
@@ -217,9 +230,22 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
             </section>
           )}
 
+          <section className="settings-sec">
+            <h3>导出</h3>
+            <div className="sc-card">
+              <label className="switch-row">
+                <span>
+                  移除照片元数据
+                  <Help>移除拍摄位置、时间和相机信息。</Help>
+                </span>
+                <input type="checkbox" role="switch" checked={stripExif} onChange={(e) => onStripExif(e.target.checked)} />
+              </label>
+            </div>
+          </section>
+
           {prefs.available && (
             <section className="settings-sec" ref={updateSec}>
-              <h3>更新</h3>
+              <h3>软件更新</h3>
               <div className="sc-card">
                 <div className="switch-row stacked">
                   <div className="switch-line">
@@ -236,12 +262,13 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                       {release && us.kind !== "downloading" ? (
                         <button
                           className="btn small primary"
+                          disabled={background?.kind === "fetching"}
                           onClick={() => {
                             if (unsaved > 0 && !confirmUpdate) setConfirmUpdate(true);
                             else void upd.install(release, unsaved);
                           }}
                         >
-                          {confirmUpdate ? "仍然更新" : us.kind === "error" ? "重试" : "立即更新"}
+                          {confirmUpdate ? "仍然更新" : us.kind === "error" ? "重试" : background?.kind === "ready" ? "重启安装" : "立即更新"}
                         </button>
                       ) : (
                         us.kind !== "downloading" && (
@@ -273,7 +300,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                 <label className="switch-row">
                   <span>
                     后台自动安装
-                    <Help>同时开启自动检查。托盘空闲时安装并重启，正在使用时推迟。</Help>
+                    <Help>发现新版后自动下载，托盘空闲时安装。</Help>
                   </span>
                   <input aria-label="后台自动安装" type="checkbox" role="switch" checked={prefs.backgroundInstall} onChange={(e) => prefs.set("backgroundInstall", e.target.checked)} />
                 </label>
@@ -284,7 +311,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
         <div {...panel("record")}>
           {snip.available && prefs.available && (
             <section className="settings-sec">
-              <h3>录制选项</h3>
+              <h3>视频与声音</h3>
               <div className="sc-card">
                 <div className="switch-row">
                   <span>
@@ -350,20 +377,25 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
         </div>
         <div {...panel("keys")}>
           <section className="settings-sec">
-            <h3>全局快捷键</h3>
+            <div className="sec-head">
+              <h3>全局快捷键</h3>
+              <button className="reset-keys" aria-label="恢复全部默认快捷键"
+                disabled={!globals.every(h => h.available) || (defaultTools && defaultGlobals)}
+                onClick={resetKeys}>恢复默认</button>
+            </div>
             <div className="sc-card">
-              <SnipKey>
+              <SnipKey hotkey={snip} other={selection} label="截图">
                 截图 / 录屏
-                <Help>{`框选区域或点选窗口后按 ${snipKey(4)} 录屏，不选择则录制全屏。`}</Help>
+                <Help>{prefs.snipKeys[4] ? `按 ${snipKey(4)} 录全屏，也可先选窗口或区域。` : "选中窗口或区域后点击录屏。"}</Help>
               </SnipKey>
-              <SnipKey kind="select">
+              <SnipKey hotkey={selection} other={snip} label="划词翻译">
                 划词翻译
               </SnipKey>
               {prefs.available && (
                 <div className="switch-row stacked">
                   <label className="switch-line">
                     <span>
-                      在管理员窗口使用快捷键
+                      管理员窗口快捷键
                       <Help>首次开启需授权快捷键助手，主程序仍以普通权限运行。</Help>
                     </span>
                     <input type="checkbox" role="switch" checked={prefs.adminHotkeys} disabled={prefs.adminBusy} onChange={(e) => prefs.setAdminHotkeys(e.target.checked)} />
@@ -374,52 +406,27 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
               )}
             </div>
           </section>
-          {keyGroups.map(({ label, indices }, group) => (
-            <section className="settings-sec" key={label}>
-              <div className="sec-head">
-                <h3>{label}</h3>
-                {group === 0 && (
-                  <button className="btn small link"
-                    disabled={prefs.snipKeys.every((k, i) => k === SNIP_KEY_DEFAULTS[i])}
-                    onClick={() => {
-                      setSnipRec(null);
-                      prefs.setSnipKeys(SNIP_KEY_DEFAULTS);
-                      setSnipNote(null);
-                    }}
-                  >
-                    恢复全部功能键
-                  </button>
-                )}
-              </div>
+          <section className="settings-sec">
+              <h3>截图功能键</h3>
               <div className="sc-card sc-list">
-                {indices.map(i => {
+                {toolKeys.map(([i, label, Icon]) => {
                   const title = SNIP_KEY_TITLES[i];
-                  const custom = prefs.snipKeys[i] !== SNIP_KEY_DEFAULTS[i];
                   return (
                     <div key={title} className="sc-row">
-                      <span>{title}</span>
+                      <span><Icon size={16} aria-hidden="true" />{label}</span>
                       <button className={snipRec === i ? "kbd recording" : "kbd"}
                         onClick={() => { setSnipNote(null); setSnipRec(snipRec === i ? null : i); }}
                         onBlur={() => { if (snipRec === i) cancelKey(); }}
-                        aria-label={snipRec === i ? `为${title}按下字母或数字，Esc 取消` : `${title}：${snipKey(i)}，点击修改`}
+                        data-tip="按新键替换，Backspace 清空，Esc 取消"
+                        aria-label={snipRec === i ? `为${title}按下字母或数字，Esc 取消` : `${title}，${prefs.snipKeys[i] ? snipKey(i) : "未设置"}`}
                       >
-                        {snipRec === i ? "请按键…" : snipKey(i)}
-                      </button>
-                      <button
-                        className="icon-btn"
-                        disabled={!custom}
-                        onClick={() => assign(i, SNIP_KEY_DEFAULTS[i])}
-                        aria-label={`恢复「${title}」的默认按键`}
-                        data-tip={`恢复默认（${keyName(SNIP_KEY_DEFAULTS[i])}）`}
-                      >
-                        <RotateCcw size={13} strokeWidth={2} />
+                        {snipRec === i ? "…" : snipKey(i)}
                       </button>
                     </div>
                   );
                 })}
               </div>
-            </section>
-          ))}
+          </section>
         </div>
         {prefs.message && <small className="warn" role="alert">{prefs.message}</small>}
       </div>

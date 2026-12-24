@@ -35,6 +35,8 @@ mod snip;
 #[cfg(windows)]
 mod translate;
 #[cfg(windows)]
+mod overlay_tiles;
+#[cfg(windows)]
 mod table;
 #[cfg(windows)]
 mod update;
@@ -394,6 +396,7 @@ fn watch_main(w: &tauri::WebviewWindow) {
                 pdf::close_all();
                 paddle::unload();
                 trim_memory_soon();
+                if let Some(worker) = UPDATE_WORKER.get() { worker.unpark(); }
             }
             _ => {}
         });
@@ -576,7 +579,7 @@ fn tray_menu(app: &AppHandle) {
                 }
             }
             TRAY_OPEN => open_main(&handle),
-            TRAY_SHOT => snip::trigger(),
+            TRAY_SHOT => { snip::trigger(); }
             TRAY_RECORDS => {
                 let _ = open_record_dir(handle);
             }
@@ -619,7 +622,12 @@ fn remember_release(app: &AppHandle, r: &update::Release) -> Option<serde_json::
         *UPDATE.lock().unwrap() = None;
         return None;
     }
-    *UPDATE.lock().unwrap() = Some(r.clone());
+    let mut pending = UPDATE.lock().unwrap();
+    if let Some(old) = pending.as_ref().filter(|old| old.matches(r)) {
+        return serde_json::to_value(old).ok();
+    }
+    *pending = Some(r.clone());
+    drop(pending);
     show_update_in_tray(app, &r.version);
     serde_json::to_value(r).ok()
 }
@@ -677,6 +685,7 @@ async fn update_install(app: AppHandle, confirmed: u32) -> Result<(), String> {
 
 #[cfg(windows)]
 fn translate_file(app: &AppHandle) -> Option<PathBuf> {
+    if test_only().is_ok() { return Some(std::env::temp_dir().join("cathide-test-translate.json")); }
     app.path().app_local_data_dir().ok().map(|d| d.join("translate.json"))
 }
 
@@ -703,7 +712,8 @@ struct TranslateState {
 #[cfg(windows)]
 fn translate_state() -> TranslateState {
     let c = translate::config();
-    TranslateState { ai_ocr: c.ai_ocr, provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key: translate::load_key().is_some_and(|k| !k.is_empty()) }
+    let has_key = translate::load_key(&c.base_url).is_some_and(|k| !k.is_empty());
+    TranslateState { ai_ocr: c.ai_ocr, provider: c.provider, base_url: c.base_url, model: c.model, target: c.target, thinking: c.thinking, has_key }
 }
 
 #[tauri::command]
@@ -724,56 +734,48 @@ fn store_translation(app: &AppHandle, c: translate::Config) -> TranslateState {
 /// Saves the service settings; `key`: None keeps the saved key, "" deletes it.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn set_translate_config(app: AppHandle, provider: String, base_url: String, model: String, target: String, thinking: bool, key: Option<String>) -> Result<TranslateState, String> {
+fn set_translate_config(app: AppHandle, provider: String, base_url: String, model: String, target: String, thinking: bool, ai_ocr: bool, key: Option<String>) -> Result<TranslateState, String> {
     #[cfg(windows)]
     {
         let target = if ["zh", "en", "ja", "ko"].contains(&target.as_str()) { target } else { "zh".into() };
         let now = translate::config();
-        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking, ai_ocr: now.ai_ocr };
-        if let Some(key) = key {
-            translate::save_key(key.trim())?;
+        let c = translate::Config { provider: if provider == "custom" { provider } else { "bilibili".into() }, base_url: base_url.trim().into(), model: model.trim().into(), target, thinking, ai_ocr };
+        if c.provider == "custom" {
+            translate::endpoint(&c.base_url, "chat/completions")?;
         }
+        if c.base_url != now.base_url || key.is_some() {
+            translate::migrate_key(&now.base_url)?;
+        }
+        if let Some(key) = key { translate::save_key(&c.base_url, key.trim())?; }
         Ok(store_translation(&app, c))
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, provider, base_url, model, target, thinking, key);
-        Err("这个平台暂不支持翻译".into())
-    }
-}
-
-/// AI 识别 on or off.
-#[tauri::command]
-fn set_ai_ocr(app: AppHandle, on: bool) -> Result<TranslateState, String> {
-    #[cfg(windows)]
-    {
-        let c = translate::Config { ai_ocr: on, ..translate::config() };
-        Ok(store_translation(&app, c))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (app, on);
+        let _ = (app, provider, base_url, model, target, thinking, ai_ocr, key);
         Err("这个平台暂不支持翻译".into())
     }
 }
 
 /// The models the custom service offers (with the saved key), for the settings' picker.
 #[tauri::command]
-async fn translate_models(base_url: String) -> Result<Vec<String>, String> {
+async fn translate_models(base_url: String, key: Option<String>) -> Result<Vec<String>, String> {
     #[cfg(windows)]
-    return on_own_thread(move || translate::models(&base_url)).await;
+    return on_own_thread(move || translate::models(&base_url, key)).await;
     #[cfg(not(windows))]
     {
-        let _ = base_url;
+        let _ = (base_url, key);
         Err("这个平台暂不支持翻译".into())
     }
 }
 
-/// 测试: translates a fixed English sentence with the current settings.
+/// Test an unsaved draft without changing the live service or credentials.
 #[tauri::command]
-async fn translate_test() -> Result<String, String> {
+async fn translate_test(draft: serde_json::Value, key: Option<String>, picture: Option<String>) -> Result<String, String> {
     #[cfg(windows)]
-    return on_own_thread(|| translate::translate("Hello! This is a translation test from CatHide.").map(|r| r.text)).await;
+    return on_own_thread(move || {
+        let cfg = serde_json::from_value(draft).map_err(|_| "请检查翻译设置")?;
+        translate::probe(&cfg, key, picture)
+    }).await;
     #[cfg(not(windows))]
     Err("这个平台暂不支持翻译".into())
 }
@@ -835,17 +837,7 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
                 return Err("图里没有识别到文字".to_string());
             }
             let texts: Vec<String> = paras.iter().map(|p| p.text.clone()).collect();
-            let blocks: Vec<serde_json::Value> = paras
-                .iter()
-                .map(|p| {
-                    let (bg, fg, busy) = translate::colours_of(&rgba, w, h, &p.rect, p.row_h);
-                    // The picture there with the text taken out, and how the text looked.
-                    let look = erase::look(&rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
-                    let patch = look.patch.as_ref().and_then(|pt| encode_png(pt.w as u32, pt.h as u32, &pt.rgba).ok().map(|png| serde_json::json!({ "x": pt.x, "y": pt.y, "w": pt.w, "h": pt.h, "png": translate::base64(&png) })));
-                    let lines: Vec<[f32; 4]> = if p.vertical { Vec::new() } else { p.lines.iter().map(|l| [l.x, l.y, l.w, l.h]).collect() };
-                    serde_json::json!({ "x": p.rect.x, "y": p.rect.y, "w": p.rect.w, "h": p.rect.h, "rows": p.rows, "rowH": p.row_h, "text": p.text, "bg": look.bg, "fg": look.fg, "busy": busy, "lines": lines, "bold": look.bold, "align": look.align.name(), "patch": patch })
-                })
-                .collect();
+            let blocks: Vec<_> = paras.iter().map(|p| overlay_tiles::style(&rgba, w, h, p, (0, 0))).collect();
             let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
             let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), Some((rgba, w, h)), &|so_far| {
                 window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far })).is_ok()
@@ -856,6 +848,55 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
     }
     #[cfg(not(windows))]
     Err("这个平台暂不支持翻译".into())
+}
+
+#[tauri::command]
+async fn read_overlay_strip(request: Request<'_>) -> Result<serde_json::Value, String> {
+    let origin = (header_u32(&request, "x-left")?, header_u32(&request, "x-top")?);
+    let (rgba, w, h) = rgba_of(&request)?;
+    #[cfg(windows)]
+    {
+        let pixels = rgba.clone();
+        on_own_thread(move || overlay_tiles::read(pixels, w, h, origin)).await
+    }
+    #[cfg(not(windows))]
+    { let _ = (origin, rgba, w, h); Err("仅支持 Windows".into()) }
+}
+
+#[tauri::command]
+async fn plan_overlay(rows: Vec<([f32; 4], String, bool)>, target: Option<String>) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    return on_own_thread(move || overlay_tiles::plan(rows, target.as_deref())).await;
+    #[cfg(not(windows))]
+    { let _ = (rows, target); Err("仅支持 Windows".into()) }
+}
+
+#[tauri::command]
+async fn translate_overlay_batch(
+    window: tauri::WebviewWindow, texts: Vec<String>, target: String, images: Vec<String>,
+    revision: u32, job: u32, batch: u32,
+) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    return on_own_thread(move || {
+        let cfg = translate::config();
+        if translate::revision() != revision { return Err("翻译设置已变化，请重新翻译".into()); }
+        let images = if cfg.provider == "custom" && cfg.ai_ocr {
+            if images.is_empty() || images.iter().any(|url| !url.starts_with("data:image/png;base64,")) {
+                return Err("识图分段不完整，请重试".into());
+            }
+            let parts = images.into_iter().map(|url| serde_json::json!({
+                "type": "image_url", "image_url": { "url": url }
+            })).collect();
+            Some(serde_json::Value::Array(parts))
+        } else { None };
+        let (done, target, provider) = translate::translate_prepared(&cfg, &texts, Some(&target), images, &|so_far| {
+            translate::revision() == revision && window.emit_to(window.label(), "translate-tile-partial",
+                serde_json::json!({ "job": job, "batch": batch, "translated": so_far })).is_ok()
+        })?;
+        Ok(serde_json::json!({ "translated": done, "target": target, "provider": provider }))
+    }).await;
+    #[cfg(not(windows))]
+    { let _ = (window, texts, target, images, revision, job, batch); Err("仅支持 Windows".into()) }
 }
 
 /// Opens the release page (or another page of this repository) in the browser.
@@ -879,7 +920,10 @@ fn now_secs() -> u64 {
 fn idle_windows(app: &AppHandle) -> bool {
     use std::sync::atomic::Ordering::Acquire;
     !record::active() && !HAS_IMAGES.load(Acquire)
-        && UNEXPORTED.load(Acquire) == 0 && app.webview_windows().is_empty()
+        && UNEXPORTED.load(Acquire) == 0
+        // A dismissed selection popup is cached invisibly for five minutes.
+        // A visible/pinned popup and every editor or preview still protect work.
+        && app.webview_windows().iter().all(|(label, w)| label == "popup" && !w.is_visible().unwrap_or(true))
         && PENDING.lock().unwrap().is_empty() && CAPTURES.lock().unwrap().is_empty()
         && LONG.lock().unwrap().is_none()
 }
@@ -901,30 +945,67 @@ impl InstallError {
 }
 
 #[cfg(windows)]
+fn stage_update(app: &AppHandle, release: &update::Release, stage: update::Stage) {
+    if release.set_stage(stage) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.emit("update-background", release);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn background_enabled(app: &AppHandle, release: &update::Release) -> bool {
+    let p = Prefs::load(app);
+    p.auto_update && p.background_install &&
+        UPDATE.lock().unwrap().as_ref().is_some_and(|latest| latest.matches(release))
+}
+
+#[cfg(windows)]
 fn install_release(app: &AppHandle, release: &update::Release, confirmed: Option<u32>) -> Result<(), InstallError> {
     use InstallError::{Busy, Failed};
+    let automatic = confirmed.is_none();
     let ready = || {
         if record::active() { return Err(Busy("请先结束录屏，再更新")); }
         if UNEXPORTED.load(std::sync::atomic::Ordering::Acquire) > confirmed.unwrap_or(0) {
             return Err(Busy("有新的修改尚未导出，请先保存后再更新"));
         }
-        if confirmed.is_none() {
-            let p = Prefs::load(app);
-            if !p.auto_update || !p.background_install || !idle_windows(app) {
-                return Err(Busy("已推迟后台更新"));
-            }
+        if !UPDATE.lock().unwrap().as_ref().is_some_and(|r| r.matches(release)) {
+            return Err(Busy("版本已变化，请重新检查"));
+        }
+        if automatic && (!background_enabled(app, release) || !idle_windows(app)) {
+            return Err(Busy("空闲后自动安装"));
         }
         Ok(app.get_webview_window("main").is_none())
     };
-    ready()?;
+    // Prefetch in the background even while the settings window is open.
+    // Do not keep hashing a staged file while the user is editing or recording.
+    let staged = release.stage() == update::Stage::Ready;
+    if !automatic || staged { ready()?; }
+    if automatic && !background_enabled(app, release) { return Err(Busy("已暂停更新")); }
+    if automatic && !staged { stage_update(app, release, update::Stage::Fetching { done: 0 }); }
     let package = update::prepare(release, |done, total| {
-        if confirmed.is_some() { let _ = app.emit("update-progress", [done, total]); }
-    }).map_err(Failed)?;
-    // Do not reserve while downloading or hashing: work started then has priority.
+        if !automatic {
+            let _ = app.emit("update-progress", [done, total]);
+        } else {
+            if !background_enabled(app, release) { return false; }
+            if !staged { stage_update(app, release, update::Stage::Fetching { done }); }
+        }
+        true
+    }).map_err(|reason| {
+        if automatic {
+            if !background_enabled(app, release) {
+                stage_update(app, release, update::Stage::Available);
+                return Busy("已暂停更新");
+            }
+            stage_update(app, release, update::Stage::Retry);
+        }
+        Failed(reason)
+    })?;
+    if automatic { stage_update(app, release, update::Stage::Ready); }
+    // Reserve only during the swap. New work takes priority over the download.
     let reservation = GATE.reserve().ok_or(Busy("操作进行中，请稍后更新"))?;
     let tray = ready()?;
     package.install(tray).map_err(Failed)?;
-    // No further activity may start in this process once the successor exists.
     std::mem::forget(reservation);
     if snip::helper_active() { snip::helper_off(); }
     Ok(())
@@ -1006,15 +1087,18 @@ fn auto_check(app: &AppHandle) {
             }
             if !p.background_install { retry.reset(); continue; }
             let Some(r) = UPDATE.lock().unwrap().clone() else { continue };
-            if !GATE.idle() || !idle_windows(&app) {
+            if r.stage() == update::Stage::Ready && (!GATE.idle() || !idle_windows(&app)) {
                 retry.reset();
-                wait = 5;
+                wait = 15;
                 continue;
             }
             match install_release(&app, &r, None) {
                 Ok(()) => { app.exit(0); return; }
                 Err(InstallError::Busy(_)) => { retry.reset(); wait = 5; }
-                Err(InstallError::Failed(_)) => wait = retry.next_delay(),
+                Err(InstallError::Failed(_)) => {
+                    stage_update(&app, &r, update::Stage::Retry);
+                    wait = retry.next_delay();
+                }
             }
         }
     });
@@ -1046,6 +1130,19 @@ fn send_capture(app: &AppHandle, png: Vec<u8>, marks: &[snip::PixelMark], scroll
     }
     open_main(app);
     Ok(())
+}
+
+/// The home button uses the same native overlay as the tray and F1. It also
+/// works when the user cleared F1 or another application owns the hotkey.
+#[tauri::command]
+fn start_capture(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    if window.label() == "main" && window.is_visible().unwrap_or(false) && snip::trigger() {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    Err("无法启动截图".into())
 }
 
 #[tauri::command]
@@ -1938,6 +2035,8 @@ fn app_prefs(app: AppHandle) -> PrefsState {
 #[tauri::command]
 fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, String> {
     let mut p = Prefs::load(&app);
+    #[cfg(windows)]
+    let auto_was_on = p.background_install && p.auto_update;
     match name.as_str() {
         "tray" => p.tray = on,
         "autoUpdate" => {
@@ -1954,6 +2053,10 @@ fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, St
     }
     p.save(&app);
     p.apply(&app);
+    #[cfg(windows)]
+    if !auto_was_on && p.auto_update && p.background_install && UPDATE.lock().unwrap().is_none() {
+        *CHECK_STAMP.lock().unwrap() = Some(update::CheckStamp::Regular(0));
+    }
     #[cfg(windows)]
     if let Some(worker) = UPDATE_WORKER.get() { worker.unpark(); }
     Ok(prefs_state(&p))
@@ -1984,7 +2087,10 @@ fn valid_snip_keys(k: &[u16]) -> bool {
 }
 
 fn unique_letters(k: &[u16]) -> bool {
-    k.iter().all(|&v| (b'A' as u16..=b'Z' as u16).contains(&v) || (b'0' as u16..=b'9' as u16).contains(&v)) && k.iter().enumerate().all(|(i, v)| !k[..i].contains(v))
+    // Zero means deliberately unbound. Only assigned letters/digits must be unique.
+    k.iter().enumerate().all(|(i, &v)| {
+        v == 0 || (matches!(v, 48..=57 | 65..=90) && !k[..i].contains(&v))
+    })
 }
 
 fn snip_keys_of(p: &Prefs) -> Vec<u16> {
@@ -1997,8 +2103,7 @@ fn snip_keys_of(p: &Prefs) -> Vec<u16> {
     }
 }
 
-/// The screenshot overlay's own keys (识别文字, 翻译, 贴图, 长截图, 录屏, 精修, 自动打码): seven different
-/// letters or digits; the defaults are not stored.
+/// Eight overlay actions. A zero disables one key and an empty stored list restores all defaults.
 #[tauri::command]
 fn set_snip_keys(app: AppHandle, keys: Vec<u16>) -> Result<PrefsState, String> {
     if !valid_snip_keys(&keys) {
@@ -2079,6 +2184,7 @@ struct Hotkey {
 
 impl Hotkey {
     fn file(app: &AppHandle) -> Option<PathBuf> {
+        if test_only().is_ok() { return Some(std::env::temp_dir().join("cathide-test-hotkey.json")); }
         app.path().app_local_data_dir().ok().map(|d| d.join("hotkey.json"))
     }
 
@@ -2091,6 +2197,7 @@ impl Hotkey {
 
     /// The 划词翻译 hotkey: default Ctrl+Alt+D (Alt+D alone is the browsers' address bar).
     fn selection_file(app: &AppHandle) -> Option<PathBuf> {
+        if test_only().is_ok() { return Some(std::env::temp_dir().join("cathide-test-selection-hotkey.json")); }
         app.path().app_local_data_dir().ok().map(|d| d.join("selection-hotkey.json"))
     }
 
@@ -2697,7 +2804,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![ink::get_ink, ink::set_ink, palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![ink::get_ink, ink::set_ink, palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, start_capture, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, read_overlay_strip, plan_overlay, translate_overlay_batch, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -2796,6 +2903,18 @@ mod screenshot_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn unassigned_capture_keys_survive_restart_without_disabling_clicks() {
+        let keys = vec![0, 0, 80, 76, 0, 69, 65, 0];
+        let p = Prefs { snip_keys: keys.clone(), ..Default::default() };
+        let stored: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert!(valid_snip_keys(&keys));
+        assert_eq!(stored.snip_keys().as_slice(), keys);
+        assert!(valid_snip_keys(&[0; 8]));
+        assert!(!valid_snip_keys(&[65, 65, 0, 0, 0, 0, 0, 0]));
+        assert!(!valid_snip_keys(&[127, 0, 0, 0, 0, 0, 0, 0]));
+    }
 
     #[test]
     fn shared_mask_key_preserves_working_bindings_and_repairs_editor_collisions() {

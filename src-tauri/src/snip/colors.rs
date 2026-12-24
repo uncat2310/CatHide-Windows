@@ -340,11 +340,12 @@ impl Overlay {
         );
         let old = SelectObject(dc, self.font.into());
         SetBkMode(dc, TRANSPARENT);
-        let key = keys()[K_COLOR] as u8 as char;
+        let key = keys()[K_COLOR];
         let text = if self.picker.failed {
             "复制失败".into()
         } else {
-            format!("{}  ·  {key}", value(self.pixel(p.x, p.y), 0))
+            let color = value(self.pixel(p.x, p.y), 0);
+            if key == 0 { color } else { format!("{color}  ·  {}", key as u8 as char) }
         };
         label(
             dc,

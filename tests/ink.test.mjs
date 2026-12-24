@@ -98,3 +98,20 @@ test("masking and local erasure survive native handoff in order", () => {
     assert.throws(() => decode([{ ...marks[0], ...patch }]));
   }
 });
+
+import { draggedIndex } from "../src/lib/segmentDrag.ts";
+
+test("tool drag preview follows the held lens through all tools at every editor scale", () => {
+  for (const scale of [0.8, 0.9, 1, 1.25, 1.5, 2]) {
+    const step = 58 * scale;
+    for (const origin of [0, 1, 2, 3, 4]) {
+      for (const i of [0, 1, 2, 3, 4, 3, 0]) {
+        for (const delta of [-0.49, 0, 0.49]) {
+          assert.equal(draggedIndex(origin, (i - origin + delta) * step, step, 5), i);
+        }
+      }
+    }
+    assert.equal(draggedIndex(2, -1000, step, 5), 0);
+    assert.equal(draggedIndex(2, 1000, step, 5), 4);
+  }
+});

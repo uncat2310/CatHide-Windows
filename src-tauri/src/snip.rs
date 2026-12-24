@@ -324,13 +324,9 @@ pub fn test_picker() {
     TEST_AUTO.store(true, Ordering::Relaxed);
 }
 
-pub fn trigger() {
+pub fn trigger() -> bool {
     let t = THREAD.load(Ordering::Relaxed);
-    if t != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(t, WM_APP_SNIP, WPARAM(0), LPARAM(0));
-        }
-    }
+    t != 0 && unsafe { PostThreadMessageW(t, WM_APP_SNIP, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -806,11 +802,12 @@ fn tip_text(item: Item, tip: &str) -> String {
         return if keys().contains(&(key as u16)) { tip.to_owned() } else { format!("{tip} ({key})") };
     }
     let Some(k) = key_of(item) else { return tip.to_string() };
-    let now = keys()[k] as u8 as char;
+    let code = keys()[k];
+    let suffix = if code == 0 { String::new() } else { format!(" ({})", code as u8 as char) };
     if item == Item::Record && crate::record::active() {
-        return format!("结束录屏 ({now})");
+        return format!("结束录屏{suffix}");
     }
-    tip.replacen(&format!("({})", KEY_DEFAULTS[k] as u8 as char), &format!("({now})"), 1)
+    tip.replacen(&format!(" ({})", KEY_DEFAULTS[k] as u8 as char), &suffix, 1)
 }
 
 /// 画笔 箭头 模糊 橡皮擦 | 撤销 | 自动打码 识别文字 翻译 取色 贴图 长截图 录屏 保存 精修 | ✕ ✓ — None is a separator.
@@ -2645,6 +2642,7 @@ impl Overlay {
     }
 
     fn key(&mut self, vk: u16) {
+        if vk == 0 { return; }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let key = VIRTUAL_KEY(vk);

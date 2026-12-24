@@ -6,7 +6,8 @@ import { pixelCrop } from "./crop";
 import { blurRadius, blockSize, inStrip, isInk } from "./strokes";
 import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
-import { bakeInPlace } from "./inplace";
+import { bakeInPlace, requireTranslation, type InPlace } from "./inplace";
+import { sourceRows, type Region, type Tile } from "./overlayTiles";
 
 /** Pixel size of an export: the texture after rotation and crop. */
 export function outputSize(item: ImageItem): [number, number] {
@@ -92,8 +93,8 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
 }
 
 /** Limit extra decoding to images within the long-capture budget. */
-export function canUseSourcePixels(item: ImageItem, maxTextureSize: number, translated: boolean) {
-  if (!item.source || item.doc || translated || item.width * item.height > 134_217_728) return false;
+export function canUseSourcePixels(item: ImageItem, maxTextureSize: number) {
+  if (!item.source || item.doc || item.width * item.height > 134_217_728) return false;
   if (item.width === item.texWidth && item.height === item.texHeight) return false;
   return !item.strokes.length || (item.width <= maxTextureSize && (item.scrollCapture || item.height > item.width * 2.5));
 }
@@ -146,27 +147,66 @@ async function drawStrips(
   }
 }
 
-/** The translation layer is positioned in overview pixels. Its regular
- * compositor remains responsible for exports with a live translation. */
-export async function encodeSourceCrop(
-  renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, source: Blob,
-  format: ExportFormat, exif: Uint8Array | null,
+/** Decode once. Only masked, cropped pixels are handed to the OCR reader.
+ * The overlap for OCR is independent of the blur/mosaic kernel overlap. */
+export async function readSourceTiles<T>(
+  renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, tiles: Tile[],
+  active: () => boolean, read: (pixels: Uint8Array, tile: Tile) => Promise<T>,
 ) {
-  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
+  const bitmap = await createImageBitmap(item.source!, { imageOrientation: "from-image" });
   try {
     if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
-    const { out, g, first, end } = outputCanvas(bitmap, item, format === "jpeg");
-    if (item.strokes.length) await drawStrips(renderer, compositor, item, bitmap, g, first, end);
-    else g.drawImage(bitmap, 0, 0);
-    return await encodeCanvas(out, format, exif);
+    const results: T[] = [];
+    for (const tile of tiles) {
+      if (!active()) throw new Error("翻译已取消");
+      const { out, g, first, end } = outputCanvas(bitmap, item, false, tile);
+      try {
+        if (item.strokes.length) await drawStrips(renderer, compositor, item, bitmap, g, first, end);
+        else g.drawImage(bitmap, 0, 0);
+        const { data } = g.getImageData(0, 0, out.width, out.height);
+        out.width = 0;
+        if (!active()) throw new Error("翻译已取消");
+        results.push(await read(new Uint8Array(data.buffer), tile));
+      } finally {
+        out.width = 0;
+      }
+    }
+    return results;
   } finally {
     bitmap.close();
   }
 }
 
-function outputCanvas(full: OffscreenCanvas | ImageBitmap, item: ImageItem, white: boolean) {
+/** Keep original pixels while baking the same live translation the user saw. */
+export async function encodeSourceCrop(
+  renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, source: Blob,
+  format: ExportFormat, exif: Uint8Array | null, expected: InPlace | undefined,
+) {
+  requireTranslation(item.id, expected);
+  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
+  try {
+    if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
+    const { out, g, first, end } = outputCanvas(bitmap, item, format === "jpeg");
+    try {
+      if (item.strokes.length) await drawStrips(renderer, compositor, item, bitmap, g, first, end);
+      else g.drawImage(bitmap, 0, 0);
+      requireTranslation(item.id, expected);
+      bakeInPlace(out, item.id);
+      return await encodeCanvas(out, format, exif);
+    } finally {
+      out.width = 0;
+    }
+  } finally {
+    bitmap.close();
+  }
+}
+
+function outputCanvas(full: OffscreenCanvas | ImageBitmap, item: ImageItem, white: boolean, tile?: Region) {
   const { width: w, height: h } = full;
-  const { x, y, width, height, first, end } = pixelCrop(w, h, item.rotation, item.crop);
+  const crop = pixelCrop(w, h, item.rotation, item.crop);
+  const { width, height } = tile ?? crop;
+  const x = crop.x + (tile?.x ?? 0), y = crop.y + (tile?.y ?? 0);
+  const { first, end } = sourceRows(h, item.rotation, { x, y, width, height });
   const out = new OffscreenCanvas(width, height);
   const g = out.getContext("2d");
   if (!g) throw new Error("无法绘制图片");

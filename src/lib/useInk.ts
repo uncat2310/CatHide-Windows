@@ -77,9 +77,12 @@ export function useInk(tool: Tool, width = 1000, height = 1000) {
     clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(flush, 180);
   }, [flush]);
+  const widthFor = (t: Tool) => {
+    if (t === "mosaic" || t === "rectangle") return settings.mask ?? DEFAULT_BRUSH;
+    if (t === "eraser") return settings.eraser ?? DEFAULT_ERASER;
+    return settings[t] ?? inkPixels(legacy, width, height, t);
+  };
   const key = tool === "rectangle" || tool === "mosaic" ? "mask" : tool;
-  const inkWidth = settings[key] ?? (key === "mask" ? DEFAULT_BRUSH
-    : key === "eraser" ? DEFAULT_ERASER : inkPixels(legacy, width, height, key));
   const selected = settings[key];
   const setInkWidth = useCallback((px: number) => {
     const width = key === "mask" || key === "eraser" ? clampBrush(px) : clampInk(px);
@@ -88,5 +91,5 @@ export function useInk(tool: Tool, width = 1000, height = 1000) {
   const setCurved = useCallback((curved: boolean) => {
     if (curved !== settings.curved) change({ curved });
   }, [change, settings.curved]);
-  return { inkWidth, setInkWidth, curved: settings.curved, setCurved };
+  return { inkWidth: widthFor(tool), widthFor, setInkWidth, curved: settings.curved, setCurved };
 }

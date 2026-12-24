@@ -6,6 +6,7 @@ export interface Release {
   page: string;
   notes: string;
   exe_size: number;
+  stage: { kind: "available" | "ready" | "retry" } | { kind: "fetching"; done: number };
 }
 
 interface Check {
@@ -32,12 +33,17 @@ export function useUpdate(focusUpdate = false, newVersion: string | null = null)
   useEffect(() => {
     if (!inTauri) return;
     let active = true;
-    void invoke<Check>("update_pending").then(({ release }) => {
+    const refresh = (release: Release | null) => {
       if (active && release) {
         setState(prev => prev.kind === "checking" || prev.kind === "downloading" ? prev : { kind: "available", release });
       }
-    }, () => undefined);
-    return () => { active = false; };
+    };
+    const subscription = import("@tauri-apps/api/event").then(async ({ listen }) => {
+      const off = await listen<Release>("update-background", e => refresh(e.payload));
+      if (active) void invoke<Check>("update_pending").then(({ release }) => refresh(release), () => undefined);
+      return off;
+    });
+    return () => { active = false; void subscription.then(off => off()); };
   }, [focusUpdate, newVersion]);
 
   const check = useCallback(async () => {
@@ -45,6 +51,10 @@ export function useUpdate(focusUpdate = false, newVersion: string | null = null)
     try {
       const c = await invoke<Check>("update_check");
       setState(c.release ? { kind: "available", release: c.release } : { kind: "latest" });
+      if (c.release) {
+        const current = await invoke<Check>("update_pending");
+        if (current.release) setState(prev => prev.kind === "available" ? { kind: "available", release: current.release! } : prev);
+      }
     } catch (e) {
       setState({ kind: "error", message: String(e) });
     }
