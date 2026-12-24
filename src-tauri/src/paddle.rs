@@ -97,6 +97,7 @@ fn korean_installed(dir: &Path) -> bool {
 
 struct Engine {
     det: ort::session::Session,
+    last_detection: Option<(ImageKey, Vec<TextBox>)>,
     rec: ort::session::Session,
     /// CTC classes: blank, the model's characters, space.
     chars: Vec<String>,
@@ -112,7 +113,7 @@ static RUNTIME: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 fn load(dir: &Path) -> Result<Engine, String> {
     let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
     let (rec, chars) = reader(dir.join("rec.onnx"))?;
-    Ok(Engine { det, rec, chars, ko: None, last_use: std::time::Instant::now() })
+    Ok(Engine { det, last_detection: None, rec, chars, ko: None, last_use: std::time::Instant::now() })
 }
 
 fn session(path: PathBuf) -> Result<ort::session::Session, String> {
@@ -173,27 +174,53 @@ fn prepare<'a>(dir: &Path, bgra: &'a [u8], width: u32, height: u32) -> Result<(s
         *guard = Some(load(dir)?);
     }
     guard.as_mut().unwrap().last_use = std::time::Instant::now();
-    static WATCH: std::sync::Once = std::sync::Once::new();
-    WATCH.call_once(|| {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            if let Ok(mut slot) = ENGINE.try_lock() {
-                if slot.as_ref().is_some_and(|e| e.last_use.elapsed().as_secs() >= 120) {
-                    let old = slot.take();
-                    drop(slot);
-                    drop(old);
-                }
-            }
-        });
-    });
+    crate::watch_idle_caches();
     Ok((guard, img))
+}
+
+pub(crate) fn unload_idle() {
+    if let Ok(mut slot) = ENGINE.try_lock() {
+        if slot.as_ref().is_some_and(|e| e.last_use.elapsed().as_secs() >= 45) {
+            let old = slot.take();
+            drop(slot);
+            drop(old);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ImageKey(usize, usize, [u8; 32]);
+
+impl ImageKey {
+    fn from_image(img: &Image) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        // Skip hashing long pages: the detector downsamples them anyway.
+        (img.px.len() <= 24 << 20).then(|| Self(img.w, img.h, Sha256::digest(img.px).into()))
+    }
+}
+
+impl Engine {
+    /// The editor, quick masks and translation share just the last text
+    /// geometry. No screenshot, recognized strings or additional files.
+    fn locate(&mut self, img: &Image) -> Result<Vec<TextBox>, String> {
+        let key = ImageKey::from_image(img);
+        if let (Some(id), Some((last, boxes))) = (&key, &self.last_detection) {
+            if last == id { return Ok(boxes.clone()); }
+        }
+        self.last_detection = None;
+        let boxes = detect(&mut self.det, img).map_err(|e| format!("文字检测失败：{e}"))?;
+        if boxes.len() <= 4096 {
+            self.last_detection = key.map(|id| (id, boxes.clone()));
+        }
+        Ok(boxes)
+    }
 }
 
 /// Text lines in a BGRA image (top row first), in image pixels.
 pub fn recognize(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<Vec<Line>, String> {
     let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
-    let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
+    let boxes = engine.locate(&img)?;
     read_detected(engine, &img, &boxes)
 }
 
@@ -207,7 +234,7 @@ fn read_detected(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> Result<
 pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<(Vec<Rect>, Vec<TextBox>), String> {
     let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
-    let boxes = detect(&mut engine.det, &img).map_err(|e| format!("文字检测失败：{e}"))?;
+    let boxes = engine.locate(&img)?;
     let rects = boxes
         .iter()
         .map(|b| {
@@ -715,6 +742,17 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detection_identity_includes_shape_and_every_pixel() {
+        let mut px = [255; 4 * 40 * 20];
+        let key = |buf: &[u8], w, h| ImageKey::from_image(&Image::from_bgra(buf, w, h).unwrap()).unwrap();
+        let first = key(&px, 40, 20);
+        assert!(first == key(&px, 40, 20));
+        assert!(first != key(&px, 20, 40));
+        px[4 * 40 * 20 - 4] = 13;
+        assert!(first != key(&px, 40, 20));
+    }
 
     #[test]
     fn detector_sampling_matches_reference_including_edges() {

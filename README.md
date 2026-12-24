@@ -8,7 +8,7 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.19/CatHide-v3.4.19-Windows-x64.zip)　·　[3.4.19 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.20/CatHide-v3.4.20-Windows-x64.zip)　·　[3.4.20 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="浅色精修窗口里，一张电子船票的乘客姓名、手机号和订单号已用纯色盖住，红色箭头指向出发时间">
 
@@ -16,7 +16,16 @@
 
 ## 从一次截图开始
 
-在 Windows 10 / 11 x64 上双击运行 `CatHide.exe`。按 `F1` 冻结屏幕，拖出选区，或单击选中整个窗口。已有图片或 PDF 可以直接拖进主窗口。
+在 Windows 10 / 11 x64 上双击运行 `CatHide.exe`。按 `F1` 冻结屏幕，拖出选区，或单击选中窗口。**截图默认按原像素保存或复制无损 PNG**，复制时同时提供位图。已有图片或 PDF 可以直接拖进主窗口。
+
+<details>
+<summary>首次使用和快捷键</summary>
+
+欢迎页可设置截图键、开机启动和常驻托盘。在设置里可重新打开欢迎页。`Tab` 切换控件，`Esc` 关闭。
+
+<img src="docs/screenshots/welcome.png" width="720" alt="欢迎页显示截图功能键和常用设置">
+
+</details>
 
 | 想做什么 | 默认按键 | 接下来 |
 | --- | --- | --- |
@@ -66,7 +75,7 @@
 - 联系方式和个人信息包括电话、邮箱、地址、姓名、生日、车牌、微信号和 QQ 号等。
 - 证件与交易信息包括身份证件、护照、银行卡、订单号、运单号、学号、工号、二维码和条形码等。
 - 识别结果受清晰度和上下文影响。没有标签的人名、密集小字或特殊排版有可能漏识别或误选。
-- 快捷打码和精修共用本地规则，结合 Windows OCR、PaddleOCR 和二维码 / 条码识别。正式版内置识别组件，首次启动自动解包和校验，约占 67 MB 磁盘空间。模型按需加载，闲置约两分钟后释放。
+- 快捷打码和精修共用本地规则，结合 Windows OCR、PaddleOCR 和二维码 / 条码识别。正式版内置识别组件，首次启动自动解包和校验，约占 67 MB 磁盘空间。模型按需加载，闲置约 45–60 秒后释放。
 
 </details>
 
@@ -84,9 +93,13 @@
 
 ## 翻译与 AI 识图
 
-图片、长截图或 PDF 页面打开后，按 `T` 在原文位置看译文。软件在本机定位段落、修补背景，再按原来的位置排版。按住 `\` 对照原文，或在精修里打开「列表」逐段查看。**译文显示时，复制和导出会带上译文。**
+框选后按 `T`，译文直接回填到选区。精修中的图片、长截图或 PDF 页面也可按 `T`。按住 `\` 看原文，或在精修里打开「列表」逐段对照。译文逐步显示，完成后才能复制或导出译图。
 
-只翻译几句话时，在其他应用里选中文字，按 `Ctrl+Alt+D`。弹窗会逐步显示译文，修改原文后按 `Ctrl+Enter` 重译。可切换中文、英语、日语和韩语。
+短时间内重复识别同一选区可复用本机识别结果。哔哩哔哩的整页译文只在内存中复用约 45 秒，最多 4 页。请求遇到网关超时自动重试一次。
+
+**划词翻译**　在其他应用里选中文字，按 `Ctrl+Alt+D`。浮窗逐步显示译文，修改原文后按 `Ctrl+Enter` 重译。可切换中文、英语、日语和韩语。
+
+优先用 Windows UI 自动化读取选区。旧控件不提供文字接口时，会尝试复制选区并恢复剪贴板。密码框、空选区或无法安全恢复时，可直接在浮窗粘贴文字。
 
 ### 哪些内容会发给服务商？
 
@@ -193,7 +206,7 @@
 
 <p align="center"><img src="docs/screenshots/compress.png" width="520" alt="智能压缩示例，尺寸从 1728 × 972 缩小到 864 × 486，PNG 从 417 KB 减到 138 KB"></p>
 
-图中的 PNG 使用无损编码，但勾选「尺寸缩小一半」会减少像素。需要原始尺寸时请保留原分辨率。压缩复制产生的临时文件会在正常退出时清理。
+PNG 使用无损编码，JPEG 有损。勾选「尺寸缩小一半」会减少像素，文件不一定更小，保存前可比较实际大小。压缩复制产生的临时文件会在正常退出时清理。
 
 </details>
 
@@ -225,6 +238,8 @@
 ## 从源码构建
 
 Windows 后端使用 Rust，桌面框架为 Tauri 2，界面使用 React 和 TypeScript。PaddleOCR 模型由 ONNX Runtime 在本机推理，用户无需安装 Python。
+
+Windows 11 的截图工具栏使用 Windows Composition、Direct2D 和 DirectWrite。按钮悬停时只更新高亮，磨砂背景跟随系统透明效果。窗口和快捷键仍由 Win32 管理。Windows 10 或合成不可用时自动回退到兼容绘制。
 
 准备 Node.js 24、[Rust MSVC 工具链](https://www.rust-lang.org/tools/install)、Visual Studio C++ Build Tools 和 WebView2。在项目根目录运行以下命令。
 

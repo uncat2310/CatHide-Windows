@@ -4,6 +4,7 @@
    (.acrylic). */
 :root {
   --dark: 0;
+  --ease-out: cubic-bezier(0.2, 0.9, 0.25, 1);
   --canvas: #f6f7f9; /* MosaicCanvasView mat (0.965, 0.967, 0.976) */
   --surface: #fbfbfd; /* home screen (0.985, 0.985, 0.992) */
   --fg: #1d1d1f;
@@ -165,9 +166,9 @@ button:disabled { cursor: default; }
 .ui { position: fixed; inset: 0; pointer-events: none; }
 /* Glass is drawn on the canvas behind the page, so a dialog can't cover page content under it:
    hide everything but the title bar while one is open (its glass goes too, see Engine.collectShapes). */
-.ui.modal > :not(.titlebar, .scrim, .busy) { visibility: hidden; }
+.ui.modal > :not(.titlebar, .scrim, dialog, .busy) { visibility: hidden; }
 /* The overlay lets the canvas get the mouse; only real controls opt back in. */
-.titlebar, .bottom > *, .home > *, .scrim, .fatal, .crop-area { pointer-events: auto; }
+.titlebar, .bottom > *, .home > *, .scrim, dialog, .fatal, .crop-area { pointer-events: auto; }
 
 .divider { width: 1px; height: 16px; background: var(--fg-16); flex: none; }
 
@@ -324,7 +325,7 @@ button:disabled { cursor: default; }
 .swap-pane {
   grid-area: 1 / 1; display: flex; align-items: center; gap: 10px;
   opacity: 0; transform: scale(0.96); filter: blur(3px); pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.32s cubic-bezier(0.2, 0.9, 0.25, 1), filter 0.18s ease;
+  transition: opacity 0.18s ease, transform 0.32s var(--ease-out), filter 0.18s ease;
 }
 .swap-pane.on { opacity: 1; transform: none; filter: none; pointer-events: auto; transition-delay: 0.04s; }
 @media (prefers-reduced-motion: reduce) { .swap-pane { transition: opacity 0.12s; transform: none; filter: none; } }
@@ -428,15 +429,15 @@ button:disabled { cursor: default; }
 }
 .addt:hover { color: var(--fg); background: var(--fg-08); }
 /* Zoomed-in state: the Dock folds into a small capsule and pops back out. */
-.dock-pill { margin-top: 18px; border-radius: 999px; animation: dock-pop 0.32s cubic-bezier(0.2, 0.9, 0.3, 1.25); }
+.dock-pill { margin-top: 18px; border-radius: 999px; }
+.dock-pill, .dock.pop { animation: dock-pop 0.24s var(--ease-out); }
 .dock-pill button {
   display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 16px; border: 0; border-radius: 999px;
   background: transparent; color: var(--fg); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums;
   text-shadow: var(--halo); cursor: default; transition: transform 0.14s;
 }
 .dock-pill button:hover { transform: scale(1.04); }
-.dock.pop { animation: dock-pop 0.36s cubic-bezier(0.2, 0.9, 0.3, 1.15); }
-@keyframes dock-pop { from { opacity: 0; transform: translateY(10px) scale(0.92); } }
+@keyframes dock-pop { from { opacity: 0; transform: translateY(6px); } }
 .dock-fold {
   width: 28px; height: 44px; flex: none; border: 0; border-radius: 10px; background: transparent; color: var(--fg-65);
   display: grid; place-items: center; cursor: default;
@@ -608,7 +609,7 @@ button:disabled { cursor: default; }
 }
 .switch-row input[role="switch"]::after {
   content: ""; position: absolute; left: 2px; top: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 0.16s var(--ease-out);
 }
 .switch-row input[role="switch"]:checked { background: var(--accent); }
 .switch-row input[role="switch"]:checked::after { transform: translateX(16px); }
@@ -874,14 +875,15 @@ button:disabled { cursor: default; }
 
 /* Welcome page (first start) */
 .dialog.welcome, .dialog.compress { grid-auto-rows: max-content; }
-.dialog.welcome { width: min(524px, calc(100% - 48px)); max-height: calc(100% - 48px); text-align: left; gap: 16px; padding: 22px 24px 18px; }
+.dialog.welcome { width: min(480px, calc(100% - 48px)); max-height: calc(100% - 48px); text-align: left; gap: 18px; padding: 22px 24px 18px; border: none; margin: auto; color: inherit; }
+.dialog.welcome:not([open]) { display: none; }
+.dialog.welcome::backdrop { background: rgb(0 0 0 / 32%); }
 .welcome-head { display: flex; align-items: center; gap: 14px; }
 .welcome-head h2 { margin: 0; font-size: 19px; }
-.welcome-features { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.welcome-features li { display: flex; gap: 12px; align-items: flex-start; }
-.welcome-features i { flex: none; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
-.welcome-features b { display: block; font-size: 13px; }
-.welcome-features small { display: block; margin-top: 2px; font-size: 12.5px; line-height: 1.5; color: var(--fg-78); }
+.welcome-keys { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 7px; font-size: 13px; }
+.welcome-keys span { display: inline-flex; gap: 5px; align-items: center; }
+.welcome-keys span:first-child { color: var(--fg-78); }
+.welcome-keys kbd { display: grid; place-items: center; min-width: 21px; min-height: 21px; border-radius: 5px; font: inherit; font-weight: 600; background: var(--fg-08); }
 .welcome-foot { display: flex; justify-content: flex-end; }
 .welcome-foot .btn { min-width: 104px; min-height: 34px; }
 .settings-head .btn.link { margin-left: auto; margin-right: 6px; }
@@ -1022,7 +1024,8 @@ html.long-page #root { height: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   .tp-busy::after, .spin-row::before, .translate-panel { animation: none; }
-  .long-edge::before, .long-edge i, .settings .combo-arrow { transition: none; }
+  .long-edge::before, .long-edge i, .settings .combo-arrow,
+  .switch-row input[role="switch"], .switch-row input[role="switch"]::after { transition: none; }
 }
 
 /* OCR table. System scrollbars remain visible for wide sheets. */

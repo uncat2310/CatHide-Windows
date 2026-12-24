@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, X } from "lucide-react";
 import { ControlPill } from "./components/ControlPill";
 import { DropChoice } from "./components/DropChoice";
@@ -36,7 +36,7 @@ import { Palette } from "./components/Palette";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
 import { codeOfTarget, translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
-import { decodePatches, fitAll, fontFor, setLive, translatedText, type Block, type InPlace } from "./lib/inplace";
+import { decodePatches, fitAll, fontFor, releasePatches, setLive, translatedText, TranslationJobs, type Block, type InPlace } from "./lib/inplace";
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
 import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
@@ -694,53 +694,63 @@ export default function App() {
   // 原位翻译 (翻译 in the main window): each paragraph's translation painted over it, per image,
   // kept until closed and included in what is exported or copied.
   const [inPlace, setInPlace] = useState<Record<string, InPlace>>({});
-  useEffect(() => setLive(inPlace), [inPlace]);
-  const inPlaceJob = useRef(0);
+  useLayoutEffect(() => setLive(inPlace), [inPlace]);
+  const [jobs] = useState(() => new TranslationJobs());
   const closeInPlace = useCallback((id: string) => {
-    inPlaceJob.current++;
+    jobs.close(id);
     setInPlace((all) => {
       const { [id]: _gone, ...rest } = all;
       return rest;
     });
-  }, []);
+  }, [jobs]);
+  useLayoutEffect(() => {
+    const expired = jobs.prune(images);
+    if (expired.length) setInPlace((all) => {
+      const next = { ...all };
+      for (const id of expired) delete next[id];
+      return next;
+    });
+  }, [images, jobs]);
   const translateInPlace = useCallback(async (target?: TargetLang) => {
     const c = compositor.current;
     if (!item?.tex || !c) return;
     const id = item.id;
-    const job = ++inPlaceJob.current;
+    const job = jobs.start(item);
+    const active = () => jobs.current(id, job);
     closeTranslate();
     const [outW] = outputSize(item);
-    const put = (f: (v: InPlace) => InPlace) => job === inPlaceJob.current && setInPlace((all) => (all[id] ? { ...all, [id]: f(all[id]) } : all));
-    setInPlace((all) => ({ ...all, [id]: { status: "reading", blocks: [], translated: [], fits: [], lang: target ?? all[id]?.lang ?? "zh" } }));
-    const { listen } = await import("@tauri-apps/api/event");
-    const off = await listen<{ job: number; blocks?: Block[]; translated: (string | null)[] }>("translate-overlay-partial", (e) => {
-      if (e.payload.job !== job) return;
-      // The erased patches decode in the background (for exporting); then the state is new.
-      if (e.payload.blocks) void decodePatches(e.payload.blocks).then(() => put((v) => ({ ...v })));
-      put((v) => {
-        const blocks = e.payload.blocks ?? v.blocks;
-        const translated = e.payload.translated;
-        const font = fontFor(target);
-        return { ...v, status: "translating", blocks, translated, font, fits: fitAll(blocks, translated, v, outW, font) };
-      });
-    });
+    const put = (f: (v: InPlace) => InPlace) => setInPlace((all) => (active() && all[id] ? { ...all, [id]: f(all[id]) } : all));
+    setInPlace((all) => ({ ...all, [id]: { status: "reading", blocks: [], translated: [], fits: [], lang: target } }));
+    let off: (() => void) | undefined;
     try {
-      const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
-      const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
-      const r = await translateOverlay(new Uint8Array(data.data.buffer), canvas.width, canvas.height, job, target);
-      const font = fontFor(r.target);
-      // The blocks already shown (their patches decoded) when they are the same ones.
-      put((v) => {
-        const blocks = v.blocks.length === r.blocks.length ? v.blocks : r.blocks;
-        if (blocks === r.blocks) void decodePatches(blocks).then(() => put((w) => ({ ...w })));
-        return { status: "done", blocks, translated: r.translated, font, fits: fitAll(blocks, r.translated, v, outW, font), target: r.target, provider: r.provider, lang: codeOfTarget(r.target) };
+      const { listen } = await import("@tauri-apps/api/event");
+      off = await listen<{ job: number; blocks?: Block[]; translated: (string | null)[] }>("translate-overlay-partial", ({ payload }) => {
+        if (payload.job !== job || !active()) return;
+        put((v) => {
+          if (v.status === "done" || v.status === "error") return v;
+          const blocks = payload.blocks ?? v.blocks;
+          const { translated } = payload;
+          const font = fontFor(target);
+          return { ...v, status: "translating", blocks, translated, font, fits: fitAll(blocks, translated, v, outW, font) };
+        });
       });
+      if (!active()) return;
+      const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
+      const { width, height } = canvas;
+      const data = canvas.getContext("2d")!.getImageData(0, 0, width, height);
+      canvas.width = 0;
+      const r = await translateOverlay(new Uint8Array(data.data.buffer), width, height, job, target);
+      if (!active()) return;
+      await decodePatches(r.blocks);
+      if (!active()) return releasePatches(r.blocks);
+      const font = fontFor(r.target);
+      put((v) => ({ ...r, status: "done", font, fits: fitAll(r.blocks, r.translated, v, outW, font), lang: codeOfTarget(r.target) }));
     } catch (err) {
       put((v) => ({ ...v, status: "error", message: err instanceof Error ? err.message : String(err) }));
     } finally {
-      off();
+      off?.();
     }
-  }, [item, closeTranslate]);
+  }, [item, closeTranslate, jobs]);
   const itemInPlace = item ? inPlace[item.id] : undefined;
   const toggleInPlace = useCallback(() => {
     if (!item) return;
@@ -1478,6 +1488,7 @@ export default function App() {
             {hasImage && translateView && !cropping && <TranslatePanel view={translateView} onCopy={copyTranslation} onClose={closeTranslate} />}
             {hasImage && item && itemInPlace && !translateView && !cropping && (
               <InPlaceBar
+                key={item.id}
                 state={itemInPlace}
                 onCopy={() => copyTranslation(translatedText(itemInPlace))}
                 onList={() =>
@@ -1492,6 +1503,7 @@ export default function App() {
                   })
                 }
                 onCompare={setComparing}
+                onRetry={() => void translateInPlace(itemInPlace.lang ? codeOfTarget(itemInPlace.lang) : undefined)}
                 onTarget={(t) => void translateInPlace(t)}
                 onClose={() => closeInPlace(item.id)}
               />

@@ -1,7 +1,7 @@
 //! Screenshot overlay: a global hotkey freezes the whole desktop,
 //! the user drags a region (or clicks a window), marks it up (画笔 / 箭头 / 打码 / 橡皮擦), then
-//! copies, saves or sends it to the editor. Plain Win32 + GDI/GDI+ on its own thread, so it pops
-//! up instantly. Only automatic masking calls into the local rule engine.
+//! copies, saves or sends it to the editor. The two command bars use Windows Composition on
+//! Windows 11. The independent capture surface is also the software fallback for older machines.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -10,6 +10,7 @@ use crate::elevate::{WM_HELPER_HOTKEY, WM_HELPER_QUIT, WM_HELPER_READY, WM_HELPE
 
 mod arrows;
 mod colors;
+mod composition;
 mod line_bar;
 mod masks;
 use crate::ink::MaskEffect;
@@ -281,7 +282,7 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
                         DONE.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                _ => {}
+                _ => { DispatchMessageW(&msg); }
             }
         }
     });
@@ -457,7 +458,23 @@ impl Surface {
         Some(src)
     }
 
-    /// Black at 42%. The same operation restores the covered region after drawing.
+    /// Only re-tint what was painted last frame, excluding the area about to be
+    /// replaced with the selection. This saves one full virtual desktop bitmap.
+    unsafe fn restore_background(&mut self, src: &Surface, dirty: RECT, shown: Option<RECT>) {
+        let _ = GdiFlush();
+        let Some(r) = shown.filter(|r| intersects(&dirty, r)) else {
+            self.dim_from(src,dirty);
+            return;
+        };
+        let top = dirty.top.max(r.top);
+        let bottom = dirty.bottom.min(r.bottom);
+        if top > dirty.top { self.dim_from(src, RECT { bottom: top, ..dirty }); }
+        if bottom < dirty.bottom { self.dim_from(src, RECT { top: bottom, ..dirty }); }
+        if dirty.left < r.left { self.dim_from(src, RECT { top, bottom, right: r.left, ..dirty }); }
+        if dirty.right > r.right { self.dim_from(src, RECT { top, bottom, left: r.right, ..dirty }); }
+    }
+
+    /// Black at 42%.
     unsafe fn dim_from(&mut self, source: &Surface, rect: RECT) {
         let stride = self.w as usize * 4;
         let input = source.pixels();
@@ -604,6 +621,26 @@ impl Gfx {
         gp::GdipTranslateWorldTransform(self.0, dx, dy, gp::MatrixOrderPrepend);
     }
 
+    unsafe fn rect_outline(&self, l: f32, t: f32, r: f32, b: f32, argb: u32, width: f32) {
+        let mut pen = std::ptr::null_mut();
+        gp::GdipCreatePen1(argb, width, gp::UnitPixel, &mut pen);
+        gp::GdipDrawRectangle(self.0, pen, l, t, r - l, b - t);
+        gp::GdipDeletePen(pen);
+    }
+}
+
+/// One set of icons and control metrics for composition and software rendering.
+trait ToolShapes {
+    const LAYERED_HOVER: bool;
+    unsafe fn lines(&self, pts: &[P], argb: u32, width: f32);
+    unsafe fn polygon(&self, pts: &[P], argb: u32);
+    unsafe fn ellipse(&self, c: P, r: f32, fill: u32, stroke: Option<(u32, f32)>);
+    unsafe fn round_rect(&self, r: RECT, radius: f32, fill: u32, stroke: Option<(u32, f32)>);
+}
+
+impl ToolShapes for Gfx {
+    const LAYERED_HOVER: bool = false;
+
     unsafe fn lines(&self, pts: &[P], argb: u32, width: f32) {
         if pts.is_empty() {
             return;
@@ -641,13 +678,6 @@ impl Gfx {
             gp::GdipDrawEllipse(self.0, pen, c.x - r, c.y - r, r * 2.0, r * 2.0);
             gp::GdipDeletePen(pen);
         }
-    }
-
-    unsafe fn rect_outline(&self, l: f32, t: f32, r: f32, b: f32, argb: u32, width: f32) {
-        let mut pen = std::ptr::null_mut();
-        gp::GdipCreatePen1(argb, width, gp::UnitPixel, &mut pen);
-        gp::GdipDrawRectangle(self.0, pen, l, t, r - l, b - t);
-        gp::GdipDeletePen(pen);
     }
 
     unsafe fn round_rect(&self, r: RECT, radius: f32, fill: u32, stroke: Option<(u32, f32)>) {
@@ -814,8 +844,20 @@ const SLOTS: [Option<(Item, u16, &str)>; 19] = [
 enum InPlaceStatus {
     Reading,
     Translating,
+    Waiting,
     Done { target: &'static str },
     Failed(String),
+}
+
+impl InPlaceStatus {
+    fn permits(&self, action: Action) -> bool {
+        // A recording and a long capture use only the bounds, never the draft pixels.
+        matches!(action, Action::Long | Action::Record) || matches!(self, Self::Done { .. })
+    }
+
+    fn retry(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 struct InPlaceShot {
@@ -973,7 +1015,7 @@ pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Res
     }
     let blocks = blocks_of(rgba, w, h, &paras);
     let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-    let (translated, name, _) = crate::translate::translate_paragraphs(&texts, target, None, &|_| {})?;
+    let (translated, name, _) = crate::translate::translate_paragraphs(&texts, target, None, &|_| true)?;
     unsafe {
         let mut surface = Surface::new(w as i32, h as i32).ok_or("内存不足")?;
         surface.pixels_mut().copy_from_slice(&bgra);
@@ -1094,10 +1136,9 @@ struct Overlay {
     /// The virtual screen's top-left: overlay (0, 0) on the screen.
     origin: POINT,
     src: Surface,
-    dim: Surface,
-    /// During a drag the part of dim behind the selection is unused.
-    /// Store the committed image there. Never touch src or allocate another desktop.
-    drag_base: Option<RECT>,
+    dirty: RECT,
+    /// Committed ink in the selection only. Created for a drag, freed on mouse-up.
+    drag_base: Option<(RECT, Surface)>,
     back: Surface,
     masks: MaskSources,
     /// Backgrounds of translated text on complex areas.
@@ -1151,6 +1192,7 @@ struct Overlay {
     /// Arrow by clicks: both points set, waiting for a right click (or any other action).
     pending_arrow: Option<Arrow>,
     line_bar: line_bar::LineBar,
+    bars: composition::Bars,
 
     /// Slot rectangles (item None = separator) with their index in SLOTS.
     toolbar: Vec<(RECT, Option<Item>, usize)>,
@@ -1168,7 +1210,12 @@ thread_local! {
 }
 
 fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
-    OVERLAY.with(|o| o.borrow_mut().as_mut().map(f))
+    // Showing or hiding a nonactivating owned window can synchronously notify the owner.
+    OVERLAY.with(|o| o.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn inset_button(r: RECT) -> RECT {
+    RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 }
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -1217,7 +1264,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 impl Overlay {
-    unsafe fn new(origin: POINT, cursor: POINT, src: Surface, dim: Surface, back: Surface, mut monitors: Vec<Screen>, targets: Vec<(RECT, isize)>) -> Self {
+    unsafe fn new(origin: POINT, cursor: POINT, src: Surface, back: Surface, mut monitors: Vec<Screen>, targets: Vec<(RECT, isize)>) -> Self {
         let (w, h) = (src.w, src.h);
         let shift = |r: RECT| clip(RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y }, w, h);
         for m in &mut monitors { m.rect = shift(m.rect); }
@@ -1235,7 +1282,7 @@ impl Overlay {
             h,
             origin,
             src,
-            dim,
+            dirty: RECT { left: 0, top: 0, right: w, bottom: h },
             drag_base: None,
             back,
             blur: None,
@@ -1273,6 +1320,7 @@ impl Overlay {
             arrow_start: None,
             pending_arrow: None,
             line_bar: line_bar::LineBar::new(),
+            bars: composition::Bars::default(),
             toolbar: Vec::new(),
             toolbar_rect: None,
             hovered: None,
@@ -1298,13 +1346,11 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
     let mut monitors = Vec::new();
     let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut monitors as *mut Vec<Screen> as isize));
     let src = Surface::capture(RECT { left: origin.x, top: origin.y, right: origin.x + w, bottom: origin.y + h })?;
-    let mut dim = Surface::new(w, h)?;
-    dim.dim_from(&src, RECT { left: 0, top: 0, right: w, bottom: h });
     let back = Surface::new(w, h)?;
 
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
-    let overlay = Overlay::new(origin, cursor, src, dim, back, monitors, targets);
+    let overlay = Overlay::new(origin, cursor, src, back, monitors, targets);
     OVERLAY.with(|o| *o.borrow_mut() = Some(overlay));
 
     let instance = GetModuleHandleW(None).ok()?;
@@ -1347,6 +1393,8 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
             SetTimer(Some(hwnd), TEST_TIMER, 900, None);
+        } else {
+            with(|o| o.bars.prepare(hwnd));
         }
         let mut msg = MSG::default();
         while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1366,6 +1414,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
         }
         // Take the result before the window goes: destroying it sends focus messages.
         result = with(|o| o.result.zip(o.sel).and_then(|(a, r)| o.output(a, r).map(|shot| (a, shot)))).flatten();
+        drop(with(|o| std::mem::take(&mut o.bars)));
         let _ = DestroyWindow(hwnd);
         with(|o| o.line_bar.save());
     }
@@ -1478,17 +1527,8 @@ impl Overlay {
         matches!(self.drag, Drag::Drawing | Drag::Arrowing(_) | Drag::Erasing)
     }
 
-    fn restore_dim(&mut self) {
-        if let Some(r) = self.drag_base.take() {
-            unsafe {
-                let _ = GdiFlush();
-                self.dim.dim_from(&self.src, r);
-            }
-        }
-    }
-
     fn reset_marks(&mut self) {
-        self.restore_dim();
+        self.drag_base = None;
         self.privacy = Privacy::Off;
         self.masks = MaskSources::default();
         self.marks.clear();
@@ -1540,7 +1580,7 @@ impl Overlay {
 
     fn undo(&mut self) {
         if self.marking() { return; }
-        self.restore_dim();
+        self.drag_base = None;
         if self.pending_arrow.is_some() {
             self.pending_arrow = None;
         } else if self.arrow_start.is_some() {
@@ -1581,9 +1621,13 @@ impl Overlay {
         }
     }
 
+    fn permits(&self, action: Action) -> bool {
+        self.privacy.permits(action) && self.inplace.as_ref().is_none_or(|ip| ip.status.permits(action))
+    }
+
     /// Copy / save / 精修: takes what is highlighted when nothing is selected yet.
     fn perform(&mut self, action: Action) {
-        if !self.privacy.permits(action) { return; }
+        if !self.permits(action) { return; }
         if self.sel.is_none() {
             self.sel = self.hover;
         }
@@ -1595,7 +1639,7 @@ impl Overlay {
 
     /// The selected pixels; marks burned in, except for 精修 where they travel as editable marks.
     unsafe fn output(&mut self, action: Action, r: RECT) -> Option<Shot> {
-        if !self.privacy.permits(action) { return None; }
+        if !self.permits(action) { return None; }
         let r = clip(r, self.w, self.h);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         if w <= 0 || h <= 0 { return None; }
@@ -1708,13 +1752,65 @@ impl Overlay {
         let region = self.sel.filter(|r| drawing && !self.marks.is_empty()
             && !self.privacy.active() && self.inplace.is_none()
             && r.left >= 0 && r.top >= 0 && r.right <= self.w && r.bottom <= self.h);
-        if self.drag_base == region { return; }
-        self.restore_dim();
+        if self.drag_base.as_ref().map(|(r, _)| *r) == region { return; }
+        self.drag_base = None;
         let Some(r) = region else { return };
-        let dc = self.dim.dc;
-        if BitBlt(dc, r.left, r.top, r.right-r.left, r.bottom-r.top, Some(self.src.dc), r.left, r.top, SRCCOPY).is_ok() {
-            self.drag_base = Some(r);
-            if !draw_marks(dc, 0, 0, r, self.marks.iter(), &self.masks) { self.restore_dim(); }
+        let Some(base) = Surface::new(r.right-r.left, r.bottom-r.top) else { return };
+        if BitBlt(base.dc, 0, 0, base.w, base.h, Some(self.src.dc), r.left, r.top, SRCCOPY).is_ok()
+            && draw_marks(base.dc, r.left, r.top, r, self.marks.iter(), &self.masks) {
+            self.drag_base = Some((r, base));
+        }
+    }
+
+    // Include handles, text, and shadows extending outside the selection. The
+    // color palette and translation strip can move independently of all four.
+    fn damage(&self, shown: Option<RECT>, panels: &[(RECT, f32)]) -> RECT {
+        if self.inplace.is_some() || !self.picker.rows.is_empty() { return self.bounds(); }
+        let Some(r) = shown.into_iter().chain(panels.iter().map(|p| p.0)).reduce(|a,b| RECT {
+            left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom),
+        }) else { return RECT::default() };
+        let pad = self.px(14.) + 1;
+        clip(RECT { left:r.left-pad, top:r.top-pad, right:r.right+pad, bottom:r.bottom+pad }, self.w, self.h)
+    }
+
+    unsafe fn paint_buttons<G: ToolShapes>(&self, g: &G) {
+        for (r, item, i) in &self.toolbar {
+            match item {
+                None => {
+                    let x = (r.left + r.right) as f32 / 2.0;
+                    g.lines(&[P { x, y: r.top as f32 + 8.0 * self.scale }, P { x, y: r.bottom as f32 - 8.0 * self.scale }], if self.dark { 0x29FFFFFF } else { 0x26000000 }, 1.0);
+                }
+                Some(item) => {
+                    let selected = self.selected(*item);
+                    let disabled = !self.enabled(*item);
+                    let inset = inset_button(*r);
+                    if selected {
+                        g.round_rect(inset, 7.0 * self.scale, ACCENT, None);
+                    } else if !disabled && self.pressed == Some(*i) {
+                        g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x3DFFFFFF } else { 0x26000000 }, None);
+                    } else if !G::LAYERED_HOVER && !disabled && self.hovered == Some(*i) {
+                        g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x21FFFFFF } else { 0x14000000 }, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn for_icons(&self, mut draw: impl FnMut(RECT, u16, u32)) {
+        let recording = crate::record::active();
+        for &(r, item, i) in &self.toolbar {
+            let (Some(item), Some(slot)) = (item, SLOTS[i]) else { continue };
+            let stop = item == Item::Record && recording;
+            let color = if !self.enabled(item) {
+                if self.dark { 0xFF626262 } else { 0xFFAAAAAE }
+            } else if self.selected(item) {
+                0xFFFFFFFF
+            } else if item == Item::Copy {
+                if self.dark { 0xFF45D678 } else { 0xFF169648 }
+            } else if stop {
+                if self.dark { 0xFFFF6C64 } else { 0xFFDE3C34 }
+            } else if self.dark { 0xFFE8E8E8 } else { 0xFF242428 };
+            draw(r, if stop { 0xE71A } else { slot.1 }, color);
         }
     }
 
@@ -1729,9 +1825,11 @@ impl Overlay {
         let (w, h) = (self.w, self.h);
         self.prepare_drag_base();
         let dc = self.back.dc;
-        let _ = BitBlt(dc, 0, 0, w, h, Some(self.dim.dc), 0, 0, SRCCOPY);
         let shown = self.sel.or(self.hover);
-        if let Some(r) = shown.filter(|_| self.drag_base.is_none()) {
+        self.back.restore_background(&self.src, self.dirty, shown);
+        if let Some((r, base)) = &self.drag_base {
+            let _ = BitBlt(dc, r.left, r.top, base.w, base.h, Some(base.dc), 0, 0, SRCCOPY);
+        } else if let Some(r) = shown {
             let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(self.src.dc), r.left, r.top, SRCCOPY);
         }
         if self.inplace.as_ref().is_some_and(|ip| Some(ip.sel) != self.sel) {
@@ -1743,8 +1841,8 @@ impl Overlay {
                 draw_inplace(dc, sel.left, sel.top, ip, self.inplace_face, self.blur.as_ref(), (sel.left, sel.top));
             }
         }
-        if let Some(sel) = self.drag_base {
-            draw_marks(dc, 0, 0, sel, self.live.iter(), &self.masks);
+        if let Some((sel, _)) = &self.drag_base {
+            draw_marks(dc, 0, 0, *sel, self.live.iter(), &self.masks);
         } else if let Some(sel) = self.sel {
             draw_marks(dc, 0, 0, sel, self.marks.iter().chain(&self.live), &self.masks);
         }
@@ -1800,7 +1898,11 @@ impl Overlay {
         let sc = self.scale;
         // Capsules, as the app's bars.
         let capsule = |r: RECT| (r, (r.bottom - r.top) as f32 / 2.0);
-        let panels: Vec<(RECT, f32)> = label_rect.map(capsule).into_iter().chain(self.toolbar_rect.map(capsule)).chain(self.line_bar.rect.map(capsule)).chain(tip.as_ref().map(|t| capsule(t.1))).collect();
+        let modern = self.sync_bars();
+        let panels: Vec<(RECT, f32)> = [label_rect, self.toolbar_rect.filter(|_| !modern),
+            self.line_bar.rect.filter(|_| !modern), tip.as_ref().map(|t| t.1)]
+            .into_iter().flatten().map(capsule).collect();
+        self.dirty = self.damage(shown, &panels);
         if !panels.is_empty() {
             {
                 let g = Gfx::new(dc);
@@ -1842,66 +1944,27 @@ impl Overlay {
                     }
                 }
             }
-            self.line_bar.paint(&g, self.dark, self.scale);
-            if self.toolbar_rect.is_some() {
-                for (r, item, i) in &self.toolbar {
-                    match item {
-                        None => {
-                            let x = (r.left + r.right) as f32 / 2.0;
-                            g.lines(&[P { x, y: r.top as f32 + 8.0 * self.scale }, P { x, y: r.bottom as f32 - 8.0 * self.scale }], if self.dark { 0x29FFFFFF } else { 0x26000000 }, 1.0);
-                        }
-                        Some(item) => {
-                            let selected = self.selected(*item);
-                            let disabled = !self.enabled(*item);
-                            let inset = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
-                            if selected {
-                                g.round_rect(inset, 7.0 * self.scale, ACCENT, None);
-                            } else if !disabled && self.pressed == Some(*i) {
-                                g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x3DFFFFFF } else { 0x26000000 }, None);
-                            } else if !disabled && self.hovered == Some(*i) {
-                                g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x21FFFFFF } else { 0x14000000 }, None);
-                            }
-                        }
-                    }
-                }
+            if !modern && self.toolbar_rect.is_some() {
+                self.line_bar.paint(&g, self.dark, self.scale);
+                self.paint_buttons(&g);
             }
-
         }
 
         // Text and icons (GDI, after GDI+ is done with the DC).
         SetBkMode(dc, TRANSPARENT);
-        self.line_bar.value_label(dc, self.font, self.dark);
+        if !modern { self.line_bar.value_label(dc, self.font, self.dark); }
         if let (Some(text), Some(mut lr)) = (label, label_rect) {
             let old = SelectObject(dc, self.font.into());
             SetTextColor(dc, if self.dark { rgb(255, 255, 255) } else { rgb(28, 28, 30) });
             DrawTextW(dc, &mut wide(&text), &mut lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, old);
         }
-        if self.toolbar_rect.is_some() {
+        if !modern && self.toolbar_rect.is_some() {
             let old = SelectObject(dc, self.icons.into());
-            for (r, item, i) in self.toolbar.clone() {
-                let (Some(item), Some(slot)) = (item, SLOTS[i]) else { continue };
-                let selected = self.selected(item);
-                let d = self.dark;
-                let color = if !self.enabled(item) {
-                    if d { rgb(98, 98, 98) } else { rgb(170, 170, 174) }
-                } else if selected {
-                    rgb(255, 255, 255)
-                } else if item == Item::Copy {
-                    if d { rgb(69, 214, 120) } else { rgb(22, 150, 72) }
-                } else if item == Item::Record && crate::record::active() {
-                    if d { rgb(255, 108, 100) } else { rgb(222, 60, 52) }
-                } else if d {
-                    rgb(232, 232, 232)
-                } else {
-                    rgb(36, 36, 40)
-                };
-                SetTextColor(dc, color);
-                let mut rc = r;
-                // While recording, 录屏 is a red stop square that ends it.
-                let glyph = if item == Item::Record && crate::record::active() { 0xE71A } else { slot.1 };
-                DrawTextW(dc, &mut [glyph], &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
+            self.for_icons(|mut r, glyph, argb| {
+                SetTextColor(dc, rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8));
+                DrawTextW(dc, &mut [glyph], &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            });
             SelectObject(dc, old);
         }
         if let Some((text, mut tr)) = tip {
@@ -1927,6 +1990,11 @@ impl Overlay {
             Item::Undo => self.can_undo(),
             Item::Mask => !matches!(self.privacy, Privacy::Reading(_)),
             Item::Record if crate::record::active() => true,
+            Item::Copy => self.permits(Action::Copy),
+            Item::Edit => self.permits(Action::Edit),
+            Item::Pin => self.permits(Action::Pin),
+            Item::Ocr => self.permits(Action::Text),
+            Item::Save => self.permits(Action::Save),
             Item::Palette | Item::Record | Item::Long | Item::Translate => !self.privacy.active(),
             _ => !self.privacy.locked(),
         }
@@ -2003,6 +2071,7 @@ impl Overlay {
     }
 
     fn run_inplace(&mut self) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), TRANSLATION_TIMER); }
         self.masks = MaskSources::default();
         let Some(sel) = self.sel else { return };
         self.commit_pending_arrow();
@@ -2014,24 +2083,25 @@ impl Overlay {
         self.inplace = Some(InPlaceShot { inbox: Some(inbox), sel, status: InPlaceStatus::Reading, blocks: Vec::new(), translated: Vec::new(), fits: Vec::new() });
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let post = |m: InPlaceMsg| {
-                if tx.send(m).is_err() { return; }
+            let post = |m: InPlaceMsg| -> bool {
+                if tx.send(m).is_err() { return false; }
                 unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_INPLACE, WPARAM(0), LPARAM(0));
+                    PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_INPLACE, WPARAM(0), LPARAM(0)).is_ok()
                 }
             };
             let (w, h) = (shot.width, shot.height);
-            let mut bgra = shot.rgba.clone();
-            crate::swap_rb(&mut bgra);
-            let lines = crate::detect::read_lines(&bgra, w, h, crate::paddle::dir());
-            let paras = crate::translate::paragraphs_of(&lines);
+            let mut rgba = shot.rgba;
+            let paras = crate::translate::read_paragraphs(&mut rgba, w, h);
             if paras.is_empty() {
-                return post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
+                post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
+                return;
             }
-            post(InPlaceMsg::Blocks(blocks_of(&shot.rgba, w, h, &paras)));
-            drop(shot);
+            // Escape or a new selection during local recognition cancels the upload.
+            if !post(InPlaceMsg::Blocks(blocks_of(&rgba, w, h, &paras))) { return; }
             let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-            let r = crate::translate::translate_paragraphs(&texts, target, Some((&bgra, w, h)), &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())));
+            let r = crate::translate::translate_paragraphs(&texts, target, Some((rgba, w, h)), &|so_far| {
+                post(InPlaceMsg::Partial(so_far.to_vec()))
+            });
             post(InPlaceMsg::Done(r.map(|(done, target, _)| (done, target))));
         });
     }
@@ -2045,6 +2115,7 @@ impl Overlay {
                 InPlaceMsg::Blocks(b) => {
                     ip.blocks = b;
                     ip.status = InPlaceStatus::Translating;
+                    unsafe { SetTimer(Some(self.hwnd), TRANSLATION_TIMER, 5000, None); }
                 }
                 InPlaceMsg::Partial(t) => ip.translated = t,
                 InPlaceMsg::Done(Ok((t, target))) => {
@@ -2057,6 +2128,10 @@ impl Overlay {
             changed = true;
         }
         if changed {
+            if matches!(ip.status, InPlaceStatus::Done { .. } | InPlaceStatus::Failed(_)) {
+                unsafe { let _ = KillTimer(Some(self.hwnd), TRANSLATION_TIMER); }
+                ip.inbox = None;
+            }
             self.masks = MaskSources::default();
             self.fit_inplace();
         }
@@ -2145,9 +2220,10 @@ impl Overlay {
         let failed = matches!(ip.status, InPlaceStatus::Failed(_));
         let text = match &ip.status {
             InPlaceStatus::Reading => "正在识别文字…".to_string(),
-            InPlaceStatus::Translating => format!("正在翻译 {done}/{total} 段…"),
+            InPlaceStatus::Waiting if done == 0 => "等待服务响应…".to_string(),
+            InPlaceStatus::Translating | InPlaceStatus::Waiting => format!("正在翻译 {done}/{total} 段…"),
             InPlaceStatus::Done { target } => format!("已译为{target} · 按住 \\ 看原文"),
-            InPlaceStatus::Failed(e) => format!("翻译没有完成：{e}"),
+            InPlaceStatus::Failed(e) => format!("点语言重试 · {e}"),
         };
         let current = match &ip.status {
             InPlaceStatus::Done { target } => match *target {
@@ -2166,8 +2242,10 @@ impl Overlay {
         let (seg, track_h) = (self.px(30.0), self.px(26.0));
         let track_w = CHIPS.len() as i32 * seg + self.px(4.0);
         let picker_w = track_w + self.px(8.0);
-        let (lw, lh) = (size.cx + self.px(18.0) + picker_w, (size.cy + self.px(8.0)).max(track_h + self.px(8.0)));
         let screen = self.ui_screen();
+        let lw = (size.cx.min(self.px(346.0)) + self.px(18.0) + picker_w)
+            .min((screen.right - screen.left - self.px(8.0)).max(picker_w));
+        let lh = (size.cy + self.px(8.0)).max(track_h + self.px(8.0));
         let mut r = RECT { left: sel.right - lw, top: sel.top - lh - self.px(6.0), right: sel.right, bottom: sel.top - self.px(6.0) };
         if r.top < screen.top + self.px(4.0) {
             r = RECT { left: sel.right - lw - self.px(6.0), top: sel.top + self.px(6.0), right: sel.right - self.px(6.0), bottom: sel.top + self.px(6.0) + lh };
@@ -2204,7 +2282,9 @@ impl Overlay {
         {
             let g = Gfx::new(dc);
             if failed {
-                g.round_rect(r, (r.bottom - r.top) as f32 / 2.0, 0xC8B3261E, None);
+                g.round_rect(text_rect, (r.bottom - r.top) as f32 / 2.0, 0xF0AC251E, None);
+                text_rect.left += self.px(6.0);
+                text_rect.right -= self.px(6.0);
             }
             // glisse's track: iOS's fill on a light page, the glass alone on a dark one; its thumb
             // white (light) or a light veil (dark), fading as it lifts.
@@ -2221,8 +2301,9 @@ impl Overlay {
         let old = SelectObject(dc, self.font.into());
         let strong = if self.dark || failed { rgb(255, 255, 255) } else { rgb(28, 28, 30) };
         SetTextColor(dc, strong);
-        DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(dc, &mut wide(&text), &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         // Every label in full colour, as glisse's segmented control.
+        if failed && !self.dark { SetTextColor(dc, rgb(28, 28, 30)); }
         for ((cr, _), (_, label)) in self.inplace_chips.clone().iter().zip(CHIPS) {
             let mut rc = *cr;
             DrawTextW(dc, &mut wide(label), &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -2446,7 +2527,7 @@ impl Overlay {
     }
 
     fn mouse_up(&mut self, p: POINT) {
-        self.restore_dim();
+        self.drag_base = None;
         if !self.picker.rows.is_empty() { self.color_click(p); return; }
         let p = clamp_point(p, &self.bounds());
         let shape = self.line_bar.clicked_curve(p);
@@ -2456,7 +2537,8 @@ impl Overlay {
         }
         if std::mem::take(&mut self.seg_drag) {
             let picked = self.inplace_chips.iter().min_by_key(|(r, _)| ((r.left + r.right) / 2 - p.x).abs()).map(|c| c.1);
-            if let Some(code) = picked.filter(|c| *c != self.inplace_current) {
+            let retry = self.inplace.as_ref().is_some_and(|ip| ip.status.retry());
+            if let Some(code) = picked.filter(|c| retry || *c != self.inplace_current) {
                 self.retarget_inplace(code);
             }
             return;
@@ -2538,6 +2620,7 @@ impl Overlay {
     fn cursor(&self) -> PCWSTR {
         if !self.picker.rows.is_empty() { return IDC_ARROW; }
         let p = self.mouse;
+        if self.inplace_track.is_some_and(|r| contains(&r, p)) { return IDC_ARROW; }
         if let Some(cursor) = self.line_bar.cursor(p) { return cursor; }
         if self.toolbar_rect.is_some_and(|r| contains(&r, p)) {
             return IDC_ARROW;
@@ -2659,6 +2742,7 @@ fn edge_cursor(e: u8) -> PCWSTR {
 }
 
 const MASK_TIMER: usize = 9;
+const TRANSLATION_TIMER: usize = 10;
 const TIP_TIMER: usize = 1;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2673,7 +2757,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| {
                 let r = ps.rcPaint;
                 let brush = o.brush_cursor();
-                if r == o.bounds() || (o.color_lens().is_none() && brush.is_none()) {
+                if r == o.bounds() || (!o.bars.visible() && o.color_lens().is_none() && brush.is_none()) {
                     o.paint(dc);
                 } else {
                     let _ = BitBlt(dc, r.left, r.top, r.right-r.left, r.bottom-r.top, Some(o.back.dc), r.left, r.top, SRCCOPY);
@@ -2701,6 +2785,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let Some((before, after, changed)) = with(|o| {
                 let (button, hover) = (o.hovered, o.hover);
                 let line = (o.line_bar.hover, o.line_bar.style);
+                let had_tip = o.tip.is_some() || o.line_bar.has_tip();
                 let old_cursor = o.brush_cursor();
                 let (old_lens, old_row, old_scale) = (o.color_lens(), o.picker.current, o.scale);
                 o.mouse_move(point(lp));
@@ -2712,8 +2797,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // The pointer itself is drawn by Windows. While hovering a static selection,
                 // rebuilding and copying the entire virtual desktop changes no pixels.
-                let changed = old_scale != o.scale || old_row != o.picker.current || hover != o.hover || button != o.hovered || o.dragging_anything()
-                    || o.arrow_start.is_some() || o.seg_drag || line != (o.line_bar.hover, o.line_bar.style);
+                let moved = button != o.hovered || line.0 != o.line_bar.hover;
+                let changed = old_scale != o.scale || old_row != o.picker.current || hover != o.hover || o.dragging_anything()
+                    || o.arrow_start.is_some() || o.seg_drag || line.1 != o.line_bar.style
+                    || (moved && (had_tip || !o.update_bar_hover()));
                 if !changed {
                     let new_cursor = o.brush_cursor();
                     if old_cursor != new_cursor {
@@ -2731,6 +2818,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             if changed { redraw(); }
+        }
+        WM_TIMER if wp.0 == TRANSLATION_TIMER => {
+            let _ = KillTimer(Some(hwnd), TRANSLATION_TIMER);
+            with(|o| {
+                if let Some(ip) = &mut o.inplace {
+                    if matches!(ip.status, InPlaceStatus::Translating) {
+                        ip.status = InPlaceStatus::Waiting;
+                    }
+                }
+            });
+            redraw();
+            return LRESULT(0);
         }
         WM_TIMER if wp.0 == MASK_TIMER => {
             let _ = KillTimer(Some(hwnd), MASK_TIMER);
@@ -2850,6 +2949,42 @@ fn rgba_region(px: &[u8], stride: i32, r: RECT) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_repair_never_touches_new_selection() {
+        unsafe {
+            let mut src = Surface::new(40, 24).unwrap();
+            let mut out = Surface::new(40, 24).unwrap();
+            src.pixels_mut().fill(255);
+            let dirty = RECT { left: 3, top: 2, right: 30, bottom: 17 };
+            for x in [-20, 0, 3, 7, 13, 20, 30, 37] {
+                for y in [-3, 0, 2, 6, 13, 17, 20] {
+                    let shown = RECT { left:x, top:y, right:x+16, bottom:y+11 };
+                    out.pixels_mut().fill(71);
+                    out.restore_background(&src, dirty, Some(shown));
+                    for (i,p) in out.pixels().as_chunks::<4>().0.iter().enumerate() {
+                        let q = POINT {x: i as i32 % 40, y:i as i32 / 40};
+                        let expected = if contains(&dirty,q) && !contains(&shown,q) {147} else {71};
+                        assert_eq!(*p, [expected;4]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_translation_must_finish_before_exporting_pixels() {
+        let failed = InPlaceStatus::Failed("超时".into());
+        assert!(failed.retry());
+        for state in [InPlaceStatus::Reading, InPlaceStatus::Translating, InPlaceStatus::Waiting, failed] {
+            for act in [Action::Copy, Action::Save, Action::Pin, Action::Edit, Action::Text] {
+                assert!(!state.permits(act));
+            }
+            assert!(state.permits(Action::Long) && state.permits(Action::Record));
+        }
+        let complete = InPlaceStatus::Done { target: "英语" };
+        assert!(complete.permits(Action::Copy) && !complete.retry());
+    }
 
     #[test]
     fn failed_and_empty_masks_never_return_a_clean_shot() {

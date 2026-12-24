@@ -1,6 +1,7 @@
 import { ArrowRight, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { contentTitle, formatBytes, formatTitle, smartCompress, type CompressResult } from "../lib/compress";
+import { useDialogFocus } from "../lib/useDialogFocus";
 
 const HALVE_KEY = "catHide.compressHalveSize";
 
@@ -14,6 +15,7 @@ interface Props {
 
 /** 智能压缩 (SmartCompressSheet): what the current image compresses to, then copy or save it. */
 export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) {
+  const dialog = useDialogFocus<HTMLDivElement>("input");
   const [halve, setHalve] = useState(() => {
     try {
       return localStorage.getItem(HALVE_KEY) === "true";
@@ -75,7 +77,7 @@ export function SmartCompressDialog({ render, onCopy, onSave, onClose }: Props) 
 
   return (
     <div className="scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog compress acrylic soft-scroll" role="dialog" aria-modal="true" aria-labelledby="compress-title">
+      <div ref={dialog} tabIndex={-1} className="dialog compress acrylic soft-scroll" role="dialog" aria-modal="true" aria-labelledby="compress-title">
         <h2 id="compress-title" className="compress-title">
           <Minimize2 size={16} strokeWidth={2.2} />
           智能压缩

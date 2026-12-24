@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "cathide"
-version = "3.4.19"
+version = "3.4.20"
 dependencies = [
  "exr",
  "flate2",
@@ -351,7 +351,9 @@ dependencies = [
  "tauri-plugin-dialog",
  "webview2-com",
  "windows",
+ "windows-core",
  "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]

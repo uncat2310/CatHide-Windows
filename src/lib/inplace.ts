@@ -4,6 +4,40 @@
  * editing, and drawn into what is exported / copied (renderOutput) while it is on.
  */
 
+import type { ImageItem } from "./images";
+
+type Source = Pick<ImageItem, "id" | "strokes" | "rotation" | "crop">;
+
+/** Each page owns its request. Pixel edits invalidate its translation even while streaming. */
+export class TranslationJobs {
+  private serial = 0;
+  private active = new Map<string, Omit<Source, "id"> & { job: number }>();
+
+  start({ id, strokes, rotation, crop }: Source) {
+    const job = ++this.serial;
+    this.active.set(id, { job, strokes, rotation, crop });
+    return job;
+  }
+  current(id: string, job: number) {
+    return this.active.get(id)?.job === job;
+  }
+  close(id: string) {
+    this.active.delete(id);
+  }
+  prune(images: Source[]) {
+    const removed: string[] = [];
+    if (!this.active.size) return removed;
+    const pages = new Map(images.map((p) => [p.id, p]));
+    for (const [id, before] of this.active) {
+      const p = pages.get(id);
+      if (p && p.strokes === before.strokes && p.rotation === before.rotation && p.crop === before.crop) continue;
+      removed.push(id);
+      this.close(id);
+    }
+    return removed;
+  }
+}
+
 /** One paragraph as the app read it, in output pixels (after rotation and crop). */
 export interface Block {
   x: number;
@@ -298,14 +332,26 @@ export const css = rgb;
 /** The translations on, per image (by item id), for renderOutput. */
 const live = new Map<string, InPlace>();
 export function setLive(all: Record<string, InPlace>) {
+  for (const [id, v] of live) {
+    if (all[id]?.blocks !== v.blocks) releasePatches(v.blocks);
+  }
   live.clear();
-  for (const [id, v] of Object.entries(all)) if (v.fits.some(Boolean)) live.set(id, v);
+  for (const [id, v] of Object.entries(all)) live.set(id, v);
+}
+
+export function releasePatches(blocks: Block[]) {
+  for (const block of blocks) {
+    block.bitmap?.close();
+    delete block.bitmap;
+  }
 }
 
 /** Paints the image's translations onto its exported picture (output pixels, no transform). */
 export function bakeInPlace(out: OffscreenCanvas, itemId: string) {
   const v = live.get(itemId);
-  if (v) paintInPlace(out, v);
+  if (!v) return;
+  if (v.status !== "done") throw new Error("翻译未完成，请稍候或关闭译文");
+  paintInPlace(out, v);
 }
 
 /** Decodes the erased patches of `blocks` (for drawing into exported pictures). */

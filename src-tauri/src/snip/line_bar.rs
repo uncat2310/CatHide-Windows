@@ -38,7 +38,7 @@ pub(super) struct LineBar {
     slots: Vec<(RECT, Control)>,
     pub hover: Option<Control>,
     show_tip: bool,
-    pressed: Option<Control>,
+    pub(super) pressed: Option<Control>,
     scrub: Option<(i32, u8)>,
     wheel: i32,
 }
@@ -234,6 +234,10 @@ impl LineBar {
         }
     }
 
+    pub fn has_tip(&self) -> bool {
+        self.rect.is_some() && self.show_tip
+    }
+
     pub fn show_tip(&mut self) {
         self.show_tip = self.hover.is_some() && self.pressed.is_none();
     }
@@ -263,7 +267,27 @@ impl LineBar {
         self.rect.filter(|r| contains(r, p)).map(|_| IDC_ARROW)
     }
 
-    pub unsafe fn paint(&self, g: &Gfx, dark: bool, scale: f32) {
+    fn active(&self, control: Control) -> bool {
+        control == Control::Curve(self.style.curved)
+            || control == Control::Effect(self.style.effect)
+            || control == Control::Width(self.width())
+    }
+
+    pub fn highlight(&self) -> Option<RECT> {
+        self.rect?;
+        let hover = self.hover?;
+        if self.active(hover) || self.pressed == Some(hover) {
+            return None;
+        }
+        self.slots.iter().find(|(_, c)| *c == hover).map(|(r, _)| inset_button(*r))
+    }
+
+    pub fn value_rect(&self) -> Option<RECT> {
+        self.rect?;
+        self.slots.last().filter(|(_, c)| *c == Control::Value).map(|(r, _)| *r)
+    }
+
+    pub unsafe fn paint<G: ToolShapes>(&self, g: &G, dark: bool, scale: f32) {
         if self.rect.is_none() {
             return;
         }
@@ -271,11 +295,9 @@ impl LineBar {
         let hover = if dark { 0x21FFFFFF } else { 0x14000000 };
         let press = if dark { 0x3DFFFFFF } else { 0x26000000 };
         for &(rect, control) in &self.slots {
-            let active = control == Control::Curve(self.style.curved)
-                || control == Control::Effect(self.style.effect)
-                || control == Control::Width(self.width());
+            let active = self.active(control);
             let fg = if active { 0xFFFFFFFF } else { normal };
-            if active || self.hover == Some(control) || self.pressed == Some(control) {
+            if active || (!G::LAYERED_HOVER && self.hover == Some(control)) || self.pressed == Some(control) {
                 let bg = if active {
                     ACCENT
                 } else if self.pressed == Some(control) {
@@ -283,13 +305,7 @@ impl LineBar {
                 } else {
                     hover
                 };
-                let inset = RECT {
-                    left: rect.left + 1,
-                    top: rect.top + 1,
-                    right: rect.right - 1,
-                    bottom: rect.bottom - 1,
-                };
-                g.round_rect(inset, 7.0 * scale, bg, None);
+                g.round_rect(inset_button(rect), 7.0 * scale, bg, None);
             }
             let cx = (rect.left + rect.right) as f32 * 0.5;
             let cy = (rect.top + rect.bottom) as f32 * 0.5;
@@ -372,10 +388,7 @@ impl LineBar {
     }
 
     pub unsafe fn value_label(&self, dc: HDC, font: HFONT, dark: bool) {
-        if self.rect.is_none() {
-            return;
-        }
-        if let Some(&(mut rc, Control::Value)) = self.slots.last() {
+        if let Some(mut rc) = self.value_rect() {
             let old = SelectObject(dc, font.into());
             SetTextColor(
                 dc,

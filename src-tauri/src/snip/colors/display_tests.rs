@@ -20,7 +20,6 @@ fn mock(screens: &[RECT]) -> Overlay {
             pt(50, 50),
             Surface::new(w, h).unwrap(),
             Surface::new(1, 1).unwrap(),
-            Surface::new(1, 1).unwrap(),
             screens
                 .iter()
                 .map(|rect| Screen {

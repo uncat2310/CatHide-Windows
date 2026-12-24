@@ -139,7 +139,7 @@ impl Arrow {
         side(tip, l) >= 0. && side(r, tip) >= 0. && (side(l, base) >= 0. || side(base, r) >= 0.)
     }
 
-    pub unsafe fn draw(&self, g: &Gfx, argb: u32) {
+    pub unsafe fn draw(&self, g: &impl ToolShapes, argb: u32) {
         let (shaft, head, width) = self.parts();
         g.lines(&shaft, argb, width);
         g.polygon(&head, argb);
