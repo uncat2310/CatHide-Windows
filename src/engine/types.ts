@@ -18,6 +18,7 @@ export interface SceneImage {
   height: number;
   /** Ratio for sharp long screenshots with a smaller GPU overview. */
   originalPerTexel?: number;
+  scrollCapture?: boolean;
   /** Clockwise quarter turns applied when showing. */
   rot: Rotation;
   /** Visible part of the rotated image, normalised. */

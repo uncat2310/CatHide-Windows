@@ -1024,18 +1024,22 @@ fn auto_check(app: &AppHandle) {
 static CAPTURES: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
 #[cfg(windows)]
-fn capture_packet(mut png: Vec<u8>, marks: &[snip::PixelMark]) -> Result<Vec<u8>, String> {
+fn capture_packet(mut png: Vec<u8>, marks: &[snip::PixelMark], scroll: bool) -> Result<Vec<u8>, String> {
     // Append the JSON and its little-endian length so the PNG need not be shifted.
     let offset = png.len();
-    serde_json::to_writer(&mut png, marks).map_err(|e| e.to_string())?;
+    if scroll {
+        serde_json::to_writer(&mut png, &serde_json::json!({"scroll": true, "marks": marks}))
+    } else {
+        serde_json::to_writer(&mut png, marks)
+    }.map_err(|e| e.to_string())?;
     let len = u32::try_from(png.len() - offset).map_err(|_| "标注数据过大")?;
     png.extend_from_slice(&len.to_le_bytes());
     Ok(png)
 }
 
 #[cfg(windows)]
-fn send_capture(app: &AppHandle, png: Vec<u8>, marks: &[snip::PixelMark]) -> Result<(), String> {
-    let packet = capture_packet(png, marks)?;
+fn send_capture(app: &AppHandle, png: Vec<u8>, marks: &[snip::PixelMark], scroll: bool) -> Result<(), String> {
+    let packet = capture_packet(png, marks, scroll)?;
     CAPTURES.lock().unwrap().push_back(packet);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.emit("capture-ready", ());
@@ -1109,7 +1113,7 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
     match action {
         snip::Action::Edit => {
             let result = encode_png(shot.width, shot.height, &shot.rgba)
-                .and_then(|png| send_capture(app, png, &shot.marks));
+                .and_then(|png| send_capture(app, png, &shot.marks, false));
             report_shot_error(app, "打开截图失败", result);
         }
         snip::Action::Copy => {
@@ -1519,7 +1523,7 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, id: u32, acti
         }
         "edit" => {
             let png = if Arc::ptr_eq(&rgba, &shot.rgba) && shot.full_preview { shot.preview.clone() } else { encode_png(w, h, &rgba)? };
-            send_capture(&app, png, &[])?;
+            send_capture(&app, png, &[], true)?;
         }
         _ => return Err("不支持的长截图操作".into()),
     }
@@ -2849,13 +2853,16 @@ mod screenshot_tests {
     fn editor_packet_keeps_png_and_redaction_together() {
         let png = encode_png(1, 1, &[20, 30, 40, 255]).unwrap();
         let mark = snip::PixelMark { kind: "blur", points: vec![[1.0, 2.0]], width: 15.0 };
-        let packet = capture_packet(png.clone(), &[mark]).unwrap();
+        let packet = capture_packet(png.clone(), &[mark], false).unwrap();
         let end = packet.len() - 4;
         let start = end - u32::from_le_bytes(packet[end..].try_into().unwrap()) as usize;
         assert_eq!(packet[..start], png);
         let marks: serde_json::Value = serde_json::from_slice(&packet[start..end]).unwrap();
         assert_eq!(marks[0]["kind"], "blur");
         assert_eq!(marks[0]["points"][0][1], 2.0);
+        let long = capture_packet(png.clone(), &[], true).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&long[png.len()..long.len()-4]).unwrap();
+        assert_eq!(meta, serde_json::json!({"scroll":true, "marks":[] }));
     }
 
     #[test]

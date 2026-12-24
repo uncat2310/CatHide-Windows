@@ -12,6 +12,7 @@ export interface ImageItem {
   ext: string;
   /** Original PNG supplied by the native screenshot tool, never an arbitrary file. */
   capture?: boolean;
+  scrollCapture?: boolean;
   /** Absolute path when opened from disk through Tauri. */
   path?: string;
   /** Original pixel size (the texture may be downscaled to fit the GPU). */

@@ -1,4 +1,4 @@
-import type { Stroke } from "../lib/strokes";
+import { inStrip, type Stroke } from "../lib/strokes";
 import type { ImageItem } from "../lib/images";
 import { visibleRows } from "../lib/long";
 import type { Frame, GlassRenderer } from "./renderer";
@@ -17,12 +17,6 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
   let live: Stroke | null = null;
   let painter: MaskCompositor | null = null;
   let canvas: OffscreenCanvas | null = null;
-  const local = (s: Stroke): Stroke => ({
-    ...s,
-    points: s.points.map(([x, y]) => [x, y - top]),
-    rect: s.rect && { ...s.rect, y: s.rect.y - top },
-  });
-
   // Keep the decoded source only for the active item, never the entire filmstrip.
   void createImageBitmap(source).then((image) => {
     if (closed) return image.close();
@@ -56,7 +50,7 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
       }
       top = offset;
       rows = length;
-      painter?.setSource(strip, width, rows, width, height, rows);
+      painter?.setSource(strip, width, rows, width, height, rows, top);
       committed = null;
       live = null;
     }
@@ -64,15 +58,15 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
     if (image.tex !== item.tex && (main.strokes.length || main.drawing)) {
       if (!painter) {
         painter = new MaskCompositor(renderer.gl);
-        painter.setSource(strip, width, rows, width, height, rows);
+        painter.setSource(strip, width, rows, width, height, rows, top);
       }
       if (committed !== main.strokes) {
-        painter.renderAll(main.strokes.map(local));
+        painter.renderAll(main.strokes.map((s) => inStrip(s, top)));
         committed = main.strokes;
         live = null;
       }
       if (live !== main.drawing) {
-        painter.renderLive(main.drawing && local(main.drawing));
+        painter.renderLive(main.drawing && inStrip(main.drawing, top));
         live = main.drawing;
       }
       tex = painter.display!;

@@ -502,6 +502,8 @@ button:disabled { cursor: default; }
 /* ================= crop & rotate ================= */
 /* Clip the dimming layer, not the hit targets straddling the image boundary. */
 .crop-area { position: absolute; z-index: 3; }
+/* The page can extend under both toolbars while the middle is in view. */
+.ui:has(> .crop-area) > :is(.titlebar, .bottom) { z-index: 4; }
 .crop-shade { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .crop-shade i { position: absolute; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.52); }
 .crop-box {
@@ -972,7 +974,7 @@ html.long-page #root { height: 100%; }
 .long-stage { position: relative; margin: 0 auto; user-select: none; }
 .long-frame { position: absolute; top: 0; bottom: 0; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--fg-08); user-select: none; }
 .long.cut .long-frame { cursor: row-resize; touch-action: none; }
-.long.cut .long-edge { display: none; }
+.long .long-band.trim { background: rgba(0,0,0,.48); border: 1px solid var(--accent); }
 .long-seg { background-repeat: no-repeat; }
 /* The seam: 恢复 in the middle, a dashed line either side stopping short of it. */
 .long-seam { position: absolute; left: 0; right: 0; height: 0; z-index: 2; }
@@ -994,8 +996,8 @@ html.long-page #root { height: 100%; }
 .long-edge.top { top: -11px; }
 .long-edge.bottom { bottom: -11px; }
 .long-edge:is(.left, .right) { top: 0; bottom: 0; width: 22px; cursor: ew-resize; }
-.long-edge.left { left: -11px; clip-path: inset(0 max(0px, 11px - var(--half-width)) 0 0); }
-.long-edge.right { right: -11px; clip-path: inset(0 0 0 max(0px, 11px - var(--half-width))); }
+.long-edge.left { left: -11px; max-width: calc(11px + var(--half-width)); }
+.long-edge.right { right: -11px; max-width: calc(11px + var(--half-width)); }
 .long-edge::before { content: ""; position: absolute; background: var(--accent); opacity: 0; transition: opacity 0.15s; }
 .long-edge:is(.top, .bottom)::before { inset: 10px 0; }
 .long-edge:is(.left, .right)::before { inset: 0 10px; }
@@ -1088,3 +1090,12 @@ html.long-page #root { height: 100%; }
 @media (max-width: 930px) { .bottom .pill { zoom: 0.90; } }
 @media (max-width: 830px) { .bottom .pill { zoom: 0.80; } }
 .palette-panel:focus { outline: none; }
+
+.crop-ratio { color: inherit; font: inherit; border: 0; background: transparent; border-radius: 8px; padding: 5px; }
+.crop-ratio:hover { background: var(--fg-08); }
+.crop-ratio option { color: CanvasText; background: Canvas; }
+.crop-box { box-shadow: 0 0 0 2.5px rgba(0,0,0,.28); }
+.crop-box .grip { user-select: none; }
+@media (max-width: 830px) {
+  .crop-pill .pill-btn { padding-inline: 8px; }
+}

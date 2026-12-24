@@ -58,3 +58,23 @@ export function readingScale(viewport: number, visibleWidth: number, originalPer
 export function longBrush(diameter: number, cssPerOriginal: number) {
   return diameter / cssPerOriginal;
 }
+
+/** Translate a drag on stitched rows to the original image, skipping all hidden gaps. */
+export function trimVisible(start: Edit, edge: Edge, delta: number, width: number, height: number): Edit {
+  if (edge === "left" || edge === "right" || !start.cuts.length) return trimEdge(start, edge, delta, width, height);
+  const rows = kept({ ...start, top: 0, bottom: height });
+  const length = (end: number) => rows.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, end) - a), 0);
+  const source = (y: number) => {
+    for (const [a, b] of rows) {
+      if (y < b - a) return a + y;
+      y -= b - a;
+    }
+    return height;
+  };
+  const total = length(height);
+  const page = { ...start, top: length(start.top), bottom: length(start.bottom), cuts: [] };
+  const next = trimEdge(page, edge, delta, width, total);
+  if (next[edge] === page[edge]) return start;
+  if (edge === "top") return { ...start, top: next.top === 0 ? 0 : source(next.top) };
+  return { ...start, bottom: next.bottom === total ? height : source(next.bottom - 1) + 1 };
+}

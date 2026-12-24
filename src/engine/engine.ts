@@ -148,8 +148,10 @@ export class GlassEngine {
     if (!this.image) return;
     const c = this.image.crop;
     if (this.image.rot === rot && c.x === crop.x && c.y === crop.y && c.w === crop.w && c.h === crop.h) return;
+    const reopening = this.image.rot === rot && c.y > 0 && crop.y === 0 && crop.h === 1;
     this.image = { ...this.image, rot, crop };
     this.fit();
+    if (reopening && this.isLong()) this.panBy(0, -c.y * visibleSize(this.image)[1] * this.view.zoom);
     this.force = true;
   }
 
@@ -157,10 +159,20 @@ export class GlassEngine {
   /** A preset on a reading-width long image should start where the user can see it. */
   cropViewport(): CropRect | undefined {
     if (!this.image || !this.isLong()) return;
+    const width = visibleSize(this.image)[0] * this.view.zoom;
     const height = visibleSize(this.image)[1] * this.view.zoom;
+    const x = Math.max(0, (14 - this.view.x) / width);
+    const right = Math.min(1, (this.canvas.clientWidth - 14 - this.view.x) / width);
     const y = Math.max(0, (TOP_INSET + 14 - this.view.y) / height);
     const bottom = Math.min(1, (TOP_INSET + this.viewportHeight() - 14 - this.view.y) / height);
-    if (bottom > y) return { x: 0, y, w: 1, h: bottom - y };
+    if (bottom > y && right > x) return { x, y, w: right - x, h: bottom - y };
+  }
+
+  restoreView(previous: View) {
+    this.glide = null;
+    this.view = { ...previous };
+    if (this.view.mode === "fit") this.fit();
+    else this.emitView();
   }
 
   /** Swap the texture shown (composite / original) without refitting the view. */
@@ -221,10 +233,12 @@ export class GlassEngine {
    * A long screenshot: much taller than wide (a portrait photo or a phone screenshot is not,
    * however short the window), and fitting the width would make it about two screens tall.
    */
-  private isLong() {
+  isLong() {
     if (!this.image) return false;
     const [iw, ih] = visibleSize(this.image);
-    return ih / Math.max(1, iw) > LONG_ASPECT && ih * this.longScale() > this.viewportHeight() * 2;
+    const captured = this.image.scrollCapture && this.image.rot % 2 === 0;
+    const limit = captured ? this.viewportHeight() - 28 : this.viewportHeight() * 2;
+    return (captured || ih / Math.max(1, iw) > LONG_ASPECT) && ih * this.longScale() > limit;
   }
 
   private longScale() {
@@ -262,6 +276,34 @@ export class GlassEngine {
     v.zoom = z;
     v.mode = "custom";
     this.emitView();
+  }
+
+  /** The WebView crop overlay is a sibling of the canvas. Both use this path. */
+  handleWheel(e: WheelEvent) {
+    e.preventDefault();
+    if (!this.image) return;
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.viewportHeight() : 1;
+    if (this.isLong() && !e.ctrlKey && !e.metaKey) {
+      const horizontal = this.image.width * this.image.crop.w * this.view.zoom > this.canvas.clientWidth;
+      this.panBy(horizontal ? -e.deltaX * unit : 0, -e.deltaY * unit);
+      return;
+    }
+    const dy = e.deltaY * unit;
+    const k = e.ctrlKey && Math.abs(dy) < 32 ? 0.01 : 0.0015;
+    this.zoomAt(this.view.zoom * Math.exp(-dy * k), e.clientX, e.clientY);
+  }
+
+  navigatePage(key: string) {
+    if (!this.isLong()) return false;
+    const step = Math.max(44, this.viewportHeight() - 40);
+    const offsets: Record<string, number> = { Home: Infinity, End: -Infinity, PageUp: step, PageDown: -step };
+    if (!Object.hasOwn(offsets, key)) return false;
+    this.panBy(0, offsets[key]);
+    return true;
+  }
+
+  get pageBounds() {
+    return { top: TOP_INSET, bottom: TOP_INSET + this.viewportHeight() };
   }
 
   panBy(dx: number, dy: number) {
@@ -330,7 +372,17 @@ export class GlassEngine {
   private resize() {
     this.renderer.resize(this.canvas.clientWidth, this.canvas.clientHeight, window.devicePixelRatio);
     if (this.view.mode === "fit") this.fit();
-    else this.view.fit = this.fitScale();
+    else {
+      const v = this.view;
+      if (this.image && this.isLong() && Math.abs(v.zoom - v.fit) < 0.00001) {
+        const top = (TOP_INSET + 14 - v.y) / v.zoom;
+        this.view = this.fittedView();
+        this.panBy(0, -top * this.view.zoom);
+      } else {
+        v.fit = this.isLong() ? this.longScale() : this.fitScale();
+        this.emitView();
+      }
+    }
     this.force = true;
   }
 
@@ -378,14 +430,7 @@ export class GlassEngine {
       c.classList.remove("panning");
     };
     const leave = () => this.tool?.hover(null);
-    const wheel = (e: WheelEvent) => {
-      e.preventDefault();
-      if (!this.image) return;
-      // The wheel zooms (about the pointer), long screenshots too; moving is the right button's.
-      // Pinch on a precision touchpad arrives as ctrl+wheel with small deltas.
-      const k = e.ctrlKey ? 0.01 : 0.0015;
-      this.zoomAt(this.view.zoom * Math.exp(-e.deltaY * k), e.clientX, e.clientY);
-    };
+    const wheel = (e: WheelEvent) => this.handleWheel(e);
     const menu = (e: MouseEvent) => e.preventDefault();
     const key = (e: KeyboardEvent) => {
       if (e.key !== " " || (e.target as HTMLElement)?.closest?.("input, textarea, button")) return;

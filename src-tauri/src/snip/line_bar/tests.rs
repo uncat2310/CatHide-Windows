@@ -283,7 +283,7 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
             if let Ok(path) = std::env::var("CATHIDE_INK_SAMPLES") {
                 let file = std::path::Path::new(&path).join(format!("win-erase-{scale}.bin"));
                 let image = crate::encode_png(clean.width, clean.height, &clean.rgba).unwrap();
-                std::fs::write(file, crate::capture_packet(image, &clean.marks).unwrap()).unwrap();
+                std::fs::write(file, crate::capture_packet(image, &clean.marks, false).unwrap()).unwrap();
             }
             o.undo();
             assert!(before.rgba == o.output(Action::Copy, sel).unwrap().rgba);
@@ -326,7 +326,7 @@ fn overlay_routes_mixed_ink_to_copy_save_and_editor() {
             );
             if let Some(path) = std::env::var_os("CATHIDE_INK_SAMPLES") {
                 let original = crate::encode_png(edit.width, edit.height, &edit.rgba).unwrap();
-                let packet = crate::capture_packet(original, &edit.marks).unwrap();
+                let packet = crate::capture_packet(original, &edit.marks, false).unwrap();
                 let file = std::path::Path::new(&path).join(format!("win-edit-{scale}.bin"));
                 std::fs::write(file, packet).unwrap();
             }
@@ -579,7 +579,7 @@ unsafe fn check_mask_strokes(o: &mut Overlay, target: &Surface, sel: RECT, scale
     );
     if let Some(path) = std::env::var_os("CATHIDE_INK_SAMPLES") {
         let original = crate::encode_png(edit.width, edit.height, &edit.rgba).unwrap();
-        let packet = crate::capture_packet(original, &handoff.marks).unwrap();
+        let packet = crate::capture_packet(original, &handoff.marks, false).unwrap();
         std::fs::write(
             std::path::Path::new(&path).join(format!("win-mask-{scale}.bin")),
             packet,
@@ -654,6 +654,7 @@ unsafe fn check_mask_strokes(o: &mut Overlay, target: &Surface, sel: RECT, scale
         let packet = crate::capture_packet(
             crate::encode_png(clean.width, clean.height, &clean.rgba).unwrap(),
             &clean.marks,
+            false,
         )
         .unwrap();
         std::fs::write(

@@ -1,6 +1,6 @@
 import { useAppPrefs } from "../lib/appPrefs";
-import { kept, trimEdge, type Edge, type Edit, type Range } from "../lib/long";
-import { Copy, Download, Minus, Pencil, Scissors, Undo2, X } from "lucide-react";
+import { kept, trimVisible, type Edge, type Edit, type Range } from "../lib/long";
+import { Copy, Download, Minus, Pencil, Scissors, Redo2, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 /**
@@ -30,7 +30,15 @@ export function LongShot() {
   const [history, setHistory] = useState<Edit[]>([]);
   const [cutting, setCutting] = useState(false);
   const toggleCut = () => setCutting((on) => !on);
-  const [band, setBand] = useState<Range | null>(null);
+  const [future, setFuture] = useState<Edit[]>([]);
+  const band = useRef<HTMLDivElement>(null);
+  const follow = useRef(0);
+  const pointer = useRef({ x: 0, y: 0 });
+  const clearPreview = useCallback(() => {
+    cancelAnimationFrame(follow.current);
+    follow.current = 0;
+    if (band.current) band.current.hidden = true;
+  }, []);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [width, setWidth] = useState(600);
@@ -51,7 +59,8 @@ export function LongShot() {
       const w = head.getUint32(0, true), h = head.getUint32(4, true);
       const blob = new Blob([new Uint8Array(bytes, 16 + length)], { type: "image/png" });
       drag.current = null;
-      setBand(null);
+      clearPreview();
+      setFuture([]);
       setSize({ w, h, id: head.getUint32(8, true) });
       setEdit({ left: 0, right: w, top: 0, bottom: h, cuts: [] });
       setHistory([]);
@@ -110,14 +119,23 @@ export function LongShot() {
   const stageY = (clientY: number) => clientY - (stage.current?.getBoundingClientRect().top ?? 0);
 
   const commit = (next: Edit) => {
+    setFuture([]);
     setHistory((h) => [...h.slice(-49), edit]);
     setEdit(next);
   };
   const undo = () => {
     if (history.length) {
+      setFuture((f) => [...f, edit]);
       setEdit(history[history.length - 1]);
       setHistory(history.slice(0, -1));
     }
+  };
+
+  const redo = () => {
+    if (!future.length) return;
+    setHistory((h) => [...h, edit]);
+    setEdit(future[future.length - 1]);
+    setFuture(future.slice(0, -1));
   };
 
   const startTrim = (edge: Edge, e: React.PointerEvent) => {
@@ -125,39 +143,69 @@ export function LongShot() {
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    const from = edge === "left" || edge === "right" ? e.clientX : e.clientY;
+    const from = edge === "left" || edge === "right" ? e.clientX : stageY(e.clientY);
     drag.current = { pointer: e.pointerId, kind: "trim", edge, from, start: edit, scale: k, next: edit };
   };
 
   const cancelDrag = useCallback(() => {
-    if (drag.current?.kind === "trim") setEdit(drag.current.start);
     drag.current = null;
-    setBand(null);
-  }, []);
+    clearPreview();
+  }, [clearPreview]);
   useEffect(() => {
     window.addEventListener("blur", cancelDrag);
-    return () => window.removeEventListener("blur", cancelDrag);
-  }, [cancelDrag]);
+    return () => { window.removeEventListener("blur", cancelDrag); clearPreview(); };
+  }, [cancelDrag, clearPreview]);
+  useLayoutEffect(cancelDrag, [width, cancelDrag]);
 
-  const move = (e: React.PointerEvent) => {
-    const d = drag.current;
-    if (!d || d.pointer !== e.pointerId || !size) return;
+  // Only the overlay changes during a gesture. Relayout, trim and undo history commit once on release.
+  const paint = () => {
+    const d = drag.current, el = band.current;
+    if (!d || !size || !el) return;
+    const y = Math.max(0, Math.min(total * k, stageY(pointer.current.y)));
+    const w = (right - left) * k;
+    let x = 0, dx = w, a = 0, b = total * k;
     if (d.kind === "trim") {
       const side = d.edge === "left" || d.edge === "right";
-      const delta = ((side ? e.clientX : e.clientY) - d.from) / d.scale;
-      const next = trimEdge(d.start, d.edge, delta, size.w, size.h);
-      if (next[d.edge] !== d.next[d.edge]) setEdit(next);
-      d.next = next;
-      if (side) return; // Horizontal trimming must not scroll the long image.
+      const delta = (side ? pointer.current.x : stageY(pointer.current.y)) - d.from;
+      d.next = trimVisible(d.start, d.edge, delta / d.scale, size.w, size.h);
+      if (side) {
+        const start = d.edge === "left" ? 0 : w;
+        const end = (d.next[d.edge] - left) * k;
+        x = Math.min(start, end);
+        dx = Math.abs(end - start);
+      } else {
+        const n = kept(d.next).reduce((sum, [lo, hi]) => sum + hi - lo, 0);
+        const offset = (total - n) * k;
+        if (d.edge === "top") { a = Math.min(0, offset); b = Math.max(0, offset); }
+        else { a = b - Math.max(0, offset); b -= Math.min(0, offset); }
+      }
+      el.className = "long-band trim";
     } else {
-      d.to = stageY(e.clientY);
-      setBand([Math.min(d.from, d.to), Math.max(d.from, d.to)]);
+      d.to = y;
+      a = Math.min(d.from, y);
+      b = Math.max(d.from, y);
+      el.className = "long-band";
     }
-    const s = scroller.current;
-    if (s && e.type === "pointermove") {
-      if (e.clientY < 70) s.scrollTop -= 20;
-      else if (e.clientY > window.innerHeight - 110) s.scrollTop += 20;
-    }
+    el.hidden = false;
+    Object.assign(el.style, { top: a + "px", height: (b - a) + "px", left: x + "px", width: dx + "px" });
+  };
+  const scrollTick = () => {
+    follow.current = 0;
+    const s = scroller.current, d = drag.current;
+    if (!s || !d || (d.kind === "trim" && (d.edge === "left" || d.edge === "right"))) return;
+    const y = pointer.current.y, before = s.scrollTop;
+    const delta = y - Math.max(36, Math.min(s.clientHeight - 82, y));
+    if (!delta) return;
+    s.scrollTop += Math.max(-24, Math.min(24, delta * 0.5));
+    if (s.scrollTop === before) return;
+    paint();
+    follow.current = requestAnimationFrame(scrollTick);
+  };
+  const move = (e: React.PointerEvent) => {
+    if (drag.current?.pointer !== e.pointerId) return;
+    pointer.current = { x: e.clientX, y: e.clientY };
+    paint();
+    if (!follow.current && e.type === "pointermove") follow.current = requestAnimationFrame(scrollTick);
   };
   const cancelPointer = (e: React.PointerEvent) => {
     if (drag.current?.pointer === e.pointerId) cancelDrag();
@@ -167,11 +215,11 @@ export function LongShot() {
     if (!d || d.pointer !== e.pointerId) return;
     move(e);
     drag.current = null;
+    clearPreview();
     if (d.kind === "trim") {
-      if (d.next[d.edge] !== d.start[d.edge]) setHistory((h) => [...h.slice(-49), d.start]);
+      if (d.next[d.edge] !== d.start[d.edge]) commit(d.next);
       return;
     }
-    setBand(null);
     const y0 = Math.min(d.from, d.to), y1 = Math.max(d.from, d.to);
     if (y1 - y0 < 4) return;
     const a = Math.round(toImage(y0)), b = Math.round(toImage(y1));
@@ -203,7 +251,8 @@ export function LongShot() {
       if (!ctrl && !e.altKey && !e.repeat && letter === editKey.toLowerCase()) {
         e.preventDefault();
         void act("edit");
-      } else if (ctrl && e.key.toLowerCase() === "z") (e.preventDefault(), undo());
+      } else if (ctrl && (letter === "y" || (letter === "z" && e.shiftKey))) (e.preventDefault(), redo());
+      else if (ctrl && letter === "z") (e.preventDefault(), undo());
       else if (ctrl && e.key.toLowerCase() === "c") void act("copy");
       else if (ctrl && e.key.toLowerCase() === "s") (e.preventDefault(), void act("save"));
       else if (e.key === "Escape") setCutting(false);
@@ -220,7 +269,7 @@ export function LongShot() {
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [busy, editKey, history, size, edit, segs]);
+  }, [busy, editKey, history, future, size, edit, segs]);
 
   // Where the seams are (as shown), and which cuts each one stands for.
   const seams: { y: number; gap: Range }[] = [];
@@ -244,7 +293,7 @@ export function LongShot() {
           <X size={15} strokeWidth={1.8} />
         </button>
       </span>
-      <div className="long-scroll soft-scroll" ref={scroller}>
+      <div className="long-scroll soft-scroll" ref={scroller} onScroll={() => { if (drag.current) paint(); }}>
         {url && size && (
           <div
             className="long-stage"
@@ -260,7 +309,7 @@ export function LongShot() {
               const y = stageY(e.clientY);
               e.currentTarget.setPointerCapture(e.pointerId);
               drag.current = { pointer: e.pointerId, kind: "cut", from: y, to: y };
-              setBand([y, y]);
+              pointer.current = { x: e.clientX, y: e.clientY };
             }}
           >
             <div style={{ clipPath: left === 0 && right === size.w ? undefined : `inset(0 ${(size.w - right) * k}px 0 ${left * k}px)` }}>
@@ -281,7 +330,7 @@ export function LongShot() {
                   </button>
                 </div>
               ))}
-              {band && <div className="long-band" style={{ top: band[0], height: band[1] - band[0] }} />}
+              <div ref={band} className="long-band" hidden />
               {edges.map((edge) => (
                 <div key={edge} className={`long-edge ${edge}`} onPointerDown={(e) => startTrim(edge, e)}>
                   <i />
@@ -302,12 +351,15 @@ export function LongShot() {
             {right - left} × {total}
           </small>
         )}
-        <button className={cutting ? "lp on" : "lp"} disabled={!size || !!busy} onClick={toggleCut} aria-pressed={cutting} data-tip="在图上拖选一段，松手就剪掉，上下自动接起来 (X)">
+        <button className={cutting ? "lp on" : "lp"} disabled={!size || !!busy} onClick={toggleCut} aria-pressed={cutting} data-tip="拖选中段，松手剪掉 (X)">
           <Scissors size={15} strokeWidth={1.9} />
           剪掉一段
         </button>
         <button className="lp" onClick={undo} disabled={!history.length || !!busy} aria-label="撤销" data-tip="撤销 (Ctrl+Z)">
           <Undo2 size={15} strokeWidth={1.9} />
+        </button>
+        <button className="lp" onClick={redo} disabled={!future.length || !!busy} aria-label="重做" data-tip="重做 (Ctrl+Y)">
+          <Redo2 size={15} strokeWidth={1.9} />
         </button>
         <span className="lp-sep" />
         <button className="lp" disabled={!size || !!busy} onClick={() => void act("edit")} data-tip={`进入精修 (${editKey})`}>

@@ -73,9 +73,9 @@ export function MaskTools(p: Props) {
     c.setSource(item.tex, item.texWidth, item.texHeight, item.width, item.height);
     c.renderAll(item.strokes);
     shown.current = { id: item.id, strokes: item.strokes };
-    const tall = item.height > item.width * 2.5;
+    const tall = item.scrollCapture || item.height > item.width * 2.5;
     engine.setImage({ tex: p.comparing ? item.tex : c.display!, width: item.texWidth, height: item.texHeight,
-      originalPerTexel: tall ? item.width / item.texWidth : 1, rot: p.rot, crop: p.crop });
+      scrollCapture: item.scrollCapture, originalPerTexel: tall ? item.width / item.texWidth : 1, rot: p.rot, crop: p.crop });
     return longDetail(engine.renderer, item, c, show);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, p.item?.id, !!p.item?.tex]);
@@ -116,7 +116,7 @@ export function MaskTools(p: Props) {
     const zoom = (item: ImageItem) => engine.view.zoom * item.texWidth / item.width;
     const diameter = (item: ImageItem) => {
       const { tool, inkWidth } = latest.current;
-      if (tool === "mosaic" && item.height > item.width * 2.5) return longBrush(inkWidth, zoom(item));
+      if (tool === "mosaic" && engine.isLong()) return longBrush(inkWidth, zoom(item));
       return inkWidth;
     };
     const placeRing = (e: PointerEvent | null) => {

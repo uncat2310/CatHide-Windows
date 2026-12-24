@@ -50,3 +50,9 @@ test("only an unchanged native shot can skip the renderer, including a 30,000-ro
     assert.equal(originalCapture({ ...item, ...edit }, "png", false), null);
   }
 });
+
+test("a short stitched page keeps its reading mode and cannot omit the marks list", () => {
+  assert.equal(decodeCapture(packet({ scroll: true, marks: [] })).scroll, true);
+  assert.equal(decodeCapture(packet([])).scroll, false);
+  assert.throws(() => decodeCapture(packet({ scroll: true })));
+});
