@@ -14,8 +14,11 @@ export function decodeCapture(packet: ArrayBuffer) {
   if (end <= 0) throw new Error("截图数据不完整");
   const start = end - new DataView(packet).getUint32(end, true);
   if (start < 8) throw new Error("截图数据不完整");
-  const marks: CaptureMark[] = JSON.parse(new TextDecoder().decode(new Uint8Array(packet, start, end - start)));
-  const strokes = marks.map((m): Stroke => {
+  const meta: unknown = JSON.parse(new TextDecoder().decode(new Uint8Array(packet, start, end - start)));
+  const scroll = !Array.isArray(meta) && !!meta && typeof meta === "object" && "scroll" in meta && meta.scroll === true;
+  const marks = scroll && "marks" in meta ? meta.marks : meta;
+  if (!Array.isArray(marks)) throw new Error("截图标记不完整");
+  const strokes = (marks as CaptureMark[]).map((m): Stroke => {
     if (!Number.isFinite(m.width) || m.width <= 0 || !Array.isArray(m.points) || !m.points.length ||
         !m.points.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) {
       throw new Error("截图标记不完整");
@@ -32,7 +35,7 @@ export function decodeCapture(packet: ArrayBuffer) {
         throw new Error("无法识别截图标记");
     }
   });
-  return { png: new Uint8Array(packet, 0, start), strokes };
+  return { png: new Uint8Array(packet, 0, start), strokes, scroll };
 }
 
 export function preferredFormat(capture: boolean | undefined, previous: string | null): "png" | "jpeg" {

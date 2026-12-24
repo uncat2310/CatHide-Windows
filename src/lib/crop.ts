@@ -15,7 +15,7 @@ export const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
 export const ASPECT_TITLE: Record<AspectPreset, string> = { free: "自由", original: "原比例", square: "1:1", "4:3": "4:3", "16:9": "16:9" };
 const MIN_SIZE = 0.06;
 
-export const isFullCrop = (c: CropRect) => Math.abs(c.x) < 1e-4 && Math.abs(c.y) < 1e-4 && Math.abs(c.w - 1) < 1e-4 && Math.abs(c.h - 1) < 1e-4;
+export const isFullCrop = (c: CropRect) => Math.abs(c.x) < 1e-8 && Math.abs(c.y) < 1e-8 && Math.abs(c.w - 1) < 1e-8 && Math.abs(c.h - 1) < 1e-8;
 export const sameCrop = (a: CropRect, b: CropRect) => Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6 && Math.abs(a.w - b.w) < 1e-6 && Math.abs(a.h - b.h) < 1e-6;
 
 /** Size of a w×h image after `rot` quarter turns. */
@@ -88,8 +88,9 @@ export function adjustCrop(s: CropRect, handle: Handle, dx: number, dy: number, 
   const mB = handle.includes("b");
   // A 16:9 box on a long screenshot may occupy far less than 6% of the image height.
   const nr = ratio && ratio > 0 ? ratio * (h / w) : 0;
-  const minW = Math.min(s.w, MIN_SIZE * Math.min(1, nr || 1));
-  const minH = Math.min(s.h, MIN_SIZE / Math.max(1, nr));
+  const minimum = Math.min(24, Math.max(1, MIN_SIZE * Math.min(w, h)));
+  const minW = Math.min(s.w, minimum / w * Math.min(1, nr || 1));
+  const minH = Math.min(s.h, minimum / h / Math.max(1, nr));
   if (mL) left = Math.max(0, Math.min(right - minW, left + dx));
   if (mR) right = Math.min(1, Math.max(left + minW, right + dx));
   if (mT) top = Math.max(0, Math.min(bottom - minH, top + dy));
@@ -122,4 +123,27 @@ export function sampleBounds(w: number, h: number, rot: Rotation, crop: CropRect
   const x = Math.max(0, Math.min(w-1, Math.round(Math.min(ax, bx))));
   const y = Math.max(0, Math.min(h-1, Math.round(Math.min(ay, by))));
   return { x, y, right: Math.min(w, Math.max(x+1, Math.round(Math.max(ax,bx)))), bottom: Math.min(h, Math.max(y+1, Math.round(Math.max(ay,by)))) };
+}
+
+export type PageCrop = "above" | "below" | "screen";
+
+/** Use the viewport as a pair of handles. Side trims survive setting either end. */
+export function cropPage(draft: CropRect, view: CropRect, action: PageCrop): CropRect {
+  if (action === "screen") return view;
+  const start = action === "above" ? view.y : draft.y;
+  const end = action === "below" ? view.y + view.h : draft.y + draft.h;
+  const y = start < end || action === "above" ? start : 0;
+  const bottom = start < end || action === "below" ? end : 1;
+  return { x: draft.x, y, w: draft.w, h: bottom - y };
+}
+
+/** A single set of integer bounds for the toolbar, canvas and strip exporter. */
+export function pixelCrop(w: number, h: number, rot: Rotation, crop: CropRect) {
+  const [rw, rh] = rotatedSize(w, h, rot);
+  const x = Math.max(0, Math.min(rw - 1, Math.round(crop.x * rw)));
+  const y = Math.max(0, Math.min(rh - 1, Math.round(crop.y * rh)));
+  const width = Math.max(1, Math.min(rw - x, Math.round(crop.w * rw)));
+  const height = Math.max(1, Math.min(rh - y, Math.round(crop.h * rh)));
+  const first = [y, h - x - width, h - y - height, x][rot];
+  return { x, y, width, height, first, end: first + (rot % 2 ? width : height) };
 }

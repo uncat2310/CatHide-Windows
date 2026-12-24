@@ -17,6 +17,16 @@ export interface Stroke {
   color?: InkColor;
 }
 
+/** Keep the same original-pixel coordinates for the visible and exported strips. */
+export function inStrip(s: Stroke, top: number): Stroke {
+  if (top === 0) return s;
+  return {
+    ...s,
+    points: s.points.map(([x, y]) => [x, y - top]),
+    rect: s.rect && { ...s.rect, y: s.rect.y - top },
+  };
+}
+
 /** Pen and arrow strokes: ink drawn above all masking. */
 export const isInk = (s: Stroke) => s.tool === "pen" || s.tool === "arrow";
 

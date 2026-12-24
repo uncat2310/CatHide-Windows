@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { adjustCrop, FULL_CROP, fittedCrop, rotateCropCW, sameCrop, sampleBounds } from "../src/lib/crop.ts";
-import { kept, trimEdge } from "../src/lib/long.ts";
+import { adjustCrop, pixelCrop, isFullCrop, cropPage, FULL_CROP, fittedCrop, rotateCropCW, sameCrop, sampleBounds } from "../src/lib/crop.ts";
+import { inStrip } from "../src/lib/strokes.ts";
+import { kept, trimEdge, trimVisible } from "../src/lib/long.ts";
 
 test("free crop moves one edge only, including after rotation", () => {
   for (const [w, h] of [[3072, 15804], [15804, 3072], [320, 100000], [960, 540]]) {
@@ -54,4 +55,60 @@ test("a tiny remaining row or narrow source cannot be trimmed away", () => {
   for (const [edge,delta] of [["left",7],["right",-7],["top",40],["bottom",-40]]) {
     assert.deepEqual(trimEdge(s, edge, delta, 12, 100000), s);
   }
+});
+
+test("a 50px region and even a 1px top trim survive on a 100k image", () => {
+  const box = adjustCrop(FULL_CROP, "b", 0, -0.9995, null, 1000, 100000);
+  assert.equal(sampleBounds(1000, 100000, 0, box).bottom, 50);
+  assert.ok(!isFullCrop({ ...FULL_CROP, h: .99999 }));
+});
+
+test("long crop can set two endpoints a page at a time and replace them", () => {
+  const first = { x: 0, y: .2, w: 1, h: .1 };
+  const last = { ...first, y: .8 };
+  const begin = cropPage({ ...FULL_CROP, x: .2, w: .6 }, first, "above");
+  const range = cropPage(begin, last, "below");
+  assert.deepEqual(sampleBounds(1000, 10000, 0, range), { x: 200, y: 2000, right: 800, bottom: 9000 });
+  assert.deepEqual(cropPage(range, last, "screen"), last);
+  assert.equal(cropPage(last, first, "below").y, 0);
+});
+
+test("trimming the stitched preview crosses multiple hidden ranges in either direction", () => {
+  const page = { left: 0, right: 2310, top: 0, bottom: 17994, cuts: [[100,500],[600,650]] };
+  const trim = (s, e, d) => trimVisible(s, e, d, 2310, 17994);
+  const start = trim(page, "top", 255);
+  assert.deepEqual(kept(start), [[705,17994]]);
+  assert.deepEqual(trim(start, "top", -255), page);
+  const end = trim(page, "bottom", 100 - 17544);
+  assert.deepEqual(kept(end), [[0,100]]);
+  assert.deepEqual(trim(end, "bottom", 99999), page);
+});
+
+test("rotation uses the same original rows as the crop displayed in the title", () => {
+  const w = 648, h = 18000;
+  let c = { x: 1 / 3, y: 1 / 4, w: 1 / 3, h: 1 / 6 };
+  for (let r = 0; r < 4; ++r) {
+    const px = pixelCrop(w, h, r, c);
+    assert.equal(px.first, 4500);
+    assert.equal(px.end, 7500);
+    assert.equal(px.width, r % 2 ? 3000 : 216);
+    assert.equal(px.height, r % 2 ? 216 : 3000);
+    c = rotateCropCW(c);
+  }
+  const bottom = pixelCrop(640, 100000, 0, { x: 0, y: .99999, w: 1, h: .00001 });
+  assert.equal(bottom.first, 99999);
+  assert.equal(bottom.height, 1);
+});
+
+test("brush, arrow, eraser and solid cover keep their coordinates across strip boundaries", () => {
+  for (const tool of ["brush", "pen", "arrow", "eraser"]) {
+    const stroke = { tool, points: [[5, 2040], [10, 2053], [15, 2064]], diameter: 15 };
+    const next = inStrip(stroke, 2048);
+    assert.deepEqual(next.points, [[5, -8], [10, 5], [15, 16]]);
+    assert.equal(stroke.points[0][1], 2040);
+    assert.equal(next.diameter, 15);
+  }
+  const cover = { tool: "rectangle", effect: "solid", points: [], rect: { x: 25, y: 1995, w: 320, h: 100 } };
+  assert.deepEqual(inStrip(cover, 2048).rect, { x: 25, y: -53, w: 320, h: 100 });
+  assert.equal(cover.rect.y, 1995);
 });

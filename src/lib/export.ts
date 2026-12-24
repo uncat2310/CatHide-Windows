@@ -1,17 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { MaskCompositor } from "../engine/mask";
 import { preferredFormat } from "./capture";
-import { rotatedSize } from "./crop";
+import type { GlassRenderer } from "../engine/renderer";
+import { pixelCrop } from "./crop";
+import { blurRadius, blockSize, inStrip, isInk } from "./strokes";
 import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
 import { bakeInPlace } from "./inplace";
 
 /** Pixel size of an export: the texture after rotation and crop. */
 export function outputSize(item: ImageItem): [number, number] {
-  const [rw, rh] = rotatedSize(item.texWidth, item.texHeight, item.rotation);
-  const cx = Math.round(item.crop.x * rw);
-  const cy = Math.round(item.crop.y * rh);
-  return [Math.max(1, Math.min(rw - cx, Math.round(item.crop.w * rw))), Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)))];
+  const { width, height } = pixelCrop(item.texWidth, item.texHeight, item.rotation, item.crop);
+  return [width, height];
 }
 
 /** A PDF of page images (see write_pdf in lib.rs): page sizes keep the original paper size. */
@@ -69,6 +69,10 @@ export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex
   const out = renderOutput(c, item, format === "jpeg");
   // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
   // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
+  return encodeCanvas(out, format, exif);
+}
+
+async function encodeCanvas(out: OffscreenCanvas, format: ExportFormat, exif: Uint8Array | null) {
   const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
   const bytes = new Uint8Array(await blob.arrayBuffer());
   return exif ? embedExif(bytes, format, exif) : bytes;
@@ -84,26 +88,107 @@ export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTe
   full.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), w, h), 0, 0);
 
   // Rotate, then crop (both non-destructive until here).
-  const [rw, rh] = rotatedSize(w, h, item.rotation);
-  const cx = Math.round(item.crop.x * rw);
-  const cy = Math.round(item.crop.y * rh);
-  const cw = Math.max(1, Math.min(rw - cx, Math.round(item.crop.w * rw)));
-  const ch = Math.max(1, Math.min(rh - cy, Math.round(item.crop.h * rh)));
-  if (!white && item.rotation === 0 && cx === 0 && cy === 0 && cw === w && ch === h) {
+  return cropCanvas(full, item, white, inPlace);
+}
+
+/** Limit extra decoding to images within the long-capture budget. */
+export function canUseSourcePixels(item: ImageItem, maxTextureSize: number, translated: boolean) {
+  if (!item.source || item.doc || translated || item.width * item.height > 134_217_728) return false;
+  if (item.width === item.texWidth && item.height === item.texHeight) return false;
+  return !item.strokes.length || (item.width <= maxTextureSize && (item.scrollCapture || item.height > item.width * 2.5));
+}
+
+/** A long page can exceed the GPU limit even when only a few rows are kept.
+ * Composite overlapping strips at original resolution. The overlap feeds the
+ * Gaussian kernel and mosaic samples, but is never written to the result. */
+async function drawStrips(
+  renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem,
+  bitmap: ImageBitmap, out: OffscreenCanvasRenderingContext2D, first: number, end: number,
+) {
+  const { width, height, strokes } = item;
+  let overlap = 0;
+  for (const s of strokes) {
+    if (isInk(s) || s.tool === "eraser") continue;
+    if (s.effect === "blur") overlap = Math.max(overlap, 3 * blurRadius(s.granularity, width, height) + 1);
+    if (s.effect === "mosaic") overlap = Math.max(overlap, blockSize(s.granularity, width, height));
+  }
+  const step = Math.min(2048, renderer.maxTextureSize - 2 * overlap, Math.floor(4_000_000 / width));
+  if (step < 1) throw new Error("图片超出显卡限制");
+  const strip = new OffscreenCanvas(width, Math.min(height, step + 2 * overlap));
+  const ctx = strip.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("无法绘制长图");
+  const gl = renderer.gl;
+  try {
+    for (let row = first; row < end; row += step) {
+      const count = Math.min(step, end - row);
+      const top = Math.max(0, row - overlap);
+      const rows = Math.min(height, row + count + overlap) - top;
+      if (strip.height !== rows) strip.height = rows;
+      ctx.globalCompositeOperation = "copy";
+      ctx.drawImage(bitmap, 0, top, width, rows, 0, 0, width, rows);
+      const tex = renderer.createImageTexture(strip);
+      try {
+        const px = compositor.renderFull(
+          { tex, texWidth: width, texHeight: rows, width, height, stripTop: top },
+          strokes.map(s => inStrip(s, top)),
+        );
+        // A graphics error must not produce a partly redacted export.
+        if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw new Error("长图合成失败，请重试");
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), width, rows), 0, 0);
+        out.drawImage(strip, 0, row - top, width, count, 0, row, width, count);
+      } finally {
+        renderer.deleteTexture(tex);
+      }
+      if (row + step < end) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+  } finally {
+    strip.width = 0;
+  }
+}
+
+/** The translation layer is positioned in overview pixels. Its regular
+ * compositor remains responsible for exports with a live translation. */
+export async function encodeSourceCrop(
+  renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, source: Blob,
+  format: ExportFormat, exif: Uint8Array | null,
+) {
+  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
+  try {
+    if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
+    const { out, g, first, end } = outputCanvas(bitmap, item, format === "jpeg");
+    if (item.strokes.length) await drawStrips(renderer, compositor, item, bitmap, g, first, end);
+    else g.drawImage(bitmap, 0, 0);
+    return await encodeCanvas(out, format, exif);
+  } finally {
+    bitmap.close();
+  }
+}
+
+function outputCanvas(full: OffscreenCanvas | ImageBitmap, item: ImageItem, white: boolean) {
+  const { width: w, height: h } = full;
+  const { x, y, width, height, first, end } = pixelCrop(w, h, item.rotation, item.crop);
+  const out = new OffscreenCanvas(width, height);
+  const g = out.getContext("2d");
+  if (!g) throw new Error("无法绘制图片");
+  if (white) {
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, width, height);
+  }
+  // Integer quarter turns keep source pixel centres on the grid.
+  const transforms = [[1, 0, 0, 1, 0, 0], [0, 1, -1, 0, h, 0], [-1, 0, 0, -1, w, h], [0, -1, 1, 0, 0, w]];
+  const [a, b, c, d, tx, ty] = transforms[item.rotation];
+  g.setTransform(a, b, c, d, tx - x, ty - y);
+  return { out, g, first, end };
+}
+
+function cropCanvas(full: OffscreenCanvas, item: ImageItem, white: boolean, inPlace: boolean) {
+  const { x, y, width, height } = pixelCrop(full.width, full.height, item.rotation, item.crop);
+  if (!white && !item.rotation && !x && !y && width === full.width && height === full.height) {
     if (inPlace) bakeInPlace(full, item.id);
     return full;
   }
-  const out = new OffscreenCanvas(cw, ch);
-  const g = out.getContext("2d")!;
-  if (white) {
-    // JPEG has no alpha: flatten onto white instead of black.
-    g.fillStyle = "#fff";
-    g.fillRect(0, 0, cw, ch);
-  }
-  g.translate(-cx, -cy);
-  g.rotate((item.rotation * Math.PI) / 2);
-  const [ox, oy] = ([[0, 0], [0, -h], [-w, -h], [-w, 0]] as const)[item.rotation];
-  g.drawImage(full, ox, oy);
+  const { out, g } = outputCanvas(full, item, white);
+  g.drawImage(full, 0, 0);
   if (inPlace) bakeInPlace(out, item.id);
   return out;
 }

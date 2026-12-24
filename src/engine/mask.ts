@@ -22,9 +22,10 @@ const FS_COPY = FS_HEAD + `uniform sampler2D uSrc; void main(){ o = texture(uSrc
 
 // CIPixellate: every block takes the colour at its centre.
 const FS_PIXELATE = FS_HEAD + `
-uniform sampler2D uSrc; uniform float uBlock;
+uniform sampler2D uSrc; uniform float uBlock, uTop;
 void main(){
-  vec2 c = (floor(gl_FragCoord.xy / uBlock) + 0.5) * uBlock;
+  vec2 origin = vec2(0.0, uTop);
+  vec2 c = (floor((gl_FragCoord.xy + origin) / uBlock) + 0.5) * uBlock - origin;
   o = textureLod(uSrc, clamp(c, vec2(0.5), uOut - 0.5) / uOut, 0.0);
 }`;
 
@@ -132,6 +133,7 @@ export class MaskCompositor {
   private origH = 1;
   // An independently rounded texture width must not move a mark hundreds of rows on tall images.
   private scaleY = 1;
+  private sourceTop = 0;
   private w = 1;
   private h = 1;
   private base: Target | null = null;
@@ -173,7 +175,7 @@ export class MaskCompositor {
   }
 
   /** Switch to another image. `origW/H` are the original pixel size strokes are stored in. */
-  setSource(tex: WebGLTexture | null, texW: number, texH: number, origW: number, origH: number, sourceRows = origH) {
+  setSource(tex: WebGLTexture | null, texW: number, texH: number, origW: number, origH: number, sourceRows = origH, top = 0) {
     this.disposeImage();
     this.src = tex;
     if (!tex) return;
@@ -187,6 +189,7 @@ export class MaskCompositor {
     this.w = Math.max(1, Math.round(texW * s));
     this.h = Math.max(1, Math.round(texH * s));
     this.scaleY = this.h / sourceRows;
+    this.sourceTop = top;
     // Unedited items display their mipmapped original. Allocate a composite on first edit.
   }
 
@@ -295,9 +298,10 @@ export class MaskCompositor {
    * Render any image at its full texture resolution for export. Returns RGBA rows, top row
    * first. Uses temporary textures so the on-screen state is untouched.
    */
-  renderFull(img: { tex: WebGLTexture; texWidth: number; texHeight: number; width: number; height: number }, strokes: Stroke[]): Uint8Array {
+  renderFull(img: { tex: WebGLTexture; texWidth: number; texHeight: number; width: number; height: number; stripTop?: number }, strokes: Stroke[]): Uint8Array {
     const gl = this.gl;
     const { texWidth: texW, texHeight: texH } = img;
+    const scaleY = img.stripTop === undefined ? texH / img.height : 1;
     // OCR and ordinary exports need only the original RGBA8 texture. Read its level 0
     // directly instead of allocating two full RGBA targets, an R8 mask and a copy pass.
     if (!strokes.length) {
@@ -320,11 +324,11 @@ export class MaskCompositor {
     const m = this.target(texW, texH, true);
     let c: Target | null = null;
     try {
-      let out = this.composite(strokes.filter((s) => !isInk(s)), texW, texH, img.tex, img.width, img.height, effects, a, b, m, texH / img.height);
+      let out = this.composite(strokes.filter((s) => !isInk(s)), texW, texH, img.tex, img.width, img.height, effects, a, b, m, scaleY, img.stripTop ?? 0);
       const ink = inkLayer(strokes);
       if (ink.length) {
         c = this.target(texW, texH);
-        out = this.applyInk(ink, out, out === a ? b : a, m, texW / img.width, c, texH / img.height);
+        out = this.applyInk(ink, out, out === a ? b : a, m, texW / img.width, c, scaleY);
       }
       const px = new Uint8Array(texW * texH * 4);
       gl.bindFramebuffer(gl.FRAMEBUFFER, out.f);
@@ -346,7 +350,7 @@ export class MaskCompositor {
 
   // ---------------------------------------------------------------------------------------------
 
-  private composite(strokes: Stroke[], w: number, h: number, src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>, a: Target, b: Target, m: Target, scaleY = this.scaleY): Target {
+  private composite(strokes: Stroke[], w: number, h: number, src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>, a: Target, b: Target, m: Target, scaleY = this.scaleY, top = this.sourceTop): Target {
     this.pass(a, this.progs.copy, (u) => this.bind(0, src, u.uSrc));
     const scale = w / origW;
     let cur = a;
@@ -356,26 +360,26 @@ export class MaskCompositor {
       let j = i + 1;
       while (j < strokes.length && sourceKey(strokes[j]) === key) j++;
       this.strokeRunInto(m, strokes.slice(i, j), scale, scaleY);
-      this.blend(cur, this.sourceFor(strokes[i], w, h, src, origW, origH, effects), m, other);
+      this.blend(cur, this.sourceFor(strokes[i], w, h, src, origW, origH, effects, top), m, other);
       [cur, other] = [other, cur];
       i = j;
     }
     return cur;
   }
 
-  private sourceFor(s: Stroke, w: number, h: number, src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>): WebGLTexture {
+  private sourceFor(s: Stroke, w: number, h: number, src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>, top = this.sourceTop): WebGLTexture {
     if (s.tool === "eraser") return src;
     const spec: EffectSpec = { effect: s.effect, granularity: s.granularity };
     const key = specKey(spec);
     let t = effects.get(key);
     if (!t) {
-      t = this.makeEffect(spec, w, h, src, origW, origH);
+      t = this.makeEffect(spec, w, h, src, origW, origH, top);
       effects.set(key, t);
     }
     return t.t;
   }
 
-  private makeEffect(spec: EffectSpec, w: number, h: number, src: WebGLTexture, origW: number, origH: number): Target {
+  private makeEffect(spec: EffectSpec, w: number, h: number, src: WebGLTexture, origW: number, origH: number, top: number): Target {
     const out = this.target(w, h);
     const scale = w / origW;
     if (spec.effect === "mosaic") {
@@ -383,6 +387,7 @@ export class MaskCompositor {
       this.pass(out, this.progs.pixelate, (u) => {
         this.bind(0, src, u.uSrc);
         this.gl.uniform1f(u.uBlock, b);
+        this.gl.uniform1f(u.uTop, top * scale);
       });
     } else if (spec.effect === "blur") {
       const sigma = Math.max(1.5, blurRadius(spec.granularity, origW, origH) * scale);

@@ -22,6 +22,8 @@ import {
   rememberDir,
   rememberFormat,
   outputSize,
+  canUseSourcePixels,
+  encodeSourceCrop,
   renderAndEncode,
   renderOutput,
   uniquePath,
@@ -38,13 +40,14 @@ import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
 import { codeOfTarget, translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
 import { decodePatches, fitAll, fontFor, releasePatches, setLive, translatedText, TranslationJobs, type Block, type InPlace } from "./lib/inplace";
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
-import { aspectRatio, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
+import { aspectRatio, cropPage, pixelCrop, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
 import { canDetect, findSensitive } from "./lib/detection";
 import { suggestionStroke } from "./lib/sensitive";
 import { ACTIONS, matches, editorShortcuts, type Action } from "./lib/shortcuts";
 import { useAppPrefs } from "./lib/appPrefs";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
+import type { View } from "./engine/types";
 import { GlassEngine } from "./engine/engine";
 import { EngineContext } from "./engine/EngineContext";
 import { hasEdits, loadClipboard, stampedName, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
@@ -98,12 +101,12 @@ function useStoredState<T extends string>(key: string, fallback: T, valid: (v: s
 }
 
 /** Read one atomic PNG + marks packet. A malformed packet must never silently lose redactions. */
-async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[] } | null> {
+async function takeCapture(): Promise<{ src: Pending; strokes: Stroke[]; scroll: boolean } | null> {
   const { invoke } = await import("@tauri-apps/api/core");
   const packet = await invoke<ArrayBuffer>("take_capture");
   if (!packet.byteLength) return null;
-  const { png, strokes } = decodeCapture(packet);
-  return { src: { kind: "files", files: [new File([png], stampedName("截图"), { type: "image/png" })] }, strokes };
+  const { png, strokes, scroll } = decodeCapture(packet);
+  return { src: { kind: "files", files: [new File([png], stampedName(scroll ? "长截图" : "截图"), { type: "image/png" })] }, strokes, scroll };
 }
 
 /** Arrow keys → pan direction (where the view travels on the picture). */
@@ -289,17 +292,28 @@ export default function App() {
   }, []);
 
   const isCropping = !!cropping;
+  const [readingPage, setReadingPage] = useState(false);
   useEffect(() => {
     engine?.setBottomInset(showDock && !isCropping ? 162 : 74);
   }, [engine, showDock, isCropping]);
-  // The crop box needs the whole image on screen: glide back from a zoomed-in view.
+  const beforeCrop = useRef<View | null>(null);
+  const restoreCropView = useRef(false);
+  // Preserve the reading position on long pages. Cancel also restores zoom and pan.
   useEffect(() => {
-    if (isCropping) engine?.fitSmoothly();
+    if (isCropping) {
+      if (!engine?.isLong()) engine?.fitSmoothly();
+    } else if (restoreCropView.current && beforeCrop.current) {
+      engine?.restoreView(beforeCrop.current);
+      restoreCropView.current = false;
+    }
   }, [engine, isCropping]);
 
   useEffect(() => {
     if (!engine) return;
-    return engine.onView(() => setZoomedIn(engine.isZoomedBeyondFit));
+    return engine.onView(() => {
+      setZoomedIn(engine.isZoomedBeyondFit);
+      setReadingPage(engine.isLong());
+    });
   }, [engine]);
 
   useEffect(() => {
@@ -340,19 +354,19 @@ export default function App() {
       const pics = r.items.filter((p) => !p.doc).length;
       if (docs) say(`已导入 ${[pics && `${pics} 张图片`, `${docs} 个 PDF（${r.items.length - pics} 页）`].filter(Boolean).join("、")}`);
       else if (r.items.length > 1) say(`已导入 ${r.items.length} 张图片`);
-      else if (r.items[0].capture && (r.items[0].texWidth !== r.items[0].width || r.items[0].texHeight !== r.items[0].height))
-        say("截图超出显卡限制，精修后将按 " + r.items[0].texWidth + " × " + r.items[0].texHeight + " 导出。未修改的 PNG 保留原尺寸。");
+      else if (r.items[0].capture && !r.items[0].scrollCapture && (r.items[0].texWidth !== r.items[0].width || r.items[0].texHeight !== r.items[0].height))
+        say("超大截图，添加打码或标注后可能缩小");
       else if (append) say(`已添加：${r.items[0].name}`);
     },
     [engine, say],
   );
 
   const load = useCallback(
-    async (src: Pending, append: boolean, strokes?: Stroke[]) => {
+    async (src: Pending, append: boolean, strokes?: Stroke[], scrollCapture = false) => {
       if (!engine) return;
       const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
       if (strokes && r.items[0]) {
-        r.items[0] = { ...r.items[0], capture: true, strokes };
+        r.items[0] = { ...r.items[0], capture: true, scrollCapture, strokes };
         for (let i = strokes.length - 1; i >= 0; i--) {
           if (strokes[i].tool !== "mosaic") continue;
           setEffect(strokes[i].effect);
@@ -406,7 +420,7 @@ export default function App() {
         while (!cancelled) {
           const shot = await takeCapture();
           if (!shot) break;
-          await load(shot.src, true, shot.strokes);
+          await load(shot.src, true, shot.strokes, shot.scroll);
         }
       }).catch(failed);
     };
@@ -831,9 +845,14 @@ export default function App() {
     if (!item?.tex) return;
     setComparing(false);
     setSuggest(null);
+    beforeCrop.current = engine ? { ...engine.view } : null;
+    restoreCropView.current = false;
     setCropping({ rot: item.rotation, draft: item.crop, preset: "free" });
-  }, [item]);
-  const cancelCrop = useCallback(() => setCropping(null), []);
+  }, [item, engine]);
+  const cancelCrop = useCallback(() => {
+    restoreCropView.current = true;
+    setCropping(null);
+  }, []);
   const applyCrop = useCallback(() => {
     if (!cropping || !item) return;
     const changed = cropping.rot !== item.rotation || !sameCrop(cropping.draft, item.crop);
@@ -846,7 +865,7 @@ export default function App() {
     (preset: AspectPreset) =>
       setCropping((c) => {
         if (!c || !item) return c;
-        const [rw, rh] = rotatedSize(item.texWidth, item.texHeight, c.rot);
+        const [rw, rh] = rotatedSize(item.width, item.height, c.rot);
         const r = aspectRatio(preset, rw, rh);
         const area = preset === "original" ? FULL_CROP : engine?.cropViewport() ?? FULL_CROP;
         return { ...c, preset, draft: r ? fittedCrop(area, r, rw, rh) : c.draft };
@@ -889,8 +908,11 @@ export default function App() {
     const original = originalCapture(p, format, !!inPlace[p.id]);
     if (original) return new Uint8Array(await original.arrayBuffer());
     const exif = keepExif ? await sourceExif(p) : null;
+    if (engine && p.source && canUseSourcePixels(p, engine.renderer.maxTextureSize, !!inPlace[p.id])) {
+      return encodeSourceCrop(engine.renderer, c, p, p.source, format, exif);
+    }
     return withTex(p, (q) => renderAndEncode(c, q, format, exif));
-  }, [inPlace, sourceExif, withTex]);
+  }, [engine, inPlace, sourceExif, withTex]);
 
   const copyResult = useCallback(async () => {
     const c = compositor.current;
@@ -1147,6 +1169,10 @@ export default function App() {
         e.preventDefault();
         return;
       }
+      if (hasImage && !item?.doc && !e.ctrlKey && !e.metaKey && !e.altKey && engine.navigatePage(e.key)) {
+        e.preventDefault();
+        return;
+      }
       if (cropping) {
         if (e.key === "Enter") applyCrop();
         else if (e.key === "Escape") cancelCrop();
@@ -1174,7 +1200,7 @@ export default function App() {
         setComparing(true);
         return;
       }
-      // Arrow keys move a zoomed-in picture or a long screenshot (the wheel zooms).
+      // Arrow keys move a zoomed-in picture or a long screenshot.
       if (hasImage && ARROWS[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         held.add(e.key);
@@ -1245,11 +1271,16 @@ export default function App() {
     };
   }, [engine, tool, inkWidth, setInkWidth, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
+  const sourcePixels = engine && item && canUseSourcePixels(item, engine.renderer.maxTextureSize, !!itemInPlace);
+  const dimensions = item && !item.doc
+    ? pixelCrop(sourcePixels ? item.width : item.texWidth, sourcePixels ? item.height : item.texHeight,
+        cropping?.rot ?? item.rotation, cropping?.draft ?? item.crop)
+    : null;
   const title: TitleInfo | null = item
     ? {
         name: item.name,
         ext: item.ext,
-        dims: item.doc ? null : `${item.width} × ${item.height}`,
+        dims: dimensions ? `${dimensions.width} × ${dimensions.height}` : null,
         position: multi ? `${entryIndex + 1}/${entries.length}` : null,
         page: item.doc && entry ? { index: curIndex - entry.start, count: entry.end - entry.start } : undefined,
       }
@@ -1343,9 +1374,10 @@ export default function App() {
             {cropping && item && (
               <CropOverlay
                 crop={cropping.draft}
+                original={rotatedSize(item.width, item.height, cropping.rot)}
                 rw={cropSize[0]}
                 rh={cropSize[1]}
-                ratio={aspectRatio(cropping.preset, cropSize[0], cropSize[1])}
+                ratio={aspectRatio(cropping.preset, ...rotatedSize(item.width, item.height, cropping.rot))}
                 onChange={(draft) => setCropping((c) => c && { ...c, draft })}
               />
             )}
@@ -1375,6 +1407,10 @@ export default function App() {
               {hasImage && cropping && (
                 <CropPill
                   draft={cropping}
+                  onPage={engine && readingPage ? (action) => {
+                    const visible = engine.cropViewport();
+                    if (visible) setCropping((c) => c && { ...c, draft: cropPage(c.draft, visible, action), preset: "free" });
+                  } : undefined}
                   onPreset={setCropPreset}
                   onRotate={rotateInCrop}
                   onReset={() => setCropping((c) => c && { ...c, draft: FULL_CROP, preset: "free" })}
