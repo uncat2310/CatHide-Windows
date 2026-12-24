@@ -122,7 +122,7 @@ fn transfer(
     release: &Release,
     part: &Path,
     start: u64,
-    progress: &impl Fn(u64, u64),
+    progress: &impl Fn(u64, u64) -> bool,
 ) -> Result<(), String> {
     let total = release.exe_size;
     let uri = Uri::CreateUri(&HSTRING::from(&release.exe_url)).map_err(net)?;
@@ -164,7 +164,7 @@ fn transfer(
     } else {
         cached_file(part, done, true)?
     };
-    progress(done, total);
+    if !progress(done, total) { return Err("更新已暂停".into()); }
     let mut reported = done;
     let mut bytes = vec![0; CHUNK];
     let buf = Buffer::Create(CHUNK as u32).map_err(net)?;
@@ -189,7 +189,7 @@ fn transfer(
         done += n as u64;
         if done - reported >= 2 * CHUNK as u64 || done == total {
             reported = done;
-            progress(done, total);
+            if !progress(done, total) { return Err("更新已暂停".into()); }
         }
     }
     if done != total {
@@ -218,7 +218,7 @@ fn verified_file(part: &Path, total: u64, expected: &str) -> Result<File, String
     Ok(file)
 }
 
-pub fn prepare(release: &Release, progress: impl Fn(u64, u64)) -> Result<Package, String> {
+pub fn prepare(release: &Release, progress: impl Fn(u64, u64) -> bool) -> Result<Package, String> {
     let lock = INSTALL.try_lock().map_err(|_| "正在更新，请稍候")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let total = release.exe_size;
@@ -249,7 +249,7 @@ pub fn prepare(release: &Release, progress: impl Fn(u64, u64)) -> Result<Package
         let _ = fs::remove_file(&part);
     }
     let verified = result?;
-    progress(total, total);
+    if !progress(total, total) { return Err("更新已暂停".into()); }
     Ok(Package {
         _lock: lock,
         _verified: verified,

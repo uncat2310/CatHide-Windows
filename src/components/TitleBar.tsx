@@ -165,7 +165,7 @@ function Item({ title, kbd }: { title: string; kbd?: string }) {
   );
 }
 
-/** 导出: 当前文件, 批量 (with several files open), 智能压缩 and 贴到屏幕, in glisse's Menu. */
+/** 导出: 当前文件, 批量 (with several files open), 智能压缩, in glisse's Menu. */
 function ExportMenu(p: Props) {
   const items: MenuEntry[] = [
     {
@@ -182,7 +182,6 @@ function ExportMenu(p: Props) {
       onSelect: () => p.onExport(true),
     });
   items.push("separator", { label: <Item title="智能压缩…" />, icon: <Minimize2 />, onSelect: p.onCompress });
-  if (p.onPin) items.push({ label: <Item title="贴到屏幕" />, icon: <Pin />, onSelect: p.onPin });
   return <Menu className="export-menu" aria-label="导出" icon={<Share {...ICON} />} align="start" items={items} />;
 }
 
@@ -197,6 +196,7 @@ function EditTools(p: Props) {
   if (p.onTranslate)
     tools.push({ label: `翻译图中文字 (${p.sc("translate")})`, icon: <Languages {...ICON} />, onSelect: p.onTranslate, pressed: p.translateActive, disabled: busy(p.translateActive) });
   if (p.onPalette) tools.push({ label: `取色与主色提取 (${p.sc("palette")})`, icon: <Palette {...ICON} />, onSelect: p.onPalette, pressed: p.paletteActive, disabled: busy(p.paletteActive) });
+  if (p.onPin) tools.push({ label: "贴到屏幕", icon: <Pin {...ICON} />, onSelect: p.onPin });
   tools.push({ label: COMPARE, icon: <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />, pressed: p.comparing });
   const held = (e: React.PointerEvent) => (e.target as Element).closest<HTMLElement>(`.lg-toolbar-item[aria-label="${CSS.escape(COMPARE)}"]`);
   return (

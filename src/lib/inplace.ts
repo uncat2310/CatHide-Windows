@@ -61,6 +61,8 @@ export interface Block {
   patch?: { x: number; y: number; w: number; h: number; png: string } | null;
   /** The patch, decoded (for drawing into the exported picture). */
   bitmap?: ImageBitmap;
+  /** Original row backgrounds for a paragraph joined across OCR tile boundaries. */
+  backgrounds?: Block[];
 }
 
 /** Where and how a translation is drawn, in output pixels. */
@@ -80,6 +82,9 @@ export interface Fit {
 }
 
 export interface InPlace {
+  /** Coordinate space of the cropped OCR input. The screen texture may be smaller. */
+  width?: number;
+  height?: number;
   status: "reading" | "translating" | "done" | "error";
   message?: string;
   blocks: Block[];
@@ -285,16 +290,21 @@ function rightOf(blocks: Block[], i: number, width: number) {
 
 /** Fits for the translations, reusing the earlier fit of a translation that hasn't changed; then
  * text that was the same size in the picture is the same size translated (the smallest of them). */
-export function fitAll(blocks: Block[], translated: (string | null)[], before?: InPlace, width = Infinity, font = FONT): (Fit | null)[] {
+const rightsCache = new WeakMap<Block[], { width: number; values: number[] }>();
+export function fitAll(blocks: Block[], translated: (string | null)[], before?: InPlace, width = Infinity, font = FONT, streaming = false): (Fit | null)[] {
   measuring = font;
-  const rights = blocks.map((_, i) => rightOf(blocks, i, width));
+  const cached = rightsCache.get(blocks);
+  const rights = cached?.width === width ? cached.values : blocks.map((_, i) => rightOf(blocks, i, width));
+  if (cached?.values !== rights) rightsCache.set(blocks, { width, values: rights });
   const fits = blocks.map((b, i) => {
     const t = translated[i];
     if (!t) return null;
     if (before && before.translated[i] === t && before.blocks === blocks && before.fits[i] && before.font === font) return before.fits[i];
     return fitBlock(b, t, rights[i]);
   });
-  return evenSizes(blocks, fits, rights);
+  // Keep large streamed updates linear after layout. Harmonise once at completion.
+  return blocks.length > 100 && streaming
+    ? fits : evenSizes(blocks, fits, rights);
 }
 
 /** One size for text that looked alike: among blocks of the same weight whose rows are within
@@ -341,9 +351,19 @@ export function setLive(all: Record<string, InPlace>) {
 
 export function releasePatches(blocks: Block[]) {
   for (const block of blocks) {
+    if (block.backgrounds) releasePatches(block.backgrounds);
     block.bitmap?.close();
     delete block.bitmap;
   }
+}
+
+export function requireTranslation(id: string, expected: InPlace | undefined) {
+  if (live.get(id) !== expected) throw new Error("译文已变化，请重新导出");
+  if (expected && expected.status !== "done") throw new Error("翻译未完成，请稍候或关闭译文");
+}
+
+export function backgrounds(b: Block, f: Fit): { b: Block; f: Pick<Fit, "x" | "y" | "w" | "h"> }[] {
+  return b.backgrounds?.map(row => ({ b: row, f: row })) ?? [{ b, f }];
 }
 
 /** Paints the image's translations onto its exported picture (output pixels, no transform). */
@@ -356,17 +376,20 @@ export function bakeInPlace(out: OffscreenCanvas, itemId: string) {
 
 /** Decodes the erased patches of `blocks` (for drawing into exported pictures). */
 export async function decodePatches(blocks: Block[]) {
-  await Promise.all(
-    blocks.map(async (b) => {
-      if (!b.patch || b.bitmap) return;
+  const sources = blocks.flatMap(b => b.backgrounds ?? [b]).filter(b => b.patch && !b.bitmap);
+  let next = 0;
+  const decode = async () => {
+    while (next < sources.length) {
+      const b = sources[next++];
       try {
-        const bytes = Uint8Array.from(atob(b.patch.png), (ch) => ch.charCodeAt(0));
+        const bytes = Uint8Array.from(atob(b.patch!.png), (ch) => ch.charCodeAt(0));
         b.bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
       } catch {
         /* drawn with a card instead */
       }
-    }),
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, sources.length) }, decode));
 }
 
 /** All the backgrounds first (the picture with the text erased, or a card), then all the text,
@@ -376,14 +399,24 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
   const items = v.fits.flatMap((f, i) => (f ? [{ f, b: v.blocks[i] }] : []));
   if (!items.length) return;
   g.save();
-  g.setTransform(1, 0, 0, 1, 0, 0);
-  // Frosted cards blur the picture as it was, not their neighbours' cards.
-  let original: OffscreenCanvas | null = null;
-  if (items.some((t) => t.b.busy && !t.b.bitmap)) {
-    original = new OffscreenCanvas(out.width, out.height);
-    original.getContext("2d")!.drawImage(out, 0, 0);
-  }
-  for (const { f, b } of items) {
+  const scaleX = out.width / (v.width || out.width), scaleY = out.height / (v.height || out.height);
+  g.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+  // Snapshot only the areas that need a frosted fallback, never a second whole page.
+  const layers = items.flatMap(({ b, f }) => backgrounds(b, f));
+  const originals = layers.map(({ b, f }) => {
+    if (!b.busy || b.bitmap) return null;
+    const pad = b.rowH * 1.2;
+    const x = Math.max(0, Math.floor((f.x - pad) * scaleX));
+    const y = Math.max(0, Math.floor((f.y - pad) * scaleY));
+    const w = Math.min(out.width - x, Math.ceil((f.w + 2 * pad) * scaleX));
+    const h = Math.min(out.height - y, Math.ceil((f.h + 2 * pad) * scaleY));
+    if (w <= 0 || h <= 0) return null;
+    const region = new OffscreenCanvas(w, h);
+    region.getContext("2d")!.drawImage(out, x, y, w, h, 0, 0, w, h);
+    return { region, x, y, w, h };
+  });
+  for (const [index, { f, b }] of layers.entries()) {
+    const original = originals[index];
     if (b.bitmap && b.patch) {
       g.drawImage(b.bitmap, b.patch.x, b.patch.y);
       continue;
@@ -393,8 +426,10 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
     g.roundRect(f.x, f.y, f.w, f.h, b.busy ? Math.min(f.h / 2, b.rowH * 0.18) : 2);
     g.clip();
     if (b.busy && original) {
-      g.filter = `blur(${Math.max(2, b.rowH * 0.35)}px)`;
-      g.drawImage(original, 0, 0);
+      g.filter = `blur(${Math.max(2, b.rowH * scaleY * 0.35)}px)`;
+      const { region, x, y, w, h } = original;
+      g.drawImage(region, x / scaleX, y / scaleY, w / scaleX, h / scaleY);
+      region.width = 0;
       g.filter = "none";
       g.fillStyle = rgb(b.bg, 0.72);
     } else {

@@ -37,6 +37,7 @@ import { SmartCompressDialog } from "./components/SmartCompressDialog";
 import { Palette } from "./components/Palette";
 import { TranslatePanel, type TranslateView } from "./components/TranslatePanel";
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
+import { translatePage } from "./lib/translatePage";
 import { codeOfTarget, translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
 import { decodePatches, fitAll, fontFor, releasePatches, setLive, translatedText, TranslationJobs, type Block, type InPlace } from "./lib/inplace";
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
@@ -203,7 +204,7 @@ export default function App() {
   const hasImage = images.length > 0;
   const curIndex = Math.min(current, images.length - 1);
   const item = hasImage ? images[curIndex] : null;
-  const { inkWidth, setInkWidth, curved, setCurved } = useInk(tool, item?.width, item?.height);
+  const { inkWidth, widthFor, setInkWidth, curved, setCurved } = useInk(tool, item?.width, item?.height);
   const imagesRef = useRef(images);
   imagesRef.current = images;
 
@@ -732,39 +733,49 @@ export default function App() {
     const job = jobs.start(item);
     const active = () => jobs.current(id, job);
     closeTranslate();
-    const [outW] = outputSize(item);
+    const original = engine && canUseSourcePixels(item, engine.renderer.maxTextureSize);
+    const size = pixelCrop(original ? item.width : item.texWidth, original ? item.height : item.texHeight, item.rotation, item.crop);
+    const outW = size.width;
     const put = (f: (v: InPlace) => InPlace) => setInPlace((all) => (active() && all[id] ? { ...all, [id]: f(all[id]) } : all));
-    setInPlace((all) => ({ ...all, [id]: { status: "reading", blocks: [], translated: [], fits: [], lang: target } }));
+    setInPlace((all) => ({ ...all, [id]: { status: "reading", width: outW, height: size.height, blocks: [], translated: [], fits: [], lang: target } }));
     let off: (() => void) | undefined;
     try {
-      const { listen } = await import("@tauri-apps/api/event");
-      off = await listen<{ job: number; blocks?: Block[]; translated: (string | null)[] }>("translate-overlay-partial", ({ payload }) => {
-        if (payload.job !== job || !active()) return;
+      const update = (next: Block[] | undefined, translated: (string | null)[]) => {
+        if (!active()) return;
         put((v) => {
           if (v.status === "done" || v.status === "error") return v;
-          const blocks = payload.blocks ?? v.blocks;
-          const { translated } = payload;
+          const blocks = next ?? v.blocks;
           const font = fontFor(target);
-          return { ...v, status: "translating", blocks, translated, font, fits: fitAll(blocks, translated, v, outW, font) };
+          return { ...v, status: "translating", blocks, translated, font, fits: fitAll(blocks, translated, v, outW, font, true) };
         });
-      });
-      if (!active()) return;
-      const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
-      const { width, height } = canvas;
-      const data = canvas.getContext("2d")!.getImageData(0, 0, width, height);
-      canvas.width = 0;
-      const r = await translateOverlay(new Uint8Array(data.data.buffer), width, height, job, target);
+      };
+      const readPreview = async () => {
+        const { listen } = await import("@tauri-apps/api/event");
+        off = await listen<{ job: number; blocks?: Block[]; translated: (string | null)[] }>("translate-overlay-partial", ({ payload }) => {
+          if (payload.job === job) update(payload.blocks, payload.translated);
+        });
+        if (!active()) throw new Error("翻译已取消");
+        const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
+        const { width, height } = canvas;
+        const data = canvas.getContext("2d")!.getImageData(0, 0, width, height);
+        canvas.width = 0;
+        return translateOverlay(new Uint8Array(data.data.buffer), width, height, job, target);
+      };
+      const r = original || (engine && item.source && !item.doc && size.height > 4096 &&
+          size.height >= size.width * 2 && item.width === item.texWidth && item.height === item.texHeight)
+        ? await translatePage(engine!.renderer, c, item, outW, size.height, job, target, active, update)
+        : await readPreview();
       if (!active()) return;
       await decodePatches(r.blocks);
       if (!active()) return releasePatches(r.blocks);
       const font = fontFor(r.target);
-      put((v) => ({ ...r, status: "done", font, fits: fitAll(r.blocks, r.translated, v, outW, font), lang: codeOfTarget(r.target) }));
+      put((v) => ({ ...v, ...r, status: "done", font, fits: fitAll(r.blocks, r.translated, v, outW, font), lang: codeOfTarget(r.target) }));
     } catch (err) {
       put((v) => ({ ...v, status: "error", message: err instanceof Error ? err.message : String(err) }));
     } finally {
       off?.();
     }
-  }, [item, closeTranslate, jobs]);
+  }, [item, closeTranslate, jobs, engine]);
   const itemInPlace = item ? inPlace[item.id] : undefined;
   const toggleInPlace = useCallback(() => {
     if (!item) return;
@@ -908,8 +919,8 @@ export default function App() {
     const original = originalCapture(p, format, !!inPlace[p.id]);
     if (original) return new Uint8Array(await original.arrayBuffer());
     const exif = keepExif ? await sourceExif(p) : null;
-    if (engine && p.source && canUseSourcePixels(p, engine.renderer.maxTextureSize, !!inPlace[p.id])) {
-      return encodeSourceCrop(engine.renderer, c, p, p.source, format, exif);
+    if (engine && p.source && canUseSourcePixels(p, engine.renderer.maxTextureSize)) {
+      return encodeSourceCrop(engine.renderer, c, p, p.source, format, exif, inPlace[p.id]);
     }
     return withTex(p, (q) => renderAndEncode(c, q, format, exif));
   }, [engine, inPlace, sourceExif, withTex]);
@@ -1271,7 +1282,7 @@ export default function App() {
     };
   }, [engine, tool, inkWidth, setInkWidth, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
-  const sourcePixels = engine && item && canUseSourcePixels(item, engine.renderer.maxTextureSize, !!itemInPlace);
+  const sourcePixels = engine && item && canUseSourcePixels(item, engine.renderer.maxTextureSize);
   const dimensions = item && !item.doc
     ? pixelCrop(sourcePixels ? item.width : item.texWidth, sourcePixels ? item.height : item.texHeight,
         cropping?.rot ?? item.rotation, cropping?.draft ?? item.crop)
@@ -1382,7 +1393,16 @@ export default function App() {
               />
             )}
 
-            {!hasImage && <EmptyState dropping={dropping} onOpen={openImages} onPaste={pasteClipboard} />}
+            {!hasImage && !settingsOpen && !welcomeOpen && (
+              <EmptyState dropping={dropping} onOpen={openImages} onPaste={pasteClipboard}
+                onCapture={inTauri && !isMac ? async () => {
+                  try {
+                    const { invoke } = await import("@tauri-apps/api/core");
+                    await invoke("start_capture");
+                  } catch { say("无法启动截图，请重试"); }
+                } : undefined}
+              />
+            )}
 
             <div className={showDock ? "bottom with-strip" : hasImage ? "bottom" : "bottom empty"}>
               {toast && (
@@ -1437,7 +1457,7 @@ export default function App() {
                   effect={effect}
                   granularity={granularity}
                   inkColor={inkColor}
-                  inkWidth={inkWidth}
+                  widthFor={widthFor}
                   onInkColor={setInkColor}
                   onInkWidth={setInkWidth}
                   curved={curved}

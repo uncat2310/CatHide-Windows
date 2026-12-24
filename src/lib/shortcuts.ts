@@ -37,7 +37,7 @@ export const ACTIONS: { id: Action; title: string; def: Combo; shared?: number }
   { id: "zoomFit", title: "适应窗口", def: { key: "0", ctrl: true } },
 ];
 
-const snipCombo = (code: number): Combo => ({ key: String.fromCharCode(code).toLowerCase() });
+const snipCombo = (code: number): Combo => ({ key: code ? String.fromCharCode(code).toLowerCase() : "" });
 const MODIFIERS = new Set(["control", "shift", "alt", "meta", "os", "capslock", "tab", "escape"]);
 
 const sameCombo = (a: Combo, b: Combo) => a.key === b.key && !!a.ctrl === !!b.ctrl && !!a.shift === !!b.shift && !!a.alt === !!b.alt;
@@ -73,7 +73,7 @@ export function formatCombo(c: Combo) {
 
 export function editorShortcuts(keys: number[]) {
   const combos = Object.fromEntries(ACTIONS.map(({ id, shared, def }) =>
-    [id, shared !== undefined && keys[shared] ? snipCombo(keys[shared]) : def],
+    [id, shared !== undefined && keys[shared] !== undefined ? snipCombo(keys[shared]) : def],
   )) as Record<Action, Combo>;
   return {
     combo: (id: Action) => combos[id],
@@ -85,10 +85,10 @@ export function editorShortcuts(keys: number[]) {
  * mapping, because even changing a screenshot-only action can displace a shared one. */
 export function assignSnipKey(current: number[], index: number, code: number) {
   const keys = [...current];
-  const other = keys.indexOf(code);
+  const other = code ? keys.indexOf(code) : -1;
   if (other >= 0) keys[other] = keys[index];
   keys[index] = code;
-  const name = String.fromCharCode(code);
+  const name = code ? String.fromCharCode(code) : "";
   for (const { shared, title } of ACTIONS) {
     if (shared === undefined) continue;
     const fixed = ACTIONS.find((a) => a.shared === undefined && sameCombo(a.def, snipCombo(keys[shared])));
@@ -97,7 +97,7 @@ export function assignSnipKey(current: number[], index: number, code: number) {
     }
   }
   const note = other >= 0 && other !== index
-    ? `${name} 已分给「${SNIP_KEY_TITLES[index]}」，「${SNIP_KEY_TITLES[other]}」改用 ${String.fromCharCode(keys[other])}`
+    ? `${name} 已分给「${SNIP_KEY_TITLES[index]}」，「${SNIP_KEY_TITLES[other]}」${keys[other] ? "改用 " + String.fromCharCode(keys[other]) : "已清空"}`
     : null;
   return { keys, note };
 }

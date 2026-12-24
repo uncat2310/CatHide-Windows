@@ -28,7 +28,7 @@ function KeyboardEventStub(key) {
   Object.assign(this, { key: key.toLowerCase(), code: (/\d/.test(key) ? "Digit" : "Key") + key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false });
 }
 
-test("swapping with OCR or translation updates both bindings and individual reset restores them", () => {
+test("swapping with OCR or translation updates both bindings and rebinding restores them", () => {
   for (const [action, letter] of [["ocrText", "O"], ["translate", "T"]]) {
     const keys = changed(defaults, mask, letter);
     const editor = editorShortcuts(keys);
@@ -63,4 +63,21 @@ test("palette shares C, supports remapping and keeps Ctrl+C separate", () => {
   assert.equal(matches(new KeyboardEventStub("C"), sc.combo("palette")), true);
   assert.equal(editorShortcuts(changed(defaults, 7, "K")).label("palette"), "K");
   assert.equal(changed(defaults, 7, "R"), null);
+});
+
+test("unbinding several actions never swaps an empty slot or reactivates the editor default", () => {
+  let keys = [...defaults];
+  for (const [i, action] of [[0, "ocrText"], [1, "translate"], [6, "autoDetect"], [7, "palette"]]) {
+    keys = assignSnipKey(keys, i, 0).keys;
+    const editor = editorShortcuts(keys);
+    assert.equal(editor.combo(action).key, "");
+    assert.equal(matches(new KeyboardEventStub(String.fromCharCode(defaults[i])), editor.combo(action)), false);
+    assert.equal(editor.label(action), "未设置");
+  }
+  assert.deepEqual(keys, [0,0,80,76,82,69,0,0]);
+  assert.deepEqual(changed(keys, 1, "T"), [0,84,80,76,82,69,0,0]);
+  const swap = assignSnipKey(keys, 7, 80);
+  assert.deepEqual(swap.keys, [0,0,0,76,82,69,0,80]);
+  assert.doesNotMatch(swap.note, /\0/);
+  assert.equal(editorShortcuts(defaults).combo("palette").key, "c");
 });

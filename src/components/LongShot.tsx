@@ -241,14 +241,14 @@ export function LongShot() {
     }
   };
   // X is already the dedicated cut shortcut in this window.
-  const editKey = snipKeys[5] === 88 ? "E" : String.fromCharCode(snipKeys[5]);
+  const editKey = !snipKeys[5] ? "" : snipKeys[5] === 88 ? "E" : String.fromCharCode(snipKeys[5]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape" && drag.current) return cancelDrag();
       if (busy || drag.current) return;
       const ctrl = e.ctrlKey || e.metaKey;
       const letter = e.key === "Process" || e.isComposing ? e.code.replace(/^(Key|Digit)/, "").toLowerCase() : e.key.toLowerCase();
-      if (!ctrl && !e.altKey && !e.repeat && letter === editKey.toLowerCase()) {
+      if (editKey && !ctrl && !e.altKey && !e.repeat && letter === editKey.toLowerCase()) {
         e.preventDefault();
         void act("edit");
       } else if (ctrl && (letter === "y" || (letter === "z" && e.shiftKey))) (e.preventDefault(), redo());
@@ -362,7 +362,7 @@ export function LongShot() {
           <Redo2 size={15} strokeWidth={1.9} />
         </button>
         <span className="lp-sep" />
-        <button className="lp" disabled={!size || !!busy} onClick={() => void act("edit")} data-tip={`进入精修 (${editKey})`}>
+        <button className="lp" disabled={!size || !!busy} onClick={() => void act("edit")} data-tip={editKey ? `进入精修 (${editKey})` : "进入精修"}>
           <Pencil size={15} strokeWidth={1.9} />
           {busy === "edit" ? "正在打开…" : "精修"}
         </button>
