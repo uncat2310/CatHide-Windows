@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, Manager};
 pub mod detect;
 mod erase;
 mod palette;
+mod ink;
 #[cfg(windows)]
 mod paddle;
 mod pdf;
@@ -2661,7 +2662,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![ink::get_ink, ink::set_ink, palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, set_ai_ocr, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]

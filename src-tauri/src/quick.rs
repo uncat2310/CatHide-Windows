@@ -67,12 +67,7 @@ mod tests {
     #[test]
     #[ignore = "hardware benchmark using the installed OCR language packs"]
     fn local_ocr_benchmark() {
-        let dir = std::env::var_os("CATHIDE_OCR_DIR").map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("com.local.cathide/ocr")))
-            .expect("set CATHIDE_OCR_DIR to a verified local installation");
-        assert!(dir.join("det.onnx").is_file(), "provide a local OCR model directory");
-        crate::paddle::init(dir);
-        assert!(crate::paddle::dir().is_some());
+        crate::paddle::test_models();
         let pictures = ["light", "dark", "kai", "small"].map(|name| {
             let file = format!("../tests/ocr/{name}.png");
             let mut img = image::open(file).unwrap().into_rgba8();

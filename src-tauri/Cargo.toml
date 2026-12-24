@@ -1,6 +1,6 @@
 [package]
 name = "cathide"
-version = "3.4.18"
+version = "3.4.19"
 description = "猫猫藏藏 CatHide - Windows 版图片打码工具"
 edition = "2021"
 license-file = "../LICENSE"
@@ -8,7 +8,9 @@ license-file = "../LICENSE"
 [lib]
 # The `_lib` suffix avoids a name clash with the binary on Windows (cargo#8519).
 name = "cathide_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# The Windows executable and detect example both link the Rust library.
+# Also linking mobile static/dynamic libraries duplicates the bundled OCR data.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -280,9 +280,12 @@ fn reflow_preserves_existing_ink_and_hit_testing() {
     o.sel = Some(selection);
     o.layout_toolbar();
     let ink = P::of(pt(1250, 220));
-    o.marks.push(Mark::Pen(vec![ink]));
+    o.set_tool(Some(Tool::Pen));
+    o.line_bar.style.pen = Some(6);
+    o.mouse_down(pt(1250, 220), false);
+    o.mouse_up(pt(1250, 220));
     let before = unsafe { o.output(Action::Edit, selection).unwrap() };
-    assert_eq!(before.marks[0].width, 2.0 * PEN_WIDTH);
+    assert_eq!(before.marks[0].width, 6.0);
     // Resizing crosses the seam without changing the mark's physical position.
     o.mouse_down(pt(1040, 230), false);
     o.mouse_up(pt(1170, 230));
@@ -291,7 +294,7 @@ fn reflow_preserves_existing_ink_and_hit_testing() {
     let after = unsafe { o.output(Action::Edit, o.sel.unwrap()).unwrap() };
     assert_eq!(before.marks[0].width, after.marks[0].width);
     assert_eq!(after.marks[0].points[0], [80., 80.]);
-    assert!(o.wipes_anything(&[ink]));
+    assert!(o.wipes_anything(&[ink], 16.));
     o.reset_marks();
     o.sync_scale();
     assert_eq!(o.ink_scale, 1.);

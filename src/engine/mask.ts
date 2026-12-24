@@ -1,5 +1,5 @@
 import { inkRgb } from "../lib/model";
-import { arrowParts, blockSize, blurRadius, inkLayer, isInk, solidGray, sourceKey, specKey, type EffectSpec, type Stroke } from "../lib/strokes";
+import { arrowParts, arrowSteps, blockSize, blurRadius, inkLayer, isInk, solidGray, sourceKey, specKey, type EffectSpec, type Stroke } from "../lib/strokes";
 import { bindTexture, compileShader, freeTarget, linkProgram, makeTarget, type Program, type Target } from "./gl";
 import { VS } from "./shaders";
 
@@ -7,7 +7,7 @@ import { VS } from "./shaders";
  * GPU version of MosaicRenderer.renderStrokes: the image is composited stroke run by stroke run.
  * Each run of consecutive strokes sharing a source (an effect spec, or the original for the
  * eraser) is rasterised into a mask, then `result = mix(result, source, mask)`. Ink (画笔 / 箭头)
- * comes after all masking, colour run by colour run, so it is never covered or erased.
+ * stays above masking. Later erasers cut the same path through both layers.
  * All textures keep the image's top row at v = 0 (same convention as the scene pass).
  */
 
@@ -62,11 +62,11 @@ void main(){
   o = mix(texture(uBase, uv), texture(uSrc, uv), texture(uMask, uv).r);
 }`;
 
-// One instance per segment (round caps), rectangle or triangle; coverage accumulated with MAX
+// One instance per segment (round caps), rectangle or arrowhead; coverage accumulated with MAX
 // blending. Points are target px, y down.
 const VS_STROKE = `#version 300 es
 layout(location = 0) in vec4 aSeg;   // x0 y0 x1 y1
-layout(location = 1) in vec4 aExt;   // x2 y2 radius kind (0 segment, 1 rectangle, 2 triangle)
+layout(location = 1) in vec4 aExt;   // x2 y2 radius/notch kind (0 segment, 1 rectangle, 2 arrowhead)
 uniform vec2 uOut;
 out vec4 vSeg; out vec4 vExt;
 void main(){
@@ -83,17 +83,17 @@ const FS_STROKE = `#version 300 es
 precision highp float;
 in vec4 vSeg; in vec4 vExt;
 out vec4 o;
-float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
-  vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
-  vec2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
-  vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
-  vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
-  vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
-  float s = sign(e0.x * e2.y - e0.y * e2.x);
-  vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
-                   vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
-                   vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
-  return -sqrt(d.x) * sign(d.y);
+// Two antialiased triangles leave a hairline through their shared edge when
+// combined with MAX. Rasterise the four outside edges in a single instance.
+float edge(vec2 p, vec2 a, vec2 b) {
+  vec2 dir = b - a;
+  return dot(p - a, vec2(dir.y, -dir.x)) * inversesqrt(max(dot(dir, dir), 1e-8));
+}
+float sdHead(vec2 p, vec2 tip, vec2 l, vec2 r, float notch) {
+  vec2 base = mix(tip, (l + r) * 0.5, notch);
+  float sides = max(edge(p, tip, l), edge(p, r, tip));
+  float back = min(edge(p, l, base), edge(p, base, r));
+  return max(sides, back);
 }
 void main(){
   vec2 p = gl_FragCoord.xy;
@@ -104,7 +104,7 @@ void main(){
     vec2 q = abs(p - c) - h;
     d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
   } else if (vExt.w == 2.0) {
-    d = sdTriangle(p, vSeg.xy, vSeg.zw, vExt.xy);
+    d = sdHead(p, vSeg.xy, vSeg.zw, vExt.xy, vExt.z);
   } else {
     vec2 a = vSeg.xy, b = vSeg.zw, pa = p - a, ba = b - a;
     float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
@@ -445,7 +445,7 @@ export class MaskCompositor {
   private strokeRunInto(m: Target, strokes: Stroke[], scale: number, scaleY = this.scaleY) {
     const gl = this.gl;
     // Write into reusable storage instead of allocating a JS array + Float32Array every frame.
-    const count = strokes.reduce((n, s) => n + (s.rect ? 1 : s.tool === "arrow" ? 4 : Math.max(1, s.points.length - 1)), 0) * 8;
+    const count = strokes.reduce((n, s) => n + (s.rect ? 1 : s.tool === "arrow" ? arrowSteps(s.points) + 1 : Math.max(1, s.points.length - 1)), 0) * 8;
     if (this.vertices.length < count) this.vertices = new Float32Array(Math.max(count, this.vertices.length * 2));
     const data = this.vertices;
     let used = 0;
@@ -466,9 +466,10 @@ export class MaskCompositor {
         const a = pts[0];
         const b = pts[pts.length - 1];
         if (pts.length < 2 || Math.hypot(b[0] - a[0], b[1] - a[1]) <= 0.5) continue;
-        const { base, heads } = arrowParts(a, b, s.diameter);
-        seg(a, base, r);
-        for (const [p0, p1, p2] of heads) vertex(p0[0] * scale, p0[1] * scaleY, p1[0] * scale, p1[1] * scaleY, p2[0] * scale, p2[1] * scaleY, 0, 2);
+        const { shaft, tip, left, right, notch, width } = arrowParts(pts, s.diameter);
+        for (let i = 1; i < shaft.length; i++) seg(shaft[i - 1], shaft[i], width * scale / 2);
+        vertex(tip[0] * scale, tip[1] * scaleY, left[0] * scale, left[1] * scaleY,
+               right[0] * scale, right[1] * scaleY, notch, 2);
         continue;
       }
       if (pts.length === 1) seg(pts[0], pts[0], r);

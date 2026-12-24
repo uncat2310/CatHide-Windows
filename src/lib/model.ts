@@ -28,15 +28,17 @@ export function inkRgb(c: InkColor | undefined): [number, number, number] {
   return (INK_COLORS.find(x => x.id === c) ?? INK_COLORS[0]).rgb;
 }
 
-/** 细 / 中 / 粗, scaled to the picture so lines look the same on a screenshot and a photo. */
-export type InkWidth = "thin" | "medium" | "thick";
-export const INK_WIDTH_TITLE: Record<InkWidth, string> = { thin: "细", medium: "中", thick: "粗" };
-export function inkPixels(width: InkWidth, w: number, h: number) {
-  // The width for a long screenshot (as referenceSide in strokes.ts).
+export const INK_PRESETS = [1, 2, 3, 5, 8] as const;
+export const MIN_INK = 1, MAX_INK = 32;
+export const clampInk = (n: number) => Math.max(MIN_INK, Math.min(MAX_INK, Math.round(n)));
+
+/** Only applies until a tool's first explicit pixel setting. */
+export function inkPixels(legacy: string | null, w: number, h: number, tool: "pen" | "arrow") {
   const m = Math.max(w, h) > 2.5 * Math.min(w, h) ? Math.min(w, h) : Math.max(w, h);
-  if (width === "thin") return Math.max(3, Math.round(m / 400));
-  if (width === "medium") return Math.max(4, Math.round(m / 220));
-  return Math.max(6, Math.round(m / 120));
+  if (legacy === "thin") return clampInk(Math.max(3, m / 400));
+  if (legacy === "medium") return clampInk(Math.max(4, m / 220));
+  if (legacy === "thick") return clampInk(Math.max(6, m / 120));
+  return tool === "arrow" ? 2 : 3;
 }
 export const EFFECT_TITLE: Record<Effect, string> = { mosaic: "马赛克", blur: "高斯模糊", solid: "纯色遮挡" };
 export const EFFECT_SHORT: Record<Effect, string> = { mosaic: "马赛克", blur: "模糊", solid: "纯色" };
@@ -49,6 +51,9 @@ export function granularityTitle(g: Granularity, effect: Effect) {
 export const THEME_TITLE: Record<ThemeMode, string> = { system: "跟随系统", light: "白天模式", dark: "黑夜模式" };
 export const THEME_NEXT: Record<ThemeMode, ThemeMode> = { system: "light", light: "dark", dark: "system" };
 
-export const MIN_BRUSH = 8;
+export const MIN_BRUSH = 1;
 export const MAX_BRUSH = 120;
-export const DEFAULT_BRUSH = 36;
+export const DEFAULT_BRUSH = 32;
+export const DEFAULT_ERASER = 16;
+export const ERASER_PRESETS = [4, 8, 16, 32, 64] as const;
+export const clampBrush = (n: number) => Math.max(MIN_BRUSH, Math.min(MAX_BRUSH, Math.round(n)));

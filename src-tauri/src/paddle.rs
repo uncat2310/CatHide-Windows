@@ -20,6 +20,18 @@ pub fn dir() -> Option<&'static Path> {
     READY.get_or_init(|| prepare_files(path).is_ok()).then_some(path)
 }
 
+/// Both opt-in OCR tests run against the same local model set, in either order.
+#[cfg(test)]
+pub(crate) fn test_models() -> &'static Path {
+    let folder = std::env::var_os("CATHIDE_OCR_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("com.local.cathide/ocr")))
+        .expect("Set CATHIDE_OCR_DIR to the local OCR installation");
+    assert!(folder.join("det.onnx").is_file(), "Set CATHIDE_OCR_DIR to the folder containing det.onnx");
+    init(folder);
+    dir().expect("Could not prepare the local OCR models")
+}
+
 const PACKED: [&[u8]; 4] = [
     include_bytes!("../ocr-assets/onnxruntime.dll.deflate"),
     include_bytes!("../ocr-assets/det.onnx.deflate"),

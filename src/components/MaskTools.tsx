@@ -4,18 +4,18 @@ import { longDetail } from "../engine/longDetail";
 import { longBrush } from "../lib/long";
 import { MaskCompositor } from "../engine/mask";
 import type { ImageItem } from "../lib/images";
-import { inkPixels, isInkTool, type Effect, type Granularity, type InkColor, type InkWidth, type Tool } from "../lib/model";
-import type { CropRect, Rotation } from "../lib/crop";
-import { brushDiameter, type Stroke } from "../lib/strokes";
+import { isInkTool, type Effect, type Granularity, type InkColor, type Tool } from "../lib/model";
+import { sampleBounds, type CropRect, type Rotation } from "../lib/crop";
+import { arrowGesture, type Stroke } from "../lib/strokes";
 
 interface Props {
   item: ImageItem | null;
   tool: Tool;
   effect: Effect;
   granularity: Granularity;
-  brushSize: number;
   inkColor: InkColor;
-  inkWidth: InkWidth;
+  inkWidth: number;
+  curved: boolean;
   comparing: boolean;
   /** Rotation and crop to show (while cropping: the draft rotation and the full image). */
   rot: Rotation;
@@ -103,6 +103,7 @@ export function MaskTools(p: Props) {
   useEffect(() => {
     let stroke: Stroke | null = null;
     let start: [number, number] | null = null;
+    let arrow: ReturnType<typeof arrowGesture> | null = null;
     let dirty = false;
 
     const toImage = (e: PointerEvent): [number, number] | null => {
@@ -114,13 +115,9 @@ export function MaskTools(p: Props) {
     };
     const zoom = (item: ImageItem) => engine.view.zoom * item.texWidth / item.width;
     const diameter = (item: ImageItem) => {
-      const { tool, inkWidth, brushSize } = latest.current;
-      const ink = isInkTool(tool);
-      if (item.height > item.width * 2.5) {
-        const size = ink ? inkPixels(inkWidth, 1000, 1000) : brushSize;
-        return longBrush(size, zoom(item));
-      }
-      return ink ? inkPixels(inkWidth, item.width, item.height) : brushDiameter(brushSize, item.width, item.height);
+      const { tool, inkWidth } = latest.current;
+      if (tool === "mosaic" && item.height > item.width * 2.5) return longBrush(inkWidth, zoom(item));
+      return inkWidth;
     };
     const placeRing = (e: PointerEvent | null) => {
       const el = ring.current;
@@ -147,6 +144,28 @@ export function MaskTools(p: Props) {
     };
     const stopTicker = engine.addTicker(flush);
 
+    const updateStroke = (e: PointerEvent, released = false) => {
+      const item = latest.current.item;
+      const pt = toImage(e);
+      if (!stroke || !pt || !item) return;
+      if (stroke.tool === "arrow" && arrow) {
+        stroke = { ...stroke, points: arrow(pt) };
+      } else if (stroke.rect && start) {
+        const x = Math.min(Math.max(pt[0], 0), item.width);
+        const y = Math.min(Math.max(pt[1], 0), item.height);
+        stroke = { ...stroke, rect: { x: Math.min(start[0], x), y: Math.min(start[1], y), w: Math.abs(x - start[0]), h: Math.abs(y - start[1]) } };
+      } else {
+        const last = stroke.points[stroke.points.length - 1];
+        const distance = Math.hypot(pt[0] - last[0], pt[1] - last[1]);
+        if (released ? !distance : distance < Math.max(1, stroke.diameter * 0.06)) return;
+        // This point list belongs only to the ongoing gesture. The wrapper changes
+        // so long-detail rendering can detect new input without copying the whole line.
+        stroke.points.push(pt);
+        stroke = { ...stroke };
+      }
+      dirty = true;
+    };
+
     engine.setTool({
       down(e) {
         const { item, tool, effect, granularity, inkColor, disabled } = latest.current;
@@ -156,7 +175,10 @@ export function MaskTools(p: Props) {
         const pad = tool === "rectangle" ? 0 : d / 2;
         if (pt[0] < -pad || pt[1] < -pad || pt[0] > item.width + pad || pt[1] > item.height + pad) return false;
         if (tool === "arrow") {
-          start = pt;
+          const { curved, rot, crop } = latest.current;
+          const bounds = sampleBounds(item.width, item.height, rot, crop);
+          if (pt[0] < bounds.x || pt[1] < bounds.y || pt[0] > bounds.right || pt[1] > bounds.bottom) return false;
+          arrow = arrowGesture(pt, curved !== e.shiftKey, bounds);
           stroke = { tool, diameter: d, points: [pt, pt], effect, granularity, color: inkColor };
         } else if (tool === "pen") {
           stroke = { tool, diameter: d, points: [pt], effect, granularity, color: inkColor };
@@ -170,35 +192,25 @@ export function MaskTools(p: Props) {
         }
         return true;
       },
-      move(e) {
-        const item = latest.current.item;
-        const pt = toImage(e);
-        if (!stroke || !pt || !item) return;
-        if (stroke.tool === "arrow" && start) {
-          stroke = { ...stroke, points: [start, pt] };
-        } else if (stroke.rect && start) {
-          const x = Math.min(Math.max(pt[0], 0), item.width);
-          const y = Math.min(Math.max(pt[1], 0), item.height);
-          stroke = { ...stroke, rect: { x: Math.min(start[0], x), y: Math.min(start[1], y), w: Math.abs(x - start[0]), h: Math.abs(y - start[1]) } };
-        } else {
-          const last = stroke.points[stroke.points.length - 1];
-          if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) < Math.max(1, stroke.diameter * 0.06)) return;
-          // This point list belongs only to the ongoing gesture. The wrapper changes
-          // so long-detail rendering can detect new input without copying the whole line.
-          stroke.points.push(pt);
-          stroke = { ...stroke };
-        }
-        dirty = true;
-      },
-      up() {
+      move(e) { updateStroke(e); },
+      up(e) {
+        // A fast drag may send just down and up, especially on a tablet.
+        updateStroke(e, true);
+        arrow = null;
         const s = stroke;
         dirty = false;
         stroke = null;
         start = null;
         const c = latest.current.compositorRef.current;
         if (!s || !c) return;
-        const tooShortArrow = s.tool === "arrow" && Math.hypot(s.points[1][0] - s.points[0][0], s.points[1][1] - s.points[0][1]) < Math.max(4, s.diameter);
+        const tip = s.points[s.points.length - 1];
+        const tooShortArrow = s.tool === "arrow" && Math.hypot(tip[0] - s.points[0][0], tip[1] - s.points[0][1]) <= 4;
         if ((s.rect && (s.rect.w < 2 || s.rect.h < 2)) || tooShortArrow) {
+          c.renderLive(null);
+          show();
+          return;
+        }
+        if (s.tool === "eraser" && !latest.current.item!.strokes.length) {
           c.renderLive(null);
           show();
           return;

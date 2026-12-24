@@ -876,10 +876,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "uses the installed PaddleOCR models; set CATHIDE_OCR_DIR"]
+    #[ignore = "uses the installed PaddleOCR models"]
     fn read_fixtures() {
-        crate::paddle::init(std::env::var_os("CATHIDE_OCR_DIR").unwrap().into());
-        let dir = crate::paddle::dir().unwrap();
+        let dir = crate::paddle::test_models();
         let fixtures = Path::new("../tests/ocr-table");
         let cases: std::collections::BTreeMap<String, Option<Cells>> =
             serde_json::from_str(include_str!("../../tests/ocr-table/expected.json")).unwrap();
