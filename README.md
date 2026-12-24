@@ -8,7 +8,7 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.22/CatHide-v3.4.22-Windows-x64.zip)　·　[3.4.22 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.23/CatHide-v3.4.23-Windows-x64.zip)　·　[3.4.23 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="浅色精修窗口里，一张电子船票的乘客姓名、手机号和订单号已用纯色盖住，红色箭头指向出发时间">
 
@@ -102,7 +102,7 @@
 
 框选后按 `T`，译文直接回填到选区。精修中的图片、长截图或 PDF 页面也可按 `T`。按住 `\` 看原文，或在精修里打开「列表」逐段对照。译文逐步显示，完成后才能复制或导出译图。
 
-短时间内重复识别同一选区可复用本机识别结果。哔哩哔哩的整页译文只在内存中复用约 45 秒，最多 4 页。请求遇到网关超时自动重试一次。
+短时间内重复识别同一选区可复用本机识别结果。哔哩哔哩的整页译文和划词结果只在内存中复用约 45 秒，最多 4 条。切换模型和目标语言会分别处理。缺失的少量行会合并补译。
 
 **划词翻译**　在其他应用里选中文字，按 `Ctrl+Alt+D`。浮窗逐步显示译文，修改原文后按 `Ctrl+Enter` 重译。可切换中文、英语、日语和韩语。
 
@@ -117,7 +117,7 @@
 | `T` 原位翻译 | 本机识字，将文字发给翻译服务 | 可同时发送图片和分段文字，让模型对照画面纠错 |
 | 划词翻译 | 发送选中的文字 | 仍只发送文字 |
 
-默认翻译服务为哔哩哔哩 Index-Translate，无需 API Key。**AI 识图默认关闭**。处理敏感材料时，先确认这个开关已关闭，再用本机识别或打码。即使识图失败后回退到本机，图片也可能已经发给所选服务。
+哔哩哔哩 Index-Translate 默认使用快速 2B，无需 API Key。设置里可切换 9B 或 35B-A3B。原位翻译会保护紧贴文字的分隔线和表格边框。**AI 识图默认关闭**。处理敏感材料时，先确认这个开关已关闭，再用本机识别或打码。即使识图失败后回退到本机，图片也可能已经发给所选服务。
 
 ### 接入自己的模型
 

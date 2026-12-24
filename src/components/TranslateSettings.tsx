@@ -8,6 +8,9 @@ type Draft = Omit<TranslateConfig, "hasKey">;
 const index = "哔哩哔哩";
 const manual = "自定义接口";
 const services = [index, ...PRESETS.map(p => p.name), manual];
+const indexModels: Record<TranslateConfig["indexModel"], string> = {
+  "2B": "快速 · 2B", "9B": "均衡 · 9B", "35B-A3B": "35B-A3B",
+};
 
 export function TranslateSettings() {
   const t = useTranslateConfig();
@@ -97,6 +100,16 @@ export function TranslateSettings() {
             <span>翻译服务</span>
             <Combo ariaLabel="翻译服务" value={service} options={services} onChange={selectService} />
           </div>
+          {!custom && (
+            <div className="tr-row">
+              <span>模型</span>
+              <Combo ariaLabel="模型" value={indexModels[state.indexModel]} options={Object.values(indexModels)}
+                onChange={choice => {
+                  const code = (Object.keys(indexModels) as Draft["indexModel"][]).find(id => indexModels[id] === choice);
+                  if (code) edit({ indexModel: code });
+                }} />
+            </div>
+          )}
           {service === manual && (
             <label>
               <span>接口地址</span>
