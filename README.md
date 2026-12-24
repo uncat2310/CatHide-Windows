@@ -8,7 +8,7 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[压缩包与更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.19/CatHide-v3.4.19-Windows-x64.zip)　·　[3.4.19 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="浅色精修窗口里，一张电子船票的乘客姓名、手机号和订单号已用纯色盖住，红色箭头指向出发时间">
 
@@ -31,6 +31,24 @@
 | [进入精修](#精修与导出) | `E` | 逐项打码、标注、裁剪或压缩 |
 
 按 `Esc` 取消截图。按 `Ctrl+,` 打开设置，切到「快捷键」即可改键。截图与精修共用 `A`、`O`、`T`、`C` 四个按键。
+
+### 标注和局部擦除
+
+按 `F1` 框选，选工具后直接调粗细。想画细箭头，按 `V` 选 1 或 2 px 即可。
+
+| 工具 | 截图 | 精修 | 截图预设（px） | 调节范围（px） |
+| --- | :---: | :---: | --- | --- |
+| 画笔 | `B` | `P` | 1、2、3、5、8 | 1–32 |
+| 箭头 | `V` | `L` | 1、2、3、5、8 | 1–32 |
+| 打码笔 | `M` | `B` | 8、16、32、64、96 | 1–120 |
+| 橡皮擦 | `X` | `E` | 4、8、16、32、64 | 1–120 |
+
+- **调粗细**　按 `[` / `]` 每次调 1 px。截图时也能滚动滚轮或左右拖数字。精修时，打码笔和橡皮擦可拖滑杆或点数字输入。四个工具分别记住粗细。
+- **画箭头**　默认直线。选弧形后顺着手势拖动。落笔前按住 `Shift` 可临时切换。截图时也能分两次点击起点和终点。
+- **打码**　点网格、水滴或方块，分别选择马赛克、模糊或黑色遮挡。切换只影响下一笔。重要信息建议用纯色完全盖住，发送前检查。
+- **擦一部分**　用橡皮擦划过画笔、箭头或手动打码的局部。按 `Ctrl+Z` 撤销擦除。截图时按 `E` 进入精修，标注仍可逐笔撤销和重做。
+
+![按 M 后在截图下方选择打码效果和笔径。图中用红笔、直箭头和弧形箭头标出重点。](docs/screenshots/annotation.png)
 
 ## 自动打码
 
@@ -127,7 +145,7 @@
 <details>
 <summary>长图精修、尺寸上限和拼接建议</summary>
 
-- 按 `E` 进入精修，长图会从顶部按窗口宽度打开。放大后新落笔的屏幕直径保持不变，已有标注随图片缩放。
+- 按 `E` 进入精修，长图会从顶部按窗口宽度打开。在长图上缩放时，打码笔保持屏幕上的直径，画笔、箭头和橡皮擦按原图像素计算。
 - 避开固定侧栏、视频和浮动按钮。目标被遮住或窗口移位时，软件会停止滚动。重复列表、动画等导致拼接位置不确定时，只保留已匹配的部分。
 - 最多 100,000 像素高，总像素不超过 134,217,728。宽 1,920 像素时，最多约 69,905 像素高。
 - 需要保留原分辨率时，直接在长截图窗口保存。预览缩放不会缩小文件。
@@ -141,7 +159,8 @@
 | 精修操作 | 默认快捷键 |
 | --- | --- |
 | 涂抹 / 框选打码 / 橡皮擦 | `B` / `R` / `E` |
-| 调整笔刷大小 | `[` / `]` |
+| 画笔 / 箭头 | `P` / `L` |
+| 调整线条或笔刷粗细 | `[` / `]` |
 | 放大、缩小、适应窗口 | 滚轮或 `Ctrl+=` / `Ctrl+-`，`Ctrl+0` 复位 |
 | 移动画面 | 放大后按住空格拖动、右键拖动或按方向键 |
 | 对比原图 | 按住 `\` |
@@ -214,7 +233,7 @@ npm ci
 npm run tauri dev
 ```
 
-退出开发模式后，运行 `npm run tauri build -- --no-bundle` 生成 `src-tauri/target/release/cathide.exe`。
+退出开发模式后，运行 `npm run tauri build -- --no-bundle` 生成 `src-tauri/target/release/cathide.exe`。Windows 版只链接 Rust 库，默认不再生成额外的静态库和动态库。
 
 <details>
 <summary>离线构建、测试与 OCR 基准</summary>
@@ -229,7 +248,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D w
 cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets
 ```
 
-安装中文 OCR 语言包并准备好本机模型后，可以运行识别基准和表格样本测试。
+安装中文 OCR 语言包并准备好本机模型后，可以运行识别基准和表格样本测试。两项测试默认读取 `%LOCALAPPDATA%\com.local.cathide\ocr`，也可用 `CATHIDE_OCR_DIR` 指向包含 `det.onnx` 的目录。
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib -- --ignored --test-threads=1 --nocapture

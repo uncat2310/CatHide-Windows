@@ -329,7 +329,7 @@ button:disabled { cursor: default; }
 .swap-pane.on { opacity: 1; transform: none; filter: none; pointer-events: auto; transition-delay: 0.04s; }
 @media (prefers-reduced-motion: reduce) { .swap-pane { transition: opacity 0.12s; transform: none; filter: none; } }
 
-/* ink colour swatches + 细 / 中 / 粗 (InkControls) */
+/* Ink colour, arrow style and pixel widths */
 .swatches { display: flex; align-items: center; gap: 3px; padding: 0 2px; }
 .swatch {
   width: 21px; height: 21px; padding: 0; border: 0; border-radius: 50%; cursor: default; flex: none;
@@ -339,7 +339,32 @@ button:disabled { cursor: default; }
 .swatch::after { content: ""; display: block; width: 16px; height: 16px; margin: 2.5px; border-radius: 50%; box-shadow: inset 0 0 0 0.8px var(--fg-16); }
 .swatch:hover { box-shadow: inset 0 0 0 2px var(--fg-16); }
 .swatch.on { box-shadow: inset 0 0 0 2px var(--accent); }
-.ink-w i { display: inline-block; width: 12px; border-radius: 999px; background: currentColor; }
+/* Share the arrow buttons' space among the pen presets so the tools stay still. */
+.ink-controls { display: flex; align-items: center; flex: none; width: 239px; }
+.ink-controls.pen button:not(.ink-number) { flex: 1; }
+.ink-controls.pen button > span { width: 22px; }
+.ink-controls .divider { margin: 0 5px; }
+.ink-controls button {
+  width: 26px; height: 28px; display: grid; place-items: center; color: var(--fg); padding: 0;
+  background: transparent; cursor: pointer; border: 0; border-radius: 9px;
+}
+.ink-controls button > span { width: 16px; border-radius: 999px; background: currentColor; }
+.ink-controls.eraser { width: 218px; }
+.ink-controls.eraser button { flex: 1; }
+.ink-controls.eraser button > span { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.ink-controls button:hover { background: var(--fg-08); }
+.ink-controls button:active { background: var(--fg-16); }
+.ink-controls [aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.ink-controls .ink-number {
+  width: 46px; cursor: ew-resize; font: 600 12px var(--ui); font-variant-numeric: tabular-nums;
+  white-space: nowrap; touch-action: none; user-select: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ink-controls button { transition: background-color 120ms ease; }
+}
 
 /* zoom capsule (LiquidGlassZoomControl) */
 .zscrub {

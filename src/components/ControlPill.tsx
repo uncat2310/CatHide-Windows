@@ -3,9 +3,9 @@ import { ArrowUpRight, Droplet, Eraser, Grid3x3, Paintbrush, Pencil, Square, Squ
 import { useState } from "react";
 import {
   EFFECT_TITLE,
+  ERASER_PRESETS,
   granularityTitle,
   INK_COLORS,
-  INK_WIDTH_TITLE,
   isInkTool,
   MAX_BRUSH,
   MIN_BRUSH,
@@ -13,9 +13,9 @@ import {
   type Effect,
   type Granularity,
   type InkColor,
-  type InkWidth,
   type Tool,
 } from "../lib/model";
+import { InkControls } from "./InkControls";
 import { Divider, Glass } from "./Glass";
 import { SegmentedControl, type SegmentOption } from "./SegmentedControl";
 import { ZoomScrub } from "./ZoomScrub";
@@ -33,17 +33,6 @@ const TOOL_OPTIONS: readonly SegmentOption<Tool>[] = (Object.keys(TOOL_ICON) as 
     ),
   };
 });
-
-const INK_WIDTHS: InkWidth[] = ["thin", "medium", "thick"];
-const INK_WIDTH_OPTIONS: readonly SegmentOption<InkWidth>[] = INK_WIDTHS.map((w) => ({
-  value: w,
-  label: (
-    <span className="lbl ink-w">
-      <i style={{ height: w === "thin" ? 1.5 : w === "medium" ? 3 : 5 }} />
-      {INK_WIDTH_TITLE[w]}
-    </span>
-  ),
-}));
 
 const GRANULARITY: Granularity[] = ["fine", "medium", "coarse"];
 const GRANULARITY_OPTIONS: Record<"solid" | "other", readonly SegmentOption<Granularity>[]> = {
@@ -69,15 +58,15 @@ interface Props {
   tool: Tool;
   effect: Effect;
   granularity: Granularity;
-  brushSize: number;
   inkColor: InkColor;
-  inkWidth: InkWidth;
+  inkWidth: number;
+  curved: boolean;
+  onCurved: (curved: boolean) => void;
   onTool: (t: Tool) => void;
   onInkColor: (c: InkColor) => void;
-  onInkWidth: (w: InkWidth) => void;
+  onInkWidth: (px: number) => void;
   onEffect: (e: Effect) => void;
   onGranularity: (g: Granularity) => void;
-  onBrushSize: (n: number) => void;
 }
 
 /**
@@ -94,9 +83,18 @@ export function ControlPill(p: Props) {
           and nothing under the pointer jumps while the tool switcher is being dragged. */}
       <div className="swap">
         <div className={ink ? "swap-pane" : "swap-pane on"} aria-hidden={ink} inert={ink}>
-          <BrushSize size={p.brushSize} eraser={p.tool === "eraser"} disabled={p.tool === "rectangle"} onChange={p.onBrushSize} />
+          <BrushSize key={p.tool} size={p.inkWidth} eraser={p.tool === "eraser"} disabled={p.tool === "rectangle"} onChange={p.onInkWidth} />
           <Divider />
-          <EffectControls {...p} />
+          {p.tool === "eraser" ? (
+            <div className="ink-controls eraser" role="group" aria-label="橡皮擦粗细">
+              {ERASER_PRESETS.map((px, i) => (
+                <button key={px} aria-label={px + " 像素"} data-tip={px + " px"} aria-pressed={px === p.inkWidth}
+                  onClick={() => p.onInkWidth(px)}>
+                  <span aria-hidden="true" style={{ width: 5 + 3 * i, height: 5 + 3 * i }} />
+                </button>
+              ))}
+            </div>
+          ) : <EffectControls {...p} />}
         </div>
         <div className={ink ? "swap-pane on" : "swap-pane"} aria-hidden={!ink} inert={!ink} role="group" aria-label="标注样式">
           <div className="swatches" data-tip="颜色">
@@ -114,7 +112,8 @@ export function ControlPill(p: Props) {
             ))}
           </div>
           <Divider />
-          <SegmentedControl options={INK_WIDTH_OPTIONS} value={p.inkWidth} onChange={p.onInkWidth} ariaLabel="线条粗细" title="线条粗细" segment={46} />
+          <InkControls arrow={p.tool === "arrow"} inkWidth={ink ? p.inkWidth : 1} curved={p.curved}
+            onInkWidth={p.onInkWidth} onCurved={p.onCurved} />
         </div>
       </div>
       <Divider />
@@ -151,7 +150,7 @@ function BrushSize({ size, eraser, disabled, onChange }: { size: number; eraser:
   const dot = 6 + ratio * 11;
   return (
     <div className={disabled ? "brush disabled" : "brush"} aria-disabled={disabled}>
-      <span className="brush-label">笔刷</span>
+      <span className="brush-label">{eraser ? "橡皮" : "笔刷"}</span>
       <span className="brush-dot-box" aria-hidden="true">
         <span className={eraser ? "brush-dot eraser" : "brush-dot"} style={{ width: dot, height: dot }} />
       </span>
@@ -162,8 +161,8 @@ function BrushSize({ size, eraser, disabled, onChange }: { size: number; eraser:
         value={size}
         onValueChange={onChange}
         disabled={disabled}
-        aria-label="笔刷大小"
-        data-tip="拖动无极调节笔刷大小（[ / ] 快捷键）"
+        aria-label={eraser ? "橡皮擦大小" : "笔刷大小"}
+        data-tip="笔刷大小 · [ / ]"
       />
       {editing ? (
         <input
@@ -182,6 +181,8 @@ function BrushSize({ size, eraser, disabled, onChange }: { size: number; eraser:
       ) : (
         <button
           className="brush-value"
+          disabled={disabled}
+          aria-label={(eraser ? "橡皮擦" : "笔刷") + "大小 " + size + " 像素"}
           onClick={() => {
             setDraft(String(size));
             setEditing(true);

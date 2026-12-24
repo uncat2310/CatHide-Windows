@@ -50,7 +50,8 @@ import { EngineContext } from "./engine/EngineContext";
 import { hasEdits, loadClipboard, stampedName, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { closePdf, PdfPasswordError } from "./lib/pdf";
 import { PasswordDialog } from "./components/PasswordDialog";
-import { DEFAULT_BRUSH, INK_COLORS, THEME_TITLE, type Effect, type Granularity, type InkColor, type InkWidth, type ThemeMode, type Tool } from "./lib/model";
+import { INK_COLORS, THEME_TITLE, type Effect, type Granularity, type InkColor, type ThemeMode, type Tool } from "./lib/model";
+import { useInk } from "./lib/useInk";
 import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
 const THEME_KEY = "catHide.appearance";
@@ -121,9 +122,7 @@ export default function App() {
   const [tool, setTool] = useState<Tool>("mosaic");
   const [effect, setEffect] = useState<Effect>("blur");
   const [granularity, setGranularity] = useState<Granularity>("medium");
-  const [brushSize, setBrushSize] = useState(DEFAULT_BRUSH);
   const [inkColor, setInkColor] = useStoredState<InkColor>("catHide.inkColor", "red", (v) => INK_COLORS.some((c) => c.id === v) || (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v)));
-  const [inkWidth, setInkWidth] = useStoredState<InkWidth>("catHide.inkWidth", "medium", (v) => v === "thin" || v === "medium" || v === "thick");
   const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
   const [comparing, setComparing] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -201,6 +200,7 @@ export default function App() {
   const hasImage = images.length > 0;
   const curIndex = Math.min(current, images.length - 1);
   const item = hasImage ? images[curIndex] : null;
+  const { inkWidth, setInkWidth, curved, setCurved } = useInk(tool, item?.width, item?.height);
   const imagesRef = useRef(images);
   imagesRef.current = images;
 
@@ -351,7 +351,15 @@ export default function App() {
     async (src: Pending, append: boolean, strokes?: Stroke[]) => {
       if (!engine) return;
       const r = src.kind === "paths" ? await loadPaths(engine.renderer, src.paths) : await loadFiles(engine.renderer, src.files);
-      if (strokes && r.items[0]) r.items[0] = { ...r.items[0], capture: true, strokes };
+      if (strokes && r.items[0]) {
+        r.items[0] = { ...r.items[0], capture: true, strokes };
+        for (let i = strokes.length - 1; i >= 0; i--) {
+          if (strokes[i].tool !== "mosaic") continue;
+          setEffect(strokes[i].effect);
+          setGranularity(strokes[i].granularity);
+          break;
+        }
+      }
       applyLoaded(r, append);
     },
     [engine, applyLoaded],
@@ -1192,6 +1200,17 @@ export default function App() {
           return;
         }
       }
+      // Keep custom bindings ahead of the built-in annotation shortcuts.
+      if (!hasImage || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const pen = matches(e, { key: "p" });
+      if (pen || matches(e, { key: "l" })) {
+        e.preventDefault();
+        setTool(pen ? "pen" : "arrow");
+      } else if (tool !== "rectangle" && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+        e.preventDefault();
+        const step = e.code === "BracketLeft" ? -1 : 1;
+        setInkWidth(inkWidth + step);
+      }
     };
     // Arrow keys held for panning, and the direction they add up to.
     const held = new Set<string>();
@@ -1214,7 +1233,7 @@ export default function App() {
       window.removeEventListener("blur", letGo);
       letGo();
     };
-  }, [engine, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, tool, inkWidth, setInkWidth, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const title: TitleInfo | null = item
     ? {
@@ -1287,9 +1306,9 @@ export default function App() {
               tool={tool}
               effect={effect}
               granularity={granularity}
-              brushSize={brushSize}
               inkColor={inkColor}
               inkWidth={inkWidth}
+              curved={curved}
               comparing={comparing}
               rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
               crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
@@ -1371,15 +1390,15 @@ export default function App() {
                   tool={tool}
                   effect={effect}
                   granularity={granularity}
-                  brushSize={brushSize}
                   inkColor={inkColor}
                   inkWidth={inkWidth}
                   onInkColor={setInkColor}
                   onInkWidth={setInkWidth}
+                  curved={curved}
+                  onCurved={setCurved}
                   onTool={setTool}
                   onEffect={setEffect}
                   onGranularity={setGranularity}
-                  onBrushSize={setBrushSize}
                 />
               )}
               {showDock && !cropping && (
