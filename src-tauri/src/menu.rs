@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus as gp;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,7 +52,7 @@ thread_local! {
 /// Test builds: the next menu saves what it drew (with the second item under the pointer) and
 /// closes by itself.
 static TEST_DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/pin-menu.png";
+pub const TEST_OUT: &str = "pin-menu.png";
 static TEST_FILE: std::sync::Mutex<&'static str> = std::sync::Mutex::new(TEST_OUT);
 
 /// Shows the menu with its top-left at `at` (screen pixels; moved to stay on the screen) and
@@ -84,15 +84,8 @@ pub unsafe fn pick(owner: Option<HWND>, at: POINT, entries: Vec<Entry>) -> Optio
     x = x.clamp(work.left, (work.right - w).max(work.left));
     top = top.clamp(work.top, (work.bottom - h).max(work.top));
     // The glass, from what is behind it now (with room for the blur).
-    let m = crate::glass::reach(s);
-    let back: Vec<u8> = crate::long::grab(RECT { left: x - m, top: top - m, right: x + w + m, bottom: top + h + m }).iter().flat_map(|p| p.to_le_bytes()).collect();
-    let (gw, gh) = ((w + m * 2) as usize, (h + m * 2) as usize);
-    if back.len() != gw * gh * 4 {
-        return None;
-    }
     let dark = crate::glass::dark();
-    let glass = crate::glass::acrylic(&back, gw, gh, m as usize, m as usize, w as usize, h as usize, RADIUS * s, s, dark);
-    let base = crate::glass::with_shadow(&glass, w, h, pad, RADIUS * s, s);
+    let base = crate::glass::panel(RECT { left: x, top, right: x + w, bottom: top + h }, pad, RADIUS * s, s, dark)?;
     let test = TEST_DUMP.swap(false, std::sync::atomic::Ordering::Relaxed);
     let hover = test.then_some(1);
     MENU.with(|c| *c.borrow_mut() = Some(Menu { entries, rows, hover, picked: None, done: false, base, w, h, pad, scale: s, dark, alpha: if test { 255 } else { 0 } }));
@@ -110,9 +103,10 @@ pub unsafe fn pick(owner: Option<HWND>, at: POINT, entries: Vec<Entry>) -> Optio
     // Its own message loop until it is done (a quit on the way is passed on).
     let mut msg = MSG::default();
     while !MENU.with(|c| c.borrow().as_ref().is_none_or(|m| m.done)) {
-        if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            PostQuitMessage(msg.wParam.0 as i32);
-            break;
+        match GetMessageW(&mut msg, None, 0, 0).0 {
+            -1 => break,
+            0 => { PostQuitMessage(msg.wParam.0 as i32); break; }
+            _ => {}
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -128,46 +122,21 @@ unsafe fn render(hwnd: HWND, dump: bool) {
         let c = c.borrow();
         let Some(m) = c.as_ref() else { return };
         let (ww, wh) = (m.w + m.pad * 2, m.h + m.pad * 2);
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: ww, biHeight: -wh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            let old = SelectObject(mem, bmp.into());
-            let out = std::slice::from_raw_parts_mut(bits as *mut u8, (ww * wh * 4) as usize);
-            out.copy_from_slice(&m.base);
-            draw(m, bits as *mut u8, ww, wh);
-            if dump {
-                if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &crate::glass::over_grey(out)) {
-                    let _ = std::fs::write(*TEST_FILE.lock().unwrap(), png);
-                }
+        let Some(mut surface) = crate::snip::Surface::new(ww, wh) else { return };
+        surface.pixels_mut().copy_from_slice(&m.base);
+        surface.draw(|g| draw(m, g));
+        if dump {
+            if let Ok(png) = crate::encode_png(ww as u32, wh as u32, &crate::glass::over_grey(surface.pixels())) {
+                crate::test_png(*TEST_FILE.lock().unwrap(), png);
             }
-            let mut wr = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut wr);
-            let (size, src, pos) = (SIZE { cx: ww, cy: wh }, POINT::default(), POINT { x: wr.left, y: wr.top });
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: m.alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp.into());
         }
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        surface.present(hwnd, POINT { x: wr.left, y: wr.top }, m.alpha);
     });
 }
 
-/// The hovered row's highlight, the labels and their shortcuts (GDI+ onto premultiplied pixels).
-unsafe fn draw(m: &Menu, bits: *mut u8, w: i32, h: i32) {
-    let mut bmp = std::ptr::null_mut();
-    if gp::GdipCreateBitmapFromScan0(w, h, w * 4, 0x000E_200B, Some(bits), &mut bmp) != gp::Ok {
-        return;
-    }
-    let mut g = std::ptr::null_mut();
-    gp::GdipGetImageGraphicsContext(bmp as *mut gp::GpImage, &mut g);
-    gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
-    gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAliasGridFit);
+unsafe fn draw(m: &Menu, g: *mut gp::GpGraphics) {
     let (s, left, right) = (m.scale, m.pad as f32 + INSET * m.scale, (m.pad + m.w) as f32 - INSET * m.scale);
     let top = m.pad as f32;
     let fill = |l: f32, t: f32, r: f32, b: f32, radius: f32, argb: u32| {
@@ -224,8 +193,6 @@ unsafe fn draw(m: &Menu, bits: *mut u8, w: i32, h: i32) {
     gp::GdipDeleteFont(font);
     gp::GdipDeleteFont(small);
     gp::GdipDeleteFontFamily(family);
-    gp::GdipDeleteGraphics(g);
-    gp::GdipDisposeImage(bmp as *mut gp::GpImage);
 }
 
 /// The item under a point of the window, if any.

@@ -47,7 +47,32 @@ export interface Detection {
 }
 
 export function suggestions(found: Detection): Suggestion[] {
-  return dedupe([...found.lines.flatMap(matchLine), ...matchAcrossLines(found.lines), ...found.codes.map((k) => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }))]);
+  const rows = found.lines.map(parseLine);
+  const codes = found.codes.map(k => ({ kind: "code" as const, text: k.kind === "qr" ? "二维码" : "条形码", rect: k.rect }));
+  return dedupe([...rows.flatMap(matchText), ...matchCells(rows), ...codes]);
+}
+
+/** Only pass completed pages to the editor. A page that failed or was
+ * cancelled must never be counted as checked, even if OCR returns late. */
+export async function scanRemaining(
+  pages: ImageItem[], selected: string, stopped: () => boolean,
+  scan: (page: ImageItem, number: number) => Promise<{ list: Suggestion[]; warning: string | null }>,
+  accept: (page: ImageItem, found: Suggestion[]) => void,
+) {
+  let warning: string | null = null;
+  for (const [i, page] of pages.entries()) {
+    if (page.id === selected) continue;
+    if (stopped()) return "已停止识别";
+    try {
+      const result = await scan(page, i + 1);
+      if (stopped()) return "已停止识别";
+      if (result.warning) warning = "部分页面未启用增强识别，请核对";
+      accept(page, result.list);
+    } catch {
+      return stopped() ? "已停止识别" : `第 ${i + 1} 页识别失败，已停止。请核对未处理的页面。`;
+    }
+  }
+  return warning;
 }
 
 function cover(s: Suggestion) {
@@ -277,12 +302,19 @@ function lineText(words: Detection["lines"][number]["words"]) {
   words.forEach((w, i) => {
     const chars = Array.from(w.text);
     // A space only where the page shows one: Windows OCR also splits inside words and numbers
-    // ("1 39 1234 5678", "demo1 1@example.com", "+ 65"). Digits always stay together.
+    // ("1 39 1234 5678", "demo1 1@example.com", "+ 65"). Keep digit fragments together,
+    // but don't let a touching Latin label swallow the first of two phone cells.
     const prev = text[text.length - 1];
     const before = words[i - 1];
     const gap = before ? w.rect.x - (before.rect.x + before.rect.w) : 0;
     const spaced = before && gap > 0.22 * Math.max(w.rect.h, before.rect.h);
-    if (i > 0 && isLatin(prev) && isLatin(chars[0]) && spaced && !(/\d/.test(prev) && /\d/.test(chars[0]))) {
+    const next = words[i + 1];
+    const mobile = /^1[3-9]\d{9}$/;
+    const phones = before && mobile.test(w.text) && (
+      (spaced && mobile.test(before.text)) ||
+      (/[a-z]$/i.test(before.text) && next && mobile.test(next.text) && next.rect.x - w.rect.x - w.rect.w > w.rect.h * 0.22)
+    );
+    if (phones || (spaced && isLatin(prev) && isLatin(chars[0]) && !(/\d/.test(prev) && /\d/.test(chars[0])))) {
       text += " ";
       glyphs.push(null);
     }
@@ -311,20 +343,33 @@ function union(glyphs: (Glyph | null)[], from: number, to: number): Rect | null 
 
 type Found = Omit<Suggestion, "id">;
 
-export function matchLine(line: Detection["lines"][number]): Found[] {
-  const { text, glyphs } = lineText(line.words);
+type Line = Detection["lines"][number];
+const parseLine = ({ words }: Line, index: number) => ({
+  ...lineText(words), index, r: union(words, 0, words.length) ?? { x: 0, y: 0, w: 0, h: 0 },
+});
+
+export function matchLine(line: Line): Found[] {
+  return matchText(lineText(line.words));
+}
+
+function matchText({ text, glyphs }: ReturnType<typeof lineText>): Found[] {
   const taken = new Array(text.length).fill(false);
   const out: Found[] = [];
   for (const rule of RULES) {
     rule.re.lastIndex = 0;
-    for (const m of text.matchAll(rule.re)) {
+    // The rule set is large. Avoid a RegExp clone for every rule on every line.
+    let m: RegExpExecArray | null;
+    while ((m = rule.re.exec(text)) !== null) {
+      if (!m[0] || !rule.re.global) break;
       let part = rule.group ? m[rule.group] : m[0];
       if (!part) continue;
       let start = m.index! + (rule.group ? m[0].indexOf(part) : 0);
       if (rule.check) {
         const kept = rule.check(part.trim());
         if (!kept) continue;
-        start += part.indexOf(kept);
+        const offset = part.indexOf(kept);
+        if (offset < 0) continue;
+        start += offset;
         part = kept;
       }
       const end = start + part.length;
@@ -332,21 +377,41 @@ export function matchLine(line: Detection["lines"][number]): Found[] {
       const rect = union(glyphs, start, end);
       if (!rect) continue;
       taken.fill(true, start, end);
+      if (rule.kind === "number" && !rule.group && part.length >= 23 && /^1[3-9]\d{9}(?: 1[3-9]\d{9})+$/.test(part)) {
+        const phones = part.split(" ").flatMap((text, i) => {
+          const pos = start + i * 12;
+          const rect = union(glyphs, pos, pos + 11);
+          return rect ? [{ kind: "phone" as const, text, rect }] : [];
+        });
+        if (phones.length === (part.length + 1) / 12) {
+          out.push(...phones);
+          continue;
+        }
+      }
       out.push({ kind: rule.kind, text: part.trim(), rect });
     }
   }
   return out;
 }
 
-type Line = Detection["lines"][number];
+/** Only neighbouring bands can overlap. Recheck exact geometry on every candidate. */
+function rowIndex<T>(values: T[], height: (v: T) => number, scale = 1) {
+  const span = Math.max(2, scale * values.reduce((max, v) => Math.max(max, height(v)), 0));
+  const bands = new Map<number, T[]>();
+  return {
+    add(y: number, value: T) {
+      const key = Math.floor(y / span);
+      const data = bands.get(key);
+      if (data) data.push(value);
+      else bands.set(key, [value]);
+    },
+    near(y: number) {
+      const key = Math.floor(y / span);
+      return (bands.get(key) ?? []).concat(bands.get(key - 1) ?? [], bands.get(key + 1) ?? []);
+    },
+  };
+}
 
-const lineRect = (l: Line): Rect => {
-  const x0 = Math.min(...l.words.map((w) => w.rect.x));
-  const y0 = Math.min(...l.words.map((w) => w.rect.y));
-  const x1 = Math.max(...l.words.map((w) => w.rect.x + w.rect.w));
-  const y1 = Math.max(...l.words.map((w) => w.rect.y + w.rect.h));
-  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-};
 const LONE_LABEL = new RegExp(`^(?:${NAME_LABELS})[:：]?$`);
 const VALUE_NAME = new RegExp(`^[:：]?\\s*(${CN_NAME}|[A-Z][a-z]+(?: [A-Z][a-z]+){1,3})`);
 
@@ -356,7 +421,14 @@ const VALUE_NAME = new RegExp(`^[:：]?\\s*(${CN_NAME}|[A-Z][a-z]+(?: [A-Z][a-z]
  * below it.
  */
 export function matchAcrossLines(lines: Line[]): Found[] {
-  const boxes = lines.map((l) => ({ r: lineRect(l), ...lineText(l.words) }));
+  return matchCells(lines.map(parseLine));
+}
+
+function matchCells(boxes: ReturnType<typeof parseLine>[]): Found[] {
+  const labels = boxes.filter(b => b.r.h > 0 && LONE_LABEL.test(b.text.replace(/\s+/g, "")));
+  if (!labels.length) return [];
+  const rows = rowIndex(boxes, b => b.r.h, 4);
+  for (const b of boxes) if (b.r.h > 0) rows.add(b.r.y, b);
   const out: Found[] = [];
   /** The name a cell starts with, if any. */
   const take = (b: (typeof boxes)[number]) => {
@@ -370,21 +442,20 @@ export function matchAcrossLines(lines: Line[]): Found[] {
     if (r) out.push({ kind: "name", text: name, rect: r });
     return !!r;
   };
-  for (const label of boxes) {
-    if (!LONE_LABEL.test(label.text.replace(/\s+/g, ""))) continue;
+  for (const label of labels) {
     const h = label.r.h;
     const cy = label.r.y + h / 2;
     // The cell to the right on the same row.
-    const right = boxes
+    const right = rows.near(cy)
       .filter((b) => b !== label && b.r.x > label.r.x + label.r.w - 2 && Math.abs(b.r.y + b.r.h / 2 - cy) < h * 0.6)
-      .sort((a, b) => a.r.x - b.r.x)[0];
+      .sort((a, b) => a.r.x - b.r.x || a.index - b.index)[0];
     if (right && right.r.x - (label.r.x + label.r.w) < h * 12 && take(right)) continue;
     // A column header: names below it, one per row, until the column ends.
     let y = label.r.y + h;
     for (let row = 0; row < 40; row++) {
-      const below = boxes
+      const below = rows.near(y)
         .filter((b) => b.r.y >= y - 2 && b.r.y - y < h * 3 && b.r.x < label.r.x + label.r.w + h && b.r.x + b.r.w > label.r.x - h)
-        .sort((a, b) => a.r.y - b.r.y)[0];
+        .sort((a, b) => a.r.y - b.r.y || a.index - b.index)[0];
       if (!below) break;
       take(below);
       y = below.r.y + below.r.h;
@@ -396,15 +467,19 @@ export function matchAcrossLines(lines: Line[]): Found[] {
 /** Drop repeats (overlapping OCR tiles) and boxes inside a bigger one. */
 function dedupe(list: Found[]): Suggestion[] {
   const area = (r: Rect) => r.w * r.h;
-  const sorted = [...list].sort((a, b) => area(b.rect) - area(a.rect));
+  const sorted = list.sort((a, b) => area(b.rect) - area(a.rect));
   const kept: Found[] = [];
+  const rows = sorted.length > 32 ? rowIndex(sorted, s => s.rect.h) : null;
   for (const s of sorted) {
-    const inside = kept.some((k) => {
+    const inside = (rows?.near(s.rect.y) ?? kept).some((k) => {
       const ix = Math.max(0, Math.min(k.rect.x + k.rect.w, s.rect.x + s.rect.w) - Math.max(k.rect.x, s.rect.x));
       const iy = Math.max(0, Math.min(k.rect.y + k.rect.h, s.rect.y + s.rect.h) - Math.max(k.rect.y, s.rect.y));
       return ix * iy > 0.6 * area(s.rect);
     });
-    if (!inside) kept.push(s);
+    if (!inside) {
+      rows?.add(s.rect.y, s);
+      kept.push(s);
+    }
   }
   // Reading order: top to bottom, then left to right.
   kept.sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > Math.min(a.rect.h, b.rect.h) / 2 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));

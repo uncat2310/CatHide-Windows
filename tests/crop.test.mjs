@@ -1,8 +1,56 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { adjustCrop, pixelCrop, isFullCrop, cropPage, FULL_CROP, fittedCrop, rotateCropCW, sameCrop, sampleBounds } from "../src/lib/crop.ts";
-import { inStrip } from "../src/lib/strokes.ts";
+import { StrokeVertices } from "../src/lib/strokes.ts";
 import { kept, trimEdge, trimVisible } from "../src/lib/long.ts";
+import { clearMarks, commitCrop, commitMarks, hasStep, step } from "../src/lib/history.ts";
+
+test("undo and redo follow crops, rotation and redaction groups in application order", () => {
+  const mask = { group: 7 }, other = { group: 7 }, pen = {};
+  const a = { x: 0.1, y: 0.3, w: 0.8, h: 0.5 };
+  const b = rotateCropCW(a);
+  const p = { crop: FULL_CROP, rotation: 0, ...commitMarks([mask]) };
+  Object.assign(p, commitCrop(p, a, 0));
+  Object.assign(p, commitCrop(p, b, 1));
+  Object.assign(p, commitMarks([mask, other, other]));
+  Object.assign(p, commitMarks([...p.strokes, pen]));
+  const states = [[3, b, 1], [1, b, 1], [1, a, 0], [1, FULL_CROP, 0], [0, FULL_CROP, 0]];
+  function move(forward, [n, crop, angle]) {
+    assert.ok(hasStep(p, forward));
+    Object.assign(p, step(p, forward));
+    assert.deepEqual([p.strokes.length, p.crop, p.rotation], [n, crop, angle]);
+    if (n) assert.equal(p.strokes[0], mask);
+  }
+  for (const s of states) move(false, s);
+  assert.equal(hasStep(p, false), false);
+  for (const s of [...states.slice(0, -1).reverse(), [4, b, 1]]) move(true, s);
+  assert.equal(hasStep(p, true), false);
+  assert.equal(p.strokes.at(-1), pen);
+});
+
+test("crop-only undo is per page, new edits branch, and clearing marks is reversible", () => {
+  const blank = { crop: FULL_CROP, rotation: 0, ...commitMarks([]) };
+  const a = { x: 0, y: 0.8, w: 1, h: 0.2 };
+  const p = { ...blank, ...commitCrop(blank, a, 0) };
+  assert.equal(hasStep(p, false), true);
+  assert.equal(hasStep(blank, false), false);
+  Object.assign(p, step(p, false));
+  assert.equal(p.crop, FULL_CROP);
+  assert.ok(hasStep(p, true));
+  Object.assign(p, commitMarks([{ tool: "pen" }]));
+  assert.equal(step(p, true), null);
+  Object.assign(p, commitCrop(p, a, 0));
+  assert.deepEqual(Object.keys(p.crops[0]).sort(), ["count", "crop", "rotation"]);
+  const marks = p.strokes;
+  Object.assign(p, clearMarks(p));
+  assert.equal(p.strokes.length, 0);
+  assert.equal(p.crop, a);
+  Object.assign(p, step(p, false));
+  assert.equal(p.strokes, marks);
+  Object.assign(p, step(p, false));
+  assert.equal(p.crop, FULL_CROP);
+  assert.equal(p.strokes, marks);
+});
 
 test("free crop moves one edge only, including after rotation", () => {
   for (const [w, h] of [[3072, 15804], [15804, 3072], [320, 100000], [960, 540]]) {
@@ -101,14 +149,19 @@ test("rotation uses the same original rows as the crop displayed in the title", 
 });
 
 test("brush, arrow, eraser and solid cover keep their coordinates across strip boundaries", () => {
-  for (const tool of ["brush", "pen", "arrow", "eraser"]) {
+  const local = new StrokeVertices(), reference = new StrokeVertices();
+  for (const tool of ["mosaic", "pen", "arrow", "eraser"]) {
     const stroke = { tool, points: [[5, 2040], [10, 2053], [15, 2064]], diameter: 15 };
-    const next = inStrip(stroke, 2048);
-    assert.deepEqual(next.points, [[5, -8], [10, 5], [15, 16]]);
+    const shifted = { ...stroke, points: [[5, -8], [10, 5], [15, 16]] };
+    const used = local.pack([stroke], 1, 1, 2048);
+    assert.ok(used >= 16);
+    assert.equal(used, reference.pack([shifted], 1, 1, 0));
+    assert.deepEqual(local.data.slice(0, used), reference.data.slice(0, used));
     assert.equal(stroke.points[0][1], 2040);
-    assert.equal(next.diameter, 15);
+    assert.equal(stroke.diameter, 15);
   }
   const cover = { tool: "rectangle", effect: "solid", points: [], rect: { x: 25, y: 1995, w: 320, h: 100 } };
-  assert.deepEqual(inStrip(cover, 2048).rect, { x: 25, y: -53, w: 320, h: 100 });
+  assert.equal(local.pack([cover], 1, 1, 2048), 8);
+  assert.deepEqual([...local.data.slice(0, 4)], [25, -53, 345, 47]);
   assert.equal(cover.rect.y, 1995);
 });

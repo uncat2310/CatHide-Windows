@@ -119,6 +119,7 @@ const ctx = () => (measure ??= new OffscreenCanvas(1, 1).getContext("2d")!);
 const CJK = "\\u2E80-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFF00-\\uFFEF";
 const TOKENS = new RegExp(`[${CJK}]|[^\\s${CJK}]+|\\s+`, "g");
 /** Punctuation that may not start a line (it stays at the end of the one before). */
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const NO_START = "，。、！？；：）」』”’》〉…,.!?;:)]}%";
 
 /** `text` in lines no wider than `maxW`; a word wider than a whole line is broken only with
@@ -138,11 +139,14 @@ function wrap(c: OffscreenCanvasRenderingContext2D, text: string, maxW: number, 
       lines.push(line.trimEnd());
       line = tok;
     }
-    while (breakWords && width(line) > maxW && line.length > 1 && !line.includes(" ")) {
-      let n = line.length - 1;
-      while (n > 1 && width(line.slice(0, n)) > maxW) n--;
-      lines.push(line.slice(0, n));
-      line = line.slice(n);
+    if (breakWords && line.length > 1 && !line.includes(" ") && width(line) > maxW) {
+      // Break long tokens at grapheme boundaries, never through an emoji.
+      let piece = "";
+      for (const { segment } of graphemes.segment(line)) {
+        if (piece && width(piece + segment) > maxW) { lines.push(piece); piece = ""; }
+        piece += segment;
+      }
+      line = piece;
     }
   }
   if (line.trim()) lines.push(line.trimEnd());
@@ -277,15 +281,26 @@ function twoLines(c: OffscreenCanvasRenderingContext2D, b: Block, text: string) 
 
 /** How far right paragraph `i` may grow: to the next text beside it, a little past its own end,
  * and never past the picture. */
-function rightOf(blocks: Block[], i: number, width: number) {
-  const b = blocks[i];
-  let right = Math.min(width, b.x + b.w + Math.max(b.w * 0.6, b.rowH * 4));
-  for (const [j, o] of blocks.entries()) {
-    if (j === i || o.x < b.x + b.w * 0.5) continue;
-    const overlap = Math.min(b.y + b.h, o.y + o.h) - Math.max(b.y, o.y);
-    if (overlap > 0.3 * Math.min(b.h, o.h)) right = Math.min(right, o.x - b.rowH * 0.4);
+function rightLimits(blocks: Block[], width: number) {
+  const rights = blocks.map(b => Math.min(width, b.x + b.w + Math.max(b.w * 0.6, b.rowH * 4)));
+  // Compare each pair once while their vertical spans overlap.
+  const order = blocks.map((_, i) => i).sort((a, b) => blocks[a].y - blocks[b].y);
+  const active: number[] = [];
+  for (const i of order) {
+    const b = blocks[i];
+    let count = 0;
+    for (const j of active) {
+      const o = blocks[j];
+      if (o.y + o.h <= b.y) continue;
+      active[count++] = j;
+      if (Math.min(b.h, o.y + o.h - b.y) <= 0.3 * Math.min(b.h, o.h)) continue;
+      if (o.x >= b.x + b.w * 0.5) rights[i] = Math.min(rights[i], o.x - b.rowH * 0.4);
+      if (b.x >= o.x + o.w * 0.5) rights[j] = Math.min(rights[j], b.x - o.rowH * 0.4);
+    }
+    active.length = count;
+    active.push(i);
   }
-  return right;
+  return rights;
 }
 
 /** Fits for the translations, reusing the earlier fit of a translation that hasn't changed; then
@@ -294,17 +309,52 @@ const rightsCache = new WeakMap<Block[], { width: number; values: number[] }>();
 export function fitAll(blocks: Block[], translated: (string | null)[], before?: InPlace, width = Infinity, font = FONT, streaming = false): (Fit | null)[] {
   measuring = font;
   const cached = rightsCache.get(blocks);
-  const rights = cached?.width === width ? cached.values : blocks.map((_, i) => rightOf(blocks, i, width));
+  const rights = cached?.width === width ? cached.values : rightLimits(blocks, width);
   if (cached?.values !== rights) rightsCache.set(blocks, { width, values: rights });
   const fits = blocks.map((b, i) => {
     const t = translated[i];
     if (!t) return null;
-    if (before && before.translated[i] === t && before.blocks === blocks && before.fits[i] && before.font === font) return before.fits[i];
+    if (before?.status === "translating" && before.width === width && before.translated[i] === t && before.blocks === blocks && before.fits[i] && before.font === font) return before.fits[i];
     return fitBlock(b, t, rights[i]);
   });
-  // Keep large streamed updates linear after layout. Harmonise once at completion.
-  return blocks.length > 100 && streaming
-    ? fits : evenSizes(blocks, fits, rights);
+  // Reusing previously harmonised sizes makes the final result depend on
+  // network chunk boundaries. Keep the measured sizes until completion.
+  return streaming ? fits : evenSizes(blocks, fits, rights);
+}
+
+// Each weight has a moving window of similar row heights. A count tree
+// over the sorted font sizes gives the same upper median in O(log n).
+function medianSizes(blocks: Block[], fits: (Fit | null)[]) {
+  const result = new Float64Array(fits.length);
+  for (const bold of [false, true]) {
+    const ids = blocks.map((_, i) => i).filter(i => fits[i] && !!blocks[i].bold === bold);
+    if (!ids.length) continue;
+    const bySize = ids.slice().sort((i, j) => fits[i]!.size - fits[j]!.size);
+    const base = 2 ** Math.ceil(Math.log2(ids.length));
+    const counts = new Int32Array(base * 2), rank = new Int32Array(fits.length);
+    bySize.forEach((i, k) => { rank[i] = base + k; });
+    const change = (i: number, delta: number) => {
+      for (let j = rank[i]; j; j >>= 1) counts[j] += delta;
+    };
+    ids.sort((i, j) => blocks[i].rowH - blocks[j].rowH);
+    let start = 0, end = 0;
+    for (const i of ids) {
+      const h = blocks[i].rowH;
+      while (end < ids.length) {
+        const z = blocks[ids[end]].rowH;
+        if (z - h > 0.15 * z) break;
+        change(ids[end++], 1);
+      }
+      while (start < end && h - blocks[ids[start]].rowH > 0.15 * h) change(ids[start++], -1);
+      let node = 1, middle = (end - start) >> 1;
+      while (node < base) {
+        node *= 2;
+        if (middle >= counts[node]) { middle -= counts[node]; node++; }
+      }
+      result[i] = fits[bySize[node - base]]!.size;
+    }
+  }
+  return result;
 }
 
 /** One size for text that looked alike: among blocks of the same weight whose rows are within
@@ -313,17 +363,11 @@ export function fitAll(blocks: Block[], translated: (string | null)[], before?: 
  * was smaller only for lines on the original rows that still fit there (a row without ascenders
  * or descenders, "1 star", reads a little short). */
 function evenSizes(blocks: Block[], fits: (Fit | null)[], rights: number[]): (Fit | null)[] {
-  const c = ctx();
+  const c = ctx(), sizes = medianSizes(blocks, fits);
   return fits.map((f, i) => {
     if (!f) return f;
     const b = blocks[i];
-    const h = b.rowH;
-    const group: number[] = [];
-    fits.forEach((o, j) => {
-      if (o && !!blocks[j].bold === !!b.bold && Math.abs(blocks[j].rowH - h) <= 0.15 * Math.max(h, blocks[j].rowH)) group.push(o.size);
-    });
-    group.sort((a, z) => a - z);
-    const median = group[Math.floor(group.length / 2)] ?? f.size;
+    const median = sizes[i];
     if (median < f.size - 0.25) return place(b, { ...f, size: median, lineH: median * LINE });
     if (median > f.size + 0.25 && f.mode === "rows" && b.lines) {
       c.font = fontOf(b, median);
@@ -375,14 +419,23 @@ export function bakeInPlace(out: OffscreenCanvas, itemId: string) {
 }
 
 /** Decodes the erased patches of `blocks` (for drawing into exported pictures). */
-export async function decodePatches(blocks: Block[]) {
+function decodePng(base64: string) {
+  const native = (Uint8Array as typeof Uint8Array & { fromBase64?(s: string): Uint8Array<ArrayBuffer> }).fromBase64;
+  if (native) return native(base64);
+  const text = atob(base64);
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  return bytes;
+}
+
+export async function decodePatches(blocks: Block[], active: () => boolean = () => true) {
   const sources = blocks.flatMap(b => b.backgrounds ?? [b]).filter(b => b.patch && !b.bitmap);
   let next = 0;
   const decode = async () => {
-    while (next < sources.length) {
+    while (next < sources.length && active()) {
       const b = sources[next++];
       try {
-        const bytes = Uint8Array.from(atob(b.patch!.png), (ch) => ch.charCodeAt(0));
+        const bytes = decodePng(b.patch!.png);
         b.bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
       } catch {
         /* drawn with a card instead */

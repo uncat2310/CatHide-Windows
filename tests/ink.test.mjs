@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { INK_PRESETS, ERASER_PRESETS, clampInk, clampBrush, inkPixels } from "../src/lib/model.ts";
-import { arrowGesture, arrowParts, arrowSteps } from "../src/lib/strokes.ts";
+import { residentImages, INK_PRESETS, ERASER_PRESETS, clampInk, clampBrush, inkPixels } from "../src/lib/model.ts";
+import { arrowGesture, arrowParts, arrowSteps, strokeLayers, stripPlan, StrokeVertices } from "../src/lib/strokes.ts";
 import { decodeCapture } from "../src/lib/capture.ts";
 
 const a = [50, 150], tip = [350, 150], box = { x: 0, y: 0, right: 400, bottom: 300 };
@@ -114,4 +114,51 @@ test("tool drag preview follows the held lens through all tools at every editor 
     assert.equal(draggedIndex(2, -1000, step, 5), 0);
     assert.equal(draggedIndex(2, 1000, step, 5), 4);
   }
+});
+
+test("strip planning keeps spanning strokes, control hulls, arrow wings and chronological erasing", () => {
+  const pen = { tool: "pen", diameter: 6, points: [[0, 500], [55, 4800]] };
+  const far = { ...pen, points: [[30, 9000]], color: "blue" };
+  const eraser = { ...pen, points: [[60, 2050]], tool: "eraser" };
+  const curved = { ...pen, tool: "arrow", points: [[0, 1950], [44, 2300], [200, 1950]] };
+  const wing = { ...pen, tool: "arrow", diameter: 8, points: [[10, 2035], [110, 2035]] };
+  const cover = { tool: "rectangle", effect: "solid", granularity: "fine", diameter: 0,
+    rect: { x: 4, y: 2012.25, w: 300, h: 42 }, points: [] };
+  const page = [eraser, cover, pen, far, pen, eraser, curved, wing];
+  const first = stripPlan(page, 10000)(2048, 200);
+  assert.deepEqual(first.masks, [[cover], [eraser]]);
+  assert.deepEqual(first.ink, [[pen], [pen], [eraser], [curved, wing]]);
+  assert.deepEqual(stripPlan(page, 10000)(6000, 100), { masks: [], ink: [] });
+  assert.deepEqual(stripPlan(page, 10000)(0, 10000), strokeLayers(page));
+  assert.equal(first.ink[0][0].points, pen.points, "strip lookup must not copy point arrays");
+  assert.deepEqual(cover.rect, { x: 4, y: 2012.25, w: 300, h: 42 });
+});
+
+test("active points extend between frames and fractions survive high offsets and independent scaling", () => {
+  const vertices = new StrokeVertices();
+  const points = [[3.125, 99998.375]];
+  const brush = { tool: "mosaic", points, diameter: 5 };
+  assert.equal(vertices.pack([brush], 0.5, 0.75, 99998), 8);
+  const buffer = vertices.data;
+  points.push([7, 99999.25], [11, 99999.5]);
+  assert.equal(vertices.pack([brush], 0.5, 0.75, 99998), 16);
+  assert.equal(buffer, vertices.data);
+  assert.deepEqual([...buffer.slice(0, 4)], [1.5625, 0.28125, 3.5, 0.9375]);
+  assert.equal(buffer[11], 1.125);
+  const tooShort = { ...brush, tool: "arrow", points: [points[0]] };
+  assert.equal(vertices.pack([tooShort], 1, 1, 0), 0, "do not submit vertices from a previous stroke");
+});
+
+test("resident source textures leave room for the current page even on very long captures", () => {
+  const pages = [0, 1, 2, 3].map(i => ({ id: String(i), texWidth: 1920, texHeight: 1080, tex: true }));
+  assert.deepEqual([...residentImages(pages, -1)], []);
+  assert.deepEqual([...residentImages(pages, 1)], ["1", "2", "0"]);
+  pages[0].tex = false;
+  assert.deepEqual([...residentImages(pages, 1)], ["1", "2"]);
+  for (const p of pages) p.texHeight = 11520;
+  assert.deepEqual([...residentImages(pages, 2)], ["2"]);
+  pages[2].texWidth = 3840;
+  assert.deepEqual([...residentImages(pages, 2)], ["2"]);
+  pages[2].texHeight = 256;
+  assert.deepEqual([...residentImages(pages, 2)], ["2", "3"]);
 });

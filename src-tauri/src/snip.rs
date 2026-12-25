@@ -248,7 +248,7 @@ pub fn start(mods: u32, vk: u32, handler: impl Fn(Action, Shot, HWND) + Send + '
         KEYS[0].store(crate::elevate::pack(mods, vk), Ordering::Relaxed);
         let ok = register(1).unwrap_or(false);
         let _ = tx.send(ok);
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == WM_HELPER_HOTKEY {
                 msg.message = WM_HOTKEY; // pressed while the helper holds the keys
             }
@@ -307,7 +307,7 @@ pub fn set_hotkey(mods: u32, vk: u32) -> bool {
 /// Test builds only: the next overlay selects a rectangle in the middle by itself, saves a strip
 /// around its toolbar to `TEST_OUT` (nothing else of the screen), and closes again.
 static TEST_AUTO: AtomicBool = AtomicBool::new(false);
-pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/snip-toolbar.png";
+pub const TEST_OUT: &str = "snip-toolbar.png";
 const TEST_TIMER: usize = 7;
 
 pub fn test_auto() {
@@ -317,7 +317,7 @@ pub fn test_auto() {
 /// Test builds: like `test_auto`, but shows a finished 原位翻译 status (no text is read or sent)
 /// and saves its language picker at rest, then while its bead is dragged (the lens).
 static TEST_PICKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-pub const TEST_PICKER_OUT: [&str; 2] = ["E:/Projects/CatHide-Windows/.tools/shots/r2/snip-picker-rest.png", "E:/Projects/CatHide-Windows/.tools/shots/r2/snip-picker-drag.png"];
+pub const TEST_PICKER_OUT: [&str; 2] = ["snip-picker-rest.png", "snip-picker-drag.png"];
 
 pub fn test_picker() {
     TEST_PICKER.store(1, Ordering::Relaxed);
@@ -400,9 +400,18 @@ fn paths_touch(a: &[P], b: &[P], reach: f32) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// Pump an independent native tool window until WM_QUIT or an error.
+pub(crate) unsafe fn window_loop() {
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
 // Surfaces
 
-struct Surface {
+pub(crate) struct Surface {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -412,7 +421,7 @@ struct Surface {
 }
 
 impl Surface {
-    unsafe fn new(w: i32, h: i32) -> Option<Surface> {
+    pub(crate) unsafe fn new(w: i32, h: i32) -> Option<Surface> {
         if w <= 0 || h <= 0 { return None; }
         w.checked_mul(h)?.checked_mul(4)?;
         let bmi = BITMAPINFO {
@@ -443,7 +452,7 @@ impl Surface {
         Some(Surface { dc, bmp, old, bits: bits as *mut u8, w, h })
     }
 
-    unsafe fn capture(area: RECT) -> Option<Surface> {
+    pub(crate) unsafe fn capture(area: RECT) -> Option<Surface> {
         let src = Self::new(area.right - area.left, area.bottom - area.top)?;
         let screen = GetDC(None);
         if screen.is_invalid() { return None; }
@@ -452,6 +461,26 @@ impl Surface {
         copied.ok()?;
         GdiFlush().ok().ok()?;
         Some(src)
+    }
+
+    /// Composite a premultiplied BGRA surface without copying it out of the DIB.
+    pub(crate) unsafe fn present(&self, hwnd: HWND, pos: POINT, alpha: u8) {
+        let size = SIZE { cx: self.w, cy: self.h };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let _ = UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&size), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+
+    pub(crate) unsafe fn draw(&mut self, draw: impl FnOnce(*mut gp::GpGraphics)) {
+        let mut image = std::ptr::null_mut();
+        if gp::GdipCreateBitmapFromScan0(self.w, self.h, self.w * 4, 0x000E_200B, Some(self.bits), &mut image) != gp::Ok { return; }
+        let mut g = std::ptr::null_mut();
+        if gp::GdipGetImageGraphicsContext(image as *mut gp::GpImage, &mut g) == gp::Ok {
+            gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAliasGridFit);
+            gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+            draw(g);
+            gp::GdipDeleteGraphics(g);
+        }
+        gp::GdipDisposeImage(image as *mut gp::GpImage);
     }
 
     /// Only re-tint what was painted last frame, excluding the area about to be
@@ -484,16 +513,16 @@ impl Surface {
         }
     }
 
-    unsafe fn pixels(&self) -> &[u8] {
+    pub(crate) unsafe fn pixels(&self) -> &[u8] {
         std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize)
     }
 
-    unsafe fn pixels_mut(&mut self) -> &mut [u8] {
+    pub(crate) unsafe fn pixels_mut(&mut self) -> &mut [u8] {
         std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize)
     }
 }
 
-/// Shared by scrolling captures and the native glass backgrounds.
+/// Scrolling captures retain whole frames after the DIB is released.
 pub(crate) unsafe fn grab(area: RECT) -> Vec<u32> {
     let Some(src) = Surface::capture(area) else { return Vec::new() };
     src.pixels().as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
@@ -1394,7 +1423,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
             with(|o| o.bars.prepare(hwnd));
         }
         let mut msg = MSG::default();
-        while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !with(|o| o.done).unwrap_or(true) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == WM_HELPER_HOTKEY {
                 msg.message = WM_HOTKEY;
             }
@@ -2154,7 +2183,7 @@ impl Overlay {
         if x1 <= x0 || y1 <= y0 { return; }
         let rgba = rgba_region(self.back.pixels(), self.w, RECT { left: x0, top: y0, right: x1, bottom: y1 });
         if let Ok(png) = crate::encode_png((x1 - x0) as u32, (y1 - y0) as u32, &rgba) {
-            let _ = std::fs::write(out, png);
+            crate::test_png(out, png);
         }
     }
 
@@ -2167,7 +2196,7 @@ impl Overlay {
         if x1 <= x0 || y1 <= y0 { return; }
         let rgba = rgba_region(self.back.pixels(), self.w, RECT { left: x0, top: y0, right: x1, bottom: y1 });
         if let Ok(png) = crate::encode_png((x1 - x0) as u32, (y1 - y0) as u32, &rgba) {
-            let _ = std::fs::write(TEST_OUT, png);
+            crate::test_png(TEST_OUT, png);
         }
     }
 

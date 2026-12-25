@@ -24,8 +24,10 @@ import {
   outputSize,
   canUseSourcePixels,
   encodeSourceCrop,
+  encodePlainPage,
   renderAndEncode,
   renderOutput,
+  readOutput,
   uniquePath,
   writeFile,
   writePdf,
@@ -39,12 +41,13 @@ import { TranslatePanel, type TranslateView } from "./components/TranslatePanel"
 import { shouldWelcome, WelcomeDialog } from "./components/WelcomeDialog";
 import { translatePage } from "./lib/translatePage";
 import { codeOfTarget, translateOverlay, translatePixels, type TargetLang } from "./lib/translate";
-import { decodePatches, fitAll, fontFor, releasePatches, setLive, translatedText, TranslationJobs, type Block, type InPlace } from "./lib/inplace";
+import { decodePatches, fitAll, fontFor, releasePatches, requireTranslation, setLive, translatedText, TranslationJobs, type Block, type InPlace } from "./lib/inplace";
 import { InPlaceBar, TranslationLayer } from "./components/TranslationLayer";
+import { clearMarks, commitCrop, commitMarks, hasStep, step } from "./lib/history";
 import { aspectRatio, cropPage, pixelCrop, FULL_CROP, fittedCrop, rotateCropCW, rotatedSize, sameCrop, type AspectPreset } from "./lib/crop";
 import { extractExif } from "./lib/exif";
 import { canDetect, findSensitive } from "./lib/detection";
-import { suggestionStroke } from "./lib/sensitive";
+import { scanRemaining, suggestionStroke } from "./lib/sensitive";
 import { ACTIONS, matches, editorShortcuts, type Action } from "./lib/shortcuts";
 import { useAppPrefs } from "./lib/appPrefs";
 import { TitleBar, type TitleInfo } from "./components/TitleBar";
@@ -54,7 +57,7 @@ import { EngineContext } from "./engine/EngineContext";
 import { hasEdits, loadClipboard, stampedName, loadFiles, loadPaths, loadPdf, OPEN_EXTENSIONS, itemTexture, pageThumb, releaseItem, type ImageItem, type LoadResult } from "./lib/images";
 import { closePdf, PdfPasswordError } from "./lib/pdf";
 import { PasswordDialog } from "./components/PasswordDialog";
-import { INK_COLORS, THEME_TITLE, type Effect, type Granularity, type InkColor, type ThemeMode, type Tool } from "./lib/model";
+import { INK_COLORS, THEME_TITLE, residentImages, type Effect, type Granularity, type InkColor, type ThemeMode, type Tool } from "./lib/model";
 import { useInk } from "./lib/useInk";
 import { inTauri, isMac, translucentWindow } from "./lib/platform";
 
@@ -259,10 +262,11 @@ export default function App() {
   /** Long work in progress (export, recognising pages): its label, shown at the top. */
   const [busy, setBusy] = useState<string | null>(null);
   const cancelBusy = useRef(false);
-  const say = useCallback((msg: string) => {
+  const recognizing = useRef(false);
+  const say = useCallback((msg: string, duration = 2200) => {
     setToast(msg);
     clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
+    toastTimer.current = window.setTimeout(() => setToast(null), duration);
   }, []);
 
   // ---- engine ----
@@ -342,7 +346,7 @@ export default function App() {
   // ---- loading ----
   const applyLoaded = useCallback(
     (r: LoadResult, append: boolean) => {
-      if (r.failed.length) say(`有 ${r.failed.length} 个文件无法打开：${r.failed.slice(0, 2).join("、")}`);
+      if (r.failed.length) say(`有 ${r.failed.length} 个文件无法打开：${r.failed.slice(0, 2).join("、")}`, 5000);
       if (r.locked?.length) setLocked({ paths: r.locked, append: append || r.items.length > 0 });
       if (!r.items.length) return;
       setImages((prev) => {
@@ -351,6 +355,7 @@ export default function App() {
         setCurrent(base.length);
         return [...base, ...r.items];
       });
+      if (r.failed.length) return;
       const docs = new Set(r.items.map((p) => p.doc?.id).filter(Boolean)).size;
       const pics = r.items.filter((p) => !p.doc).length;
       if (docs) say(`已导入 ${[pics && `${pics} 张图片`, `${docs} 个 PDF（${r.items.length - pics} 页）`].filter(Boolean).join("、")}`);
@@ -509,7 +514,7 @@ export default function App() {
   const select = useCallback((i: number) => setCurrent((c) => (i >= 0 && i < images.length ? i : c)), [images.length]);
   const goToPage = useCallback((i: number) => entry && select(entry.start + Math.max(0, Math.min(i, entry.end - entry.start - 1))), [entry, select]);
 
-  // ---- GPU memory: only the image / page on screen, the next one and one more stay loaded ----
+  // ---- GPU memory ----
   // While the window is hidden (closed to the tray) or minimised, nothing stays on the GPU: the
   // images keep their encoded source and edits, and the one on screen reloads on return.
   const [asleep, setAsleep] = useState(false);
@@ -539,40 +544,43 @@ export default function App() {
       offs.forEach((u) => u());
     };
   }, []);
+  const rendering = useRef(new Map<string, AbortController>());
   useEffect(() => {
-    if (!asleep || !engine) return;
-    compositor.current?.setSource(null, 1, 1, 1, 1);
-    engine.setImage(null);
-    const loaded = imagesRef.current.filter((p) => p.tex);
-    loaded.forEach((p) => engine.renderer.deleteTexture(p.tex!));
-    if (loaded.length) setImages((prev) => prev.map((p) => (p.tex ? { ...p, tex: null } : p)));
-  }, [asleep, engine]);
-  const rendering = useRef(new Set<string>());
-  useEffect(() => {
-    if (!engine || !item || asleep) return;
-    for (const p of [images[curIndex], images[curIndex + 1]]) {
-      if (!p || p.tex || rendering.current.has(p.id)) continue;
-      rendering.current.add(p.id);
-      itemTexture(engine.renderer, p)
-        .then((tex) => {
-          if (!imagesRef.current.some((q) => q.id === p.id && !q.tex)) return engine.renderer.deleteTexture(tex);
-          setImages((prev) => prev.map((q) => (q.id === p.id ? { ...q, tex } : q)));
-        })
-        .catch((err) => say(String(err)))
-        .finally(() => rendering.current.delete(p.id));
-    }
-  }, [engine, images, curIndex, item, say, asleep]);
+    const jobs = rendering.current;
+    return () => {
+      jobs.forEach((job) => job.abort());
+      jobs.clear();
+    };
+  }, [engine]);
   useEffect(() => {
     if (!engine) return;
-    // Besides the one on screen and the next (preloaded), keep the closest other one, which is
-    // usually the previous: going back stays instant.
-    const kept = images.map((p, i) => ({ p, i })).filter(({ p, i }) => p.tex && i !== curIndex && i !== curIndex + 1);
-    if (kept.length <= 1) return;
-    const drop = kept.sort((a, b) => Math.abs(b.i - curIndex) - Math.abs(a.i - curIndex)).slice(0, kept.length - 1);
-    drop.forEach(({ p }) => engine.renderer.deleteTexture(p.tex!));
-    const ids = new Set(drop.map(({ p }) => p.id));
-    setImages((prev) => prev.map((p) => (ids.has(p.id) ? { ...p, tex: null } : p)));
-  }, [engine, images, curIndex]);
+    const keep = residentImages(images, asleep ? -1 : curIndex);
+    const jobs = rendering.current;
+    for (const [id, job] of jobs) {
+      if (keep.has(id)) continue;
+      job.abort();
+      jobs.delete(id);
+    }
+    let evicted = false;
+    for (const p of images) {
+      if (!p.tex || keep.has(p.id)) continue;
+      engine.renderer.deleteTexture(p.tex);
+      evicted = true;
+    }
+    if (evicted) setImages((prev) => prev.map((p) => p.tex && !keep.has(p.id) ? { ...p, tex: null } : p));
+    for (const p of [images[curIndex], images[curIndex + 1]]) {
+      if (!p || p.tex || !keep.has(p.id) || jobs.has(p.id)) continue;
+      const job = new AbortController();
+      jobs.set(p.id, job);
+      itemTexture(engine.renderer, p, job.signal)
+        .then((tex) => {
+          if (job.signal.aborted || !imagesRef.current.some((q) => q.id === p.id && !q.tex)) return engine.renderer.deleteTexture(tex);
+          setImages((prev) => prev.map((q) => (q.id === p.id ? { ...q, tex } : q)));
+        })
+        .catch((err) => { if (!job.signal.aborted) say(String(err)); })
+        .finally(() => { if (jobs.get(p.id) === job) jobs.delete(p.id); });
+    }
+  }, [engine, images, curIndex, say, asleep]);
   // A PDF with no pages left in the list: close it.
   const openDocs = useRef(new Map<string, number>());
   useEffect(() => {
@@ -599,7 +607,8 @@ export default function App() {
     },
     [engine],
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (recognizing.current) cancelBusy.current = true;
     setCropping(null);
     setSuggest(null);
   }, [item?.id]);
@@ -609,42 +618,21 @@ export default function App() {
   const editCurrent = useCallback(
     (f: (p: ImageItem) => Partial<ImageItem> | null) =>
       setImages((prev) =>
-        prev.map((p, i) => {
-          if (i !== Math.min(current, prev.length - 1)) return p;
+        prev.map((p) => {
+          if (p.id !== item?.id) return p;
           const patch = f(p);
           return patch ? { ...p, ...patch } : p;
         }),
       ),
-    [current],
+    [item?.id],
   );
-  const commitStrokes = useCallback((strokes: Stroke[]) => editCurrent(() => ({ strokes, redo: [], exported: false })), [editCurrent]);
-  /** How many strokes at the end of `list` form one step (a 自动识别 batch shares a group). */
-  const stepSize = (list: Stroke[]) => {
-    const g = list[list.length - 1]?.group;
-    let n = list.length ? 1 : 0;
-    while (g != null && n < list.length && list[list.length - 1 - n].group === g) n++;
-    return n;
-  };
-  const undo = useCallback(
-    () =>
-      editCurrent((p) => {
-        const n = stepSize(p.strokes);
-        return n ? { strokes: p.strokes.slice(0, -n), redo: [...p.redo, ...p.strokes.slice(-n).reverse()], exported: false } : null;
-      }),
-    [editCurrent],
-  );
-  const redo = useCallback(
-    () =>
-      editCurrent((p) => {
-        const n = stepSize(p.redo);
-        return n ? { strokes: [...p.strokes, ...p.redo.slice(-n).reverse()], redo: p.redo.slice(0, -n), exported: false } : null;
-      }),
-    [editCurrent],
-  );
+  const commitStrokes = useCallback((strokes: Stroke[]) => editCurrent(() => commitMarks(strokes)), [editCurrent]);
+  const undo = useCallback(() => editCurrent((p) => step(p, false)), [editCurrent]);
+  const redo = useCallback(() => editCurrent((p) => step(p, true)), [editCurrent]);
   const clearAll = useCallback(() => {
     if (!item?.strokes.length) return;
-    editCurrent(() => ({ strokes: [], redo: [], exported: false }));
-    say("已清空所有打码");
+    editCurrent(clearMarks);
+    say("已清空打码和标注，可撤销");
   }, [item, editCurrent, say]);
 
   // ---- 自动识别: find sensitive text and codes, let the user pick, then mask them in one step ----
@@ -653,15 +641,20 @@ export default function App() {
     if (!item?.tex || !c || busy) return;
     setComparing(false);
     setCropping(null);
+    cancelBusy.current = false;
+    recognizing.current = true;
     setBusy("正在本机识别敏感信息…");
     try {
       const { list, warning } = await findSensitive(c, item as ImageItem & { tex: WebGLTexture });
+      if (cancelBusy.current) return;
       if (list.length) setSuggest({ itemId: item.id, list, off: new Set() });
       if (warning) say(warning);
       else if (!list.length) say("没有找到手机号、地址、证件号等敏感信息");
     } catch (err) {
-      say(`识别失败：${err instanceof Error ? err.message : String(err)}`);
+      if (!cancelBusy.current) say(`识别失败：${err instanceof Error ? err.message : String(err)}`, 5000);
     } finally {
+      if (cancelBusy.current) say("已停止识别");
+      recognizing.current = false;
       setBusy(null);
     }
   }, [item, busy, say]);
@@ -675,36 +668,21 @@ export default function App() {
     translateJob.current++;
     setTranslateView(null);
   }, []);
-  /** 翻译, or with `ocr` just 识别文字 (on this computer only). */
-  const translateImage = useCallback(
-    async (ocr = false) => {
-      const c = compositor.current;
-      if (!item?.tex || !c) return;
-      const job = ++translateJob.current;
-      setTranslateView({ kind: "busy", title: ocr ? "正在识别文字…" : "正在识别并翻译…", ocr });
-      // The translation streams in: show it as it comes.
-      const { listen } = await import("@tauri-apps/api/event");
-      const off = await listen<{ original: string; text: string }>("translate-partial", (e) => {
-        if (job === translateJob.current) setTranslateView((v) => (v && v.kind !== "done" && v.kind !== "error" ? { kind: "partial", original: e.payload.original, text: e.payload.text } : v));
-      });
-      try {
-        const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
-        const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
-        const result = await translatePixels(new Uint8Array(data.data.buffer), canvas.width, canvas.height, ocr);
-        if (job === translateJob.current) setTranslateView({ kind: "done", result, ocr });
-      } catch (err) {
-        if (job === translateJob.current) setTranslateView({ kind: "error", message: err instanceof Error ? err.message : String(err), ocr });
-      } finally {
-        off();
-      }
-    },
-    [item],
-  );
-  /** Title-bar button / shortcut: opens the panel, or closes it when it already shows that. */
-  const togglePanel = useCallback(
-    (ocr: boolean) => (translateView && !!translateView.ocr === ocr ? closeTranslate() : void translateImage(ocr)),
-    [translateView, translateImage, closeTranslate],
-  );
+  // Only OCR uses the text panel. Translation streams to the image itself.
+  const toggleOCR = useCallback(async () => {
+    if (translateView?.ocr) return closeTranslate();
+    const c = compositor.current;
+    if (!item?.tex || !c) return;
+    const job = ++translateJob.current;
+    setTranslateView({ kind: "busy", title: "正在识别文字…", ocr: true });
+    try {
+      const { pixels, width, height } = readOutput(c, item as ImageItem & { tex: WebGLTexture });
+      const result = await translatePixels(pixels, width, height, true);
+      if (job === translateJob.current) setTranslateView({ kind: "done", result, ocr: true });
+    } catch (err) {
+      if (job === translateJob.current) setTranslateView({ kind: "error", message: err instanceof Error ? err.message : String(err), ocr: true });
+    }
+  }, [item, translateView, closeTranslate]);
 
   // 原位翻译 (翻译 in the main window): each paragraph's translation painted over it, per image,
   // kept until closed and included in what is exported or copied.
@@ -755,18 +733,15 @@ export default function App() {
           if (payload.job === job) update(payload.blocks, payload.translated);
         });
         if (!active()) throw new Error("翻译已取消");
-        const canvas = renderOutput(c, item as ImageItem & { tex: WebGLTexture }, false, false);
-        const { width, height } = canvas;
-        const data = canvas.getContext("2d")!.getImageData(0, 0, width, height);
-        canvas.width = 0;
-        return translateOverlay(new Uint8Array(data.data.buffer), width, height, job, target);
+        const { pixels, width, height } = readOutput(c, item as ImageItem & { tex: WebGLTexture });
+        return translateOverlay(pixels, width, height, job, target);
       };
       const r = original || (engine && item.source && !item.doc && size.height > 4096 &&
           size.height >= size.width * 2 && item.width === item.texWidth && item.height === item.texHeight)
         ? await translatePage(engine!.renderer, c, item, outW, size.height, job, target, active, update)
         : await readPreview();
       if (!active()) return;
-      await decodePatches(r.blocks);
+      await decodePatches(r.blocks, active);
       if (!active()) return releasePatches(r.blocks);
       const font = fontFor(r.target);
       put((v) => ({ ...v, ...r, status: "done", font, fits: fitAll(r.blocks, r.translated, v, outW, font), lang: codeOfTarget(r.target) }));
@@ -777,13 +752,16 @@ export default function App() {
     }
   }, [item, closeTranslate, jobs, engine]);
   const itemInPlace = item ? inPlace[item.id] : undefined;
+  const canShare = !!item && !busy && !suggest && !cropping && (!itemInPlace || itemInPlace.status === "done");
+  const batch = useMemo(() => entries.map((e) => images.slice(e.start, e.end))
+    .filter((ps) => ps.some((p) => hasEdits(p) || inPlace[p.id]?.status === "done")), [entries, images, inPlace]);
   const toggleInPlace = useCallback(() => {
     if (!item) return;
     if (inPlace[item.id]) closeInPlace(item.id);
     else void translateInPlace(undefined);
   }, [item, inPlace, closeInPlace, translateInPlace]);
-  // Another image or page: the panel was about the previous one.
-  useEffect(() => closeTranslate(), [item?.id, closeTranslate]);
+  // Never show a pending or completed OCR result for pixels hidden by a later edit.
+  useLayoutEffect(closeTranslate, [item?.id, item?.rotation, item?.crop, item?.strokes, closeTranslate]);
   const togglePalette = useCallback(() => {
     if (!item?.tex || cropping || suggest || busy) return;
     closeTranslate();
@@ -816,12 +794,12 @@ export default function App() {
   const [wholeDoc, setWholeDoc] = useState(true);
   const applySuggest = useCallback(async () => {
     const c = compositor.current;
-    if (!suggest || !item || !c || suggest.itemId !== item.id) return;
+    if (!suggest || !item || !c || busy || suggest.itemId !== item.id) return;
     const group = Date.now();
     const add = suggest.list.filter((s) => !suggest.off.has(s.id)).map((s) => suggestionStroke(s, item, effect, granularity, group));
     setSuggest(null);
-    const others = item.doc && wholeDoc && entry ? images.slice(entry.start, entry.end).filter((p) => p.id !== item.id) : [];
-    if (!others.length) {
+    const pages = item.doc && wholeDoc && entry ? images.slice(entry.start, entry.end) : [];
+    if (pages.length < 2) {
       if (!add.length) return;
       commitStrokes([...item.strokes, ...add]);
       say(`已打码 ${add.length} 处，撤销一次即可全部还原`);
@@ -831,35 +809,33 @@ export default function App() {
     const added = new Map<string, ReturnType<typeof suggestionStroke>[]>();
     if (add.length) added.set(item.id, add);
     cancelBusy.current = false;
-    let done = 0;
-    try {
-      for (const p of others) {
-        if (cancelBusy.current) break;
-        setBusy(`正在识别其余页面 ${++done}/${others.length}…（Esc 停止）`);
-        const { list: found } = await withTex(p, (q) => findSensitive(c, q));
-        const strokes = found.filter((s) => !skipped.has(s.kind)).map((s) => suggestionStroke(s, p, effect, granularity, group));
+    recognizing.current = true;
+    const message = await scanRemaining(pages, item.id, () => cancelBusy.current,
+      (p, number) => {
+        setBusy(`正在识别第 ${number}/${pages.length} 页（Esc 停止）`);
+        return withTex(p, (q) => findSensitive(c, q));
+      },
+      (p, list) => {
+        const strokes = list.filter((s) => !skipped.has(s.kind)).map((s) => suggestionStroke(s, p, effect, granularity, group));
         if (strokes.length) added.set(p.id, strokes);
-      }
-    } catch (err) {
-      say(`识别失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setBusy(null);
-    }
-    setImages((prev) => prev.map((p) => (added.has(p.id) ? { ...p, strokes: [...p.strokes, ...added.get(p.id)!], redo: [], exported: false } : p)));
+      });
+    recognizing.current = false;
+    setBusy(null);
+    setImages((prev) => prev.map((p) => (added.has(p.id) ? { ...p, ...commitMarks([...p.strokes, ...added.get(p.id)!]) } : p)));
+    if (message) return say(message, 5000);
     const total = [...added.values()].reduce((n, l) => n + l.length, 0);
-    const stopped = cancelBusy.current ? `已停止（识别了 ${done}/${others.length} 页），` : "";
-    say(total ? `${stopped}在 ${added.size} 页中打码 ${total} 处，可以逐页检查` : `${stopped}其余页面没有找到敏感信息`);
-  }, [suggest, item, effect, granularity, commitStrokes, say, wholeDoc, entry, images, withTex]);
+    say(total ? `已在 ${added.size} 页打码 ${total} 处，请核对` : "其余页面未发现敏感信息");
+  }, [suggest, item, effect, granularity, commitStrokes, say, wholeDoc, entry, images, withTex, busy]);
 
   // ---- crop & rotate (beginCrop / applyCrop / cancelCrop / rotateClockwiseInCrop) ----
   const beginCrop = useCallback(() => {
-    if (!item?.tex) return;
+    if (!item?.tex || busy || suggest) return;
     setComparing(false);
     setSuggest(null);
     beforeCrop.current = engine ? { ...engine.view } : null;
     restoreCropView.current = false;
     setCropping({ rot: item.rotation, draft: item.crop, preset: "free" });
-  }, [item, engine]);
+  }, [item, engine, busy, suggest]);
   const cancelCrop = useCallback(() => {
     restoreCropView.current = true;
     setCropping(null);
@@ -867,7 +843,7 @@ export default function App() {
   const applyCrop = useCallback(() => {
     if (!cropping || !item) return;
     const changed = cropping.rot !== item.rotation || !sameCrop(cropping.draft, item.crop);
-    if (changed) editCurrent(() => ({ rotation: cropping.rot, crop: cropping.draft, exported: false }));
+    if (changed) editCurrent((p) => commitCrop(p, cropping.draft, cropping.rot));
     setCropping(null);
     say("已应用裁剪");
   }, [cropping, item, editCurrent, say]);
@@ -902,27 +878,31 @@ export default function App() {
   /** 贴到屏幕: the picture as it will be exported, pinned on top of everything. */
   const pinCurrent = useCallback(async () => {
     const c = compositor.current;
-    if (!item || !c) return;
+    if (!item || !c || !canShare) return;
     try {
       await withTex(item, async (q) => {
-        const canvas = renderOutput(c, q);
-        const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+        const { pixels, width, height } = readOutput(c, q, true);
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("pin_image", new Uint8Array(data.data.buffer), { headers: { "x-width": String(canvas.width), "x-height": String(canvas.height) } });
+        await invoke("pin_image", pixels, { headers: { "x-width": String(width), "x-height": String(height) } });
       });
     } catch (err) {
       say(`贴图失败：${String(err)}`);
     }
-  }, [item, say, withTex]);
+  }, [item, canShare, say, withTex]);
 
   const encodeImage = useCallback(async (c: MaskCompositor, p: ImageItem, format: "png" | "jpeg", keepExif = false) => {
-    const original = originalCapture(p, format, !!inPlace[p.id]);
+    const expected = inPlace[p.id];
+    requireTranslation(p.id, expected);
+    const original = originalCapture(p, format, !!expected);
     if (original) return new Uint8Array(await original.arrayBuffer());
     const exif = keepExif ? await sourceExif(p) : null;
     if (engine && p.source && canUseSourcePixels(p, engine.renderer.maxTextureSize)) {
       return encodeSourceCrop(engine.renderer, c, p, p.source, format, exif, inPlace[p.id]);
     }
-    return withTex(p, (q) => renderAndEncode(c, q, format, exif));
+    return withTex(p, (q) => {
+      requireTranslation(p.id, expected);
+      return renderAndEncode(c, q, format, exif);
+    });
   }, [engine, inPlace, sourceExif, withTex]);
 
   const copyResult = useCallback(async () => {
@@ -941,23 +921,39 @@ export default function App() {
   /** Encode a PDF's pages (in list order) into one image-only PDF at `path`. */
   const exportDoc = useCallback(
     async (c: MaskCompositor, pages: ImageItem[], path: string, label: string) => {
-      const out: { jpeg: Uint8Array; w: number; h: number; ptPerPx: number }[] = [];
-      for (const [k, p] of pages.entries()) {
-        setBusy(`${label} ${k + 1}/${pages.length} 页…`);
-        const jpeg = await withTex(p, (q) => renderAndEncode(c, q, "jpeg"));
+      const out = [];
+      const encode = async (p: ImageItem) => {
+        requireTranslation(p.id, inPlace[p.id]);
+        const jpeg = !hasEdits(p) && !inPlace[p.id] && !p.tex
+          ? await encodePlainPage(p)
+          : await encodeImage(c, p, "jpeg");
         const [w, h] = outputSize(p);
-        out.push({ jpeg, w, h, ptPerPx: p.doc!.ptPerPx });
+        return { jpeg, w, h, ptPerPx: p.doc!.ptPerPx };
+      };
+      // Overlap decoding and encoding while bounding the live set of full-size pages.
+      for (let i = 0; i < pages.length;) {
+        const pair = pages[i + 1] && pages[i].width * pages[i].height + pages[i + 1].width * pages[i + 1].height <= 10_000_000;
+        const group = pages.slice(i, i + (pair ? 2 : 1));
+        setBusy(`${label} ${i + 1}/${pages.length} 页…（Esc 取消）`);
+        const results = await Promise.allSettled(group.map(encode));
+        if (cancelBusy.current) throw new DOMException("已取消", "AbortError");
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          out.push(result.value);
+        }
+        i += group.length;
       }
+      for (const p of pages) requireTranslation(p.id, inPlace[p.id]);
       setBusy(`${label}写入文件…`);
       await writePdf(path, out);
     },
-    [withTex],
+    [encodeImage, inPlace],
   );
 
   /** Ctrl+S: an image, or a PDF page — saved as the whole PDF, or just this page as a picture. */
   const exportCurrent = useCallback(async () => {
     const c = compositor.current;
-    if (!item || !c || busy) return;
+    if (!item || !c || !canShare) return;
     const pages = item.doc && entry ? images.slice(entry.start, entry.end) : [item];
     const fmt = lastFormat(item);
     let format = fmt;
@@ -980,6 +976,7 @@ export default function App() {
         rememberFormat(format);
       }
     } else if (item.doc) return say("PDF 需要在 Windows 版中导出");
+    cancelBusy.current = false;
     setBusy("正在导出…");
     try {
       if (asPdf) await exportDoc(c, pages, path!, "正在导出");
@@ -989,7 +986,7 @@ export default function App() {
         else download(bytes, `${exportBaseName(item)}.${extOf(format)}`, format);
       }
     } catch (err) {
-      say(`导出失败：${String(err)}`);
+      say(cancelBusy.current ? "已取消导出" : `导出失败：${String(err)}`);
       return;
     } finally {
       setBusy(null);
@@ -1007,7 +1004,7 @@ export default function App() {
         say(`已导出，已切换至下一个 (${entries.indexOf(next) + 1}/${n})`);
       } else say("已导出（本批已全部完成）");
     } else say(asPdf ? `已导出 PDF（${pages.length} 页）` : "已导出图片");
-  }, [item, busy, images, entries, entry, entryIndex, curIndex, say, encodeImage, exportDoc]);
+  }, [item, canShare, images, entries, entry, entryIndex, curIndex, say, encodeImage, exportDoc]);
 
   /** Everything edited: images as image files, each edited PDF as one PDF (all its pages). */
   // ---- 智能压缩 ----
@@ -1055,8 +1052,8 @@ export default function App() {
 
   const exportBatch = useCallback(async () => {
     const c = compositor.current;
-    if (!c || busy) return;
-    const todo = entries.map((e) => images.slice(e.start, e.end)).filter((ps) => ps.some(hasEdits));
+    if (!c || !canShare) return;
+    const todo = batch;
     if (!todo.length) {
       say("当前没有已打码或编辑过的图片");
       return;
@@ -1073,8 +1070,10 @@ export default function App() {
       rememberDir(dir);
     } else if (docs) return say("PDF 需要在 Windows 版中导出");
     const done = new Set<string>();
+    cancelBusy.current = false;
     try {
       for (const [k, ps] of todo.entries()) {
+        if (cancelBusy.current) break;
         const p = ps[0];
         setBusy(`正在导出 ${k + 1}/${todo.length}…`);
         if (p.doc) await exportDoc(c, ps, await uniquePath(dir!, exportBaseName(p), "pdf"), `正在导出 ${k + 1}/${todo.length}：`);
@@ -1087,13 +1086,14 @@ export default function App() {
         ps.forEach((q) => done.add(q.id));
       }
     } catch (err) {
-      say(`导出中断：${String(err)}`);
+      if (!cancelBusy.current) say(`导出中断：${String(err)}`);
     } finally {
       setBusy(null);
       setImages((prev) => prev.map((p) => (done.has(p.id) ? { ...p, exported: true } : p)));
     }
     if (todo.every((ps) => done.has(ps[0].id))) say(`已批量导出 ${what}`);
-  }, [images, entries, item, busy, say, encodeImage, exportDoc]);
+    else if (cancelBusy.current) say("已停止导出");
+  }, [batch, item, canShare, say, encodeImage, exportDoc]);
 
   // ---- drag & drop ----
   useEffect(() => {
@@ -1227,7 +1227,7 @@ export default function App() {
           toolRectangle: () => setTool("rectangle"),
           toolEraser: () => setTool("eraser"),
           autoDetect: () => void autoDetect(),
-          ...(inTauri && { ocrText: () => togglePanel(true), translate: toggleInPlace, palette: () => { if (!e.repeat) togglePalette(); } }),
+          ...(inTauri && { ocrText: toggleOCR, translate: toggleInPlace, palette: () => { if (!e.repeat) togglePalette(); } }),
           exportCurrent: () => void exportCurrent(),
           undo,
           redo,
@@ -1280,7 +1280,7 @@ export default function App() {
       window.removeEventListener("blur", letGo);
       letGo();
     };
-  }, [engine, tool, inkWidth, setInkWidth, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, togglePanel, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
+  }, [engine, tool, inkWidth, setInkWidth, hasImage, images.length, curIndex, item, entry, goToPage, busy, locked, compressOpen, current, cropping, suggest, applySuggest, cancelSuggest, autoDetect, translateView, toggleOCR, closeTranslate, itemInPlace, closeInPlace, toggleInPlace, settingsOpen, welcomeOpen, shortcuts, togglePalette, openImages, pasteClipboard, closeToHome, select, removeRange, exportCurrent, exportBatch, undo, redo, clearAll, copyResult, beginCrop, applyCrop, cancelCrop]);
 
   const sourcePixels = engine && item && canUseSourcePixels(item, engine.renderer.maxTextureSize);
   const dimensions = item && !item.doc
@@ -1314,8 +1314,10 @@ export default function App() {
               title={title}
               multi={multi}
               theme={theme}
-              canUndo={!cropping && !!item?.strokes.length}
-              canRedo={!cropping && !!item?.redo.length}
+              canShare={canShare}
+              canUndo={!busy && !cropping && !suggest && !!item && hasStep(item, false)}
+              canClear={!busy && !cropping && !suggest && !!item?.strokes.length}
+              canRedo={!busy && !cropping && !suggest && !!item && hasStep(item, true)}
               cropActive={!!cropping || (!!item && (item.rotation !== 0 || !sameCrop(item.crop, FULL_CROP)))}
               sc={shortcuts.label}
               onSettings={() => setSettingsOpen(true)}
@@ -1323,20 +1325,20 @@ export default function App() {
               onBack={closeToHome}
               onOpen={openImages}
               onExport={(batch) => void (batch ? exportBatch() : exportCurrent())}
-              onCompress={() => item && setCompressOpen(true)}
+              onCompress={() => canShare && setCompressOpen(true)}
               onPin={inTauri ? () => void pinCurrent() : undefined}
               isPdf={!!item?.doc}
-              batchCount={entries.filter((e) => images.slice(e.start, e.end).some(hasEdits)).length}
+              batchCount={batch.length}
               onUndo={undo}
               onRedo={redo}
               onClear={clearAll}
               onCrop={cropping ? cancelCrop : beginCrop}
-              canDetect={canDetect && !busy && !!item?.tex}
+              canDetect={canDetect && !busy && !cropping && !suggest && !!item?.tex}
               detectActive={!!suggest}
               onDetect={suggest ? cancelSuggest : () => void autoDetect()}
               onPalette={inTauri ? togglePalette : undefined}
               paletteActive={paletteOpen}
-              onOcr={inTauri ? () => togglePanel(true) : undefined}
+              onOcr={inTauri ? toggleOCR : undefined}
               ocrActive={!!translateView?.ocr}
               onTranslate={inTauri ? toggleInPlace : undefined}
               translateActive={!!itemInPlace || (!!translateView && !translateView.ocr)}
@@ -1364,7 +1366,7 @@ export default function App() {
               comparing={comparing}
               rot={cropping ? cropping.rot : (item?.rotation ?? 0)}
               crop={cropping ? FULL_CROP : (item?.crop ?? FULL_CROP)}
-              disabled={paletteOpen || !!cropping || !!suggest || !item?.tex}
+              disabled={!item?.tex || paletteOpen || !!cropping || !!suggest || !!busy || settingsOpen || welcomeOpen || compressOpen || !!locked || confirmHome || confirmQuit}
               onCommit={commitStrokes}
               compositorRef={compositor}
             />

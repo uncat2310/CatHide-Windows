@@ -1,11 +1,12 @@
+import { imageBlob } from "./imageEncoder";
 import { invoke } from "@tauri-apps/api/core";
 import type { GlassRenderer } from "../engine/renderer";
 import { inTauri } from "./platform";
-import { FULL_CROP, isFullCrop, type CropRect, type Rotation } from "./crop";
-import type { Stroke } from "./strokes";
+import { FULL_CROP, isFullCrop } from "./crop";
+import type { Edits } from "./history";
 import { closePdf, openPdf, pagePixels, PdfPasswordError, renderPage, type DocRef } from "./pdf";
 
-export interface ImageItem {
+export interface ImageItem extends Edits {
   id: string;
   /** File name without extension; editable from the title capsule. */
   name: string;
@@ -28,15 +29,8 @@ export interface ImageItem {
   texWidth: number;
   texHeight: number;
   thumb: string;
-  /** Committed strokes, oldest first, and the redo stack (MosaicQueueItem). */
-  strokes: Stroke[];
-  redo: Stroke[];
-  exported: boolean;
   /** Renamed by the user: export keeps the name instead of adding "_cathide". */
   customName: boolean;
-  /** Non-destructive rotation (clockwise quarter turns) and crop of the rotated image. */
-  rotation: Rotation;
-  crop: CropRect;
   /** Set for the pages of a PDF (they share name, path and thumbnail). */
   doc?: DocRef;
 }
@@ -110,18 +104,17 @@ export async function pageThumb(item: ImageItem): Promise<string> {
 }
 
 /** Decode an image (or render a PDF page) into a new texture; the caller owns it. */
-export async function itemTexture(renderer: GlassRenderer, item: ImageItem): Promise<WebGLTexture> {
+export async function itemTexture(renderer: GlassRenderer, item: ImageItem, signal?: AbortSignal): Promise<WebGLTexture> {
   const bmp = item.doc
     ? await renderPage(item.doc.pdf, item.doc.page, item.texWidth, item.texHeight)
     : shrinkToFit(await createImageBitmap(item.source!, { imageOrientation: "from-image" }), renderer.maxTextureSize);
   try {
+    signal?.throwIfAborted();
     return renderer.createImageTexture(bmp);
   } finally {
     if ("close" in bmp) bmp.close();
   }
 }
-
-
 
 let seq = 0;
 const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
@@ -224,7 +217,7 @@ export async function loadClipboard(renderer: GlassRenderer): Promise<ImageItem 
         const rgba = await img.rgba();
         const c = new OffscreenCanvas(width, height);
         c.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
-        return await toItem(renderer, await c.convertToBlob({ type: "image/png" }), stampedName("粘贴的图片"));
+        return await toItem(renderer, await imageBlob(c, { type: "image/png" }), stampedName("粘贴的图片"));
       } finally {
         await img.close();
       }
@@ -276,5 +269,5 @@ async function thumbnail(src: ImageBitmap | OffscreenCanvas, align: "center" | "
   g.fillStyle = "#fff";
   g.fillRect(0, 0, S, S);
   g.drawImage(src, (S - src.width * s) / 2, align === "top" ? 0 : (S - src.height * s) / 2, src.width * s, src.height * s);
-  return URL.createObjectURL(await c.convertToBlob({ type: "image/jpeg", quality: 0.85 }));
+  return URL.createObjectURL(await imageBlob(c, { type: "image/jpeg", quality: 0.85 }));
 }

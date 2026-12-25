@@ -53,7 +53,7 @@ async function invoke<T>(cmd: string, args?: unknown, options?: { headers: Recor
 }
 
 /** Reads the text in an RGBA picture (Windows OCR, on this computer) and translates it, or with
- * `onlyText` just returns what was read (识别文字, nothing leaves the computer). */
+ * `onlyText` returns the OCR result using the configured local or vision provider. */
 export function translatePixels(rgba: Uint8Array, width: number, height: number, onlyText = false) {
   return invoke<Translated>("translate_image", rgba, { headers: { "x-width": String(width), "x-height": String(height), "x-only-text": onlyText ? "1" : "0" } });
 }

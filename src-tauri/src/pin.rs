@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -68,11 +68,7 @@ pub fn show(rgba: Vec<u8>, w: u32, h: u32, at: (i32, i32), copy: Hand, save: Han
         render(hwnd, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        crate::snip::window_loop();
         PIN.with(|p| *p.borrow_mut() = None);
     });
 }
@@ -84,8 +80,7 @@ unsafe fn render(hwnd: HWND, anchor: Option<(POINT, f32)>) {
         let p = p.borrow();
         let Some(pin) = p.as_ref() else { return };
         let (dw, dh) = (((pin.w as f32 * pin.zoom).round() as i32).max(8), ((pin.h as f32 * pin.zoom).round() as i32).max(8));
-        // Large multi-monitor pins can exceed the signed DIB byte range at high zoom.
-        if dw.checked_mul(dh).and_then(|n| n.checked_mul(4)).is_none() { return; }
+        let Some(mut surface) = crate::snip::Surface::new(dw, dh) else { return };
         let mut rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rect);
         let mut pos = POINT { x: rect.left, y: rect.top };
@@ -94,20 +89,7 @@ unsafe fn render(hwnd: HWND, anchor: Option<(POINT, f32)>) {
             let k = pin.zoom / before;
             pos = POINT { x: a.x - ((a.x - rect.left) as f32 * k).round() as i32, y: a.y - ((a.y - rect.top) as f32 * k).round() as i32 };
         }
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: dw, biHeight: -dh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return;
-        };
-        let old = SelectObject(mem, bmp.into());
-        let out = std::slice::from_raw_parts_mut(bits as *mut u8, (dw * dh * 4) as usize);
+        let out = surface.pixels_mut();
         // Smooth enough scaling: each output pixel averages the source pixels it covers (or picks
         // the nearest when enlarging).
         let (sw, sh) = (pin.w as usize, pin.h as usize);
@@ -147,14 +129,7 @@ unsafe fn render(hwnd: HWND, anchor: Option<(POINT, f32)>) {
                 out[o..o + 4].copy_from_slice(&[255, 132, 10, 255]);
             }
         }
-        let size = SIZE { cx: dw, cy: dh };
-        let src = POINT::default();
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: pin.alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
+        surface.present(hwnd, pos, pin.alpha);
     });
 }
 

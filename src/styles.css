@@ -53,45 +53,7 @@
   --ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
   color-scheme: light;
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --dark: 1;
-    --canvas: #1b1b1d;
-    --surface: #1c1c1f;
-    --fg: #f5f5f7;
-    --fg-88: rgba(245, 245, 247, 0.88);
-    --fg-78: rgba(245, 245, 247, 0.78);
-    --fg-65: rgba(245, 245, 247, 0.65);
-    --fg-35: rgba(245, 245, 247, 0.35);
-    --fg-30: rgba(245, 245, 247, 0.3);
-    --fg-16: rgba(245, 245, 247, 0.16);
-    --fg-08: rgba(245, 245, 247, 0.08);
-    --secondary: #98989d;
-    --accent: #0a84ff;
-    --accent-06: rgba(10, 132, 255, 0.08);
-    --danger: #ff453a;
-    --review-mark: #ffd476;
-    --review-fill: #524122;
-    --track: rgba(255, 255, 255, 0.09);
-    --track-line: rgba(255, 255, 255, 0.14);
-    --tip-bg: rgba(245, 245, 247, 0.9);
-    --tip-fg: #1d1d1f;
-    --caption-hover: rgba(255, 255, 255, 0.08);
-    --halo: 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(0, 0, 0, 0.55);
-    --acrylic-fill: linear-gradient(rgba(44, 44, 44, 0.78), rgba(44, 44, 44, 0.78));
-    --acrylic-blur: blur(30px) saturate(1.25) brightness(0.9);
-    --acrylic-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.4);
-    --glass-shadow: 0 22px 56px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.22);
-    --glass-shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
-    --glass-layer: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
-    --glass-layer-rim: inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.2);
-    --glass-btn: linear-gradient(180deg, rgba(255, 255, 255, 0.17), rgba(255, 255, 255, 0.08));
-    --glass-btn-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.3);
-    --glass-well: linear-gradient(180deg, rgba(0, 0, 0, 0.26), rgba(0, 0, 0, 0.12));
-    --glass-well-rim: inset 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 1px 0 rgba(255, 255, 255, 0.06);
-    color-scheme: dark;
-  }
-}
+:root[data-system-dark]:not([data-theme="light"]),
 :root[data-theme="dark"] {
   --dark: 1;
   --canvas: #1b1b1d;
@@ -730,6 +692,15 @@ button:disabled { cursor: default; }
 /* Stacked rows (switch + extra line): the column spans the full row, so every switch and button
    lines up on the same right edge whatever the text length. */
 .rec-pick { flex: none; width: 260px; }
+.rec-profile { display: inline-grid; grid-template-columns: 4.65em 5em auto; font-variant-numeric: tabular-nums; }
+.rec-profile > :last-child { color: var(--fg-78); font-weight: 400; }
+.combo .combo-face:has(.rec-profile) { padding-left: 13px; }
+.combo-list li.on .rec-profile > :last-child { color: inherit; }
+@media (max-width: 485px) {
+  .settings #panel-record .switch-row:has(.rec-pick) { flex-direction: column; align-items: stretch; gap: 5px; }
+  .settings #panel-record .rec-pick { flex: none; width: auto; }
+  .rec-profile { grid-template-columns: 3.8em 4.3em auto; }
+}
 .switch-row.stacked { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 10px; }
 .switch-row > span, .switch-line > span:first-child { flex: 1; min-width: 0; }
 .switch-row input[role="switch"] { flex: none; margin: 0; }
@@ -838,7 +809,7 @@ button:disabled { cursor: default; }
 }
 .combo-list li span { overflow: hidden; text-overflow: ellipsis; }
 .combo-list li.active { background: var(--fg-08); }
-.combo-list li.on { color: var(--accent); font-weight: 600; }
+.combo-list li.on { color: light-dark(#0054a9, #97ceff); font-weight: 600; }
 .combo-list li.combo-empty { height: auto; padding: 8px 9px; white-space: normal; color: var(--fg-65); line-height: 1.45; }
 .tr-fields label.tr-switch { grid-template-columns: 1fr auto; padding-top: 2px; }
 .tr-fields label.tr-switch > span { font-size: 12.5px; color: var(--fg); }

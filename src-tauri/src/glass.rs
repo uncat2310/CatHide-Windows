@@ -358,7 +358,16 @@ pub fn shadow_alpha(x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) -> u32 
 
 /// A layered window's pixels: the `w`×`h` glass panel (from `acrylic`) with a soft shadow in a
 /// margin of `pad` around it. Premultiplied BGRA, (`w` + 2·`pad`) × (`h` + 2·`pad`).
-pub fn with_shadow(glass: &[u8], w: i32, h: i32, pad: i32, radius: f32, scale: f32) -> Vec<u8> {
+pub unsafe fn panel(rect: windows::Win32::Foundation::RECT, pad: i32, radius: f32, scale: f32, dark: bool) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::RECT;
+    let RECT { left, top, right, bottom } = rect;
+    let (w, h, m) = (right - left, bottom - top, reach(scale));
+    let src = crate::snip::Surface::capture(RECT { left: left - m, top: top - m, right: right + m, bottom: bottom + m })?;
+    let glass = acrylic(src.pixels(), (w + 2*m) as usize, (h + 2*m) as usize, m as usize, m as usize, w as usize, h as usize, radius, scale, dark);
+    Some(with_shadow(&glass, w, h, pad, radius, scale))
+}
+
+fn with_shadow(glass: &[u8], w: i32, h: i32, pad: i32, radius: f32, scale: f32) -> Vec<u8> {
     let (ww, wh) = (w + pad * 2, h + pad * 2);
     let mut out = vec![0u8; (ww * wh * 4) as usize];
     for y in 0..wh {

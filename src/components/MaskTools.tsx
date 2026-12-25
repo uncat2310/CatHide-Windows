@@ -57,14 +57,13 @@ export function MaskTools(p: Props) {
     engine.setSceneTexture(comparing ? item.tex : (c.display ?? item.tex));
   };
 
-  // Switching image: rebuild the working copy and refit. A PDF page that is still rendering keeps
-  // the previous page on screen until its texture arrives.
+  // Clear the previous page while decoding, including a failed or cancelled load.
   useEffect(() => {
     const c = p.compositorRef.current;
     const item = p.item;
     if (!c) return;
-    if (item && !item.tex) return;
     if (!item?.tex) {
+      if (shown.current.id === null) return;
       c.setSource(null, 1, 1, 1, 1);
       engine.setImage(null);
       shown.current = { id: null, strokes: null };
@@ -101,6 +100,7 @@ export function MaskTools(p: Props) {
 
   // Pointer → strokes.
   useEffect(() => {
+    const owner = p.item?.id;
     let stroke: Stroke | null = null;
     let start: [number, number] | null = null;
     let arrow: ReturnType<typeof arrowGesture> | null = null;
@@ -135,7 +135,7 @@ export function MaskTools(p: Props) {
     };
 
     const flush = () => {
-      if (!dirty) return;
+      if (!dirty || owner !== latest.current.item?.id || latest.current.disabled) return;
       dirty = false;
       const c = latest.current.compositorRef.current;
       if (!c) return;
@@ -170,7 +170,7 @@ export function MaskTools(p: Props) {
       down(e) {
         const { item, tool, effect, granularity, inkColor, disabled } = latest.current;
         const pt = toImage(e);
-        if (!item || !pt || disabled) return false;
+        if (!item?.tex || owner !== item.id || !pt || disabled) return false;
         const d = diameter(item);
         const pad = tool === "rectangle" ? 0 : d / 2;
         if (pt[0] < -pad || pt[1] < -pad || pt[0] > item.width + pad || pt[1] > item.height + pad) return false;
@@ -195,7 +195,8 @@ export function MaskTools(p: Props) {
       move(e) { updateStroke(e); },
       up(e) {
         // A fast drag may send just down and up, especially on a tablet.
-        updateStroke(e, true);
+        const { item, disabled } = latest.current;
+        if (e) updateStroke(e, true);
         arrow = null;
         const s = stroke;
         dirty = false;
@@ -205,17 +206,13 @@ export function MaskTools(p: Props) {
         if (!s || !c) return;
         const tip = s.points[s.points.length - 1];
         const tooShortArrow = s.tool === "arrow" && Math.hypot(tip[0] - s.points[0][0], tip[1] - s.points[0][1]) <= 4;
-        if ((s.rect && (s.rect.w < 2 || s.rect.h < 2)) || tooShortArrow) {
+        if (!e || disabled || !item?.tex || item.id !== owner || tooShortArrow ||
+            (s.rect && (s.rect.w < 2 || s.rect.h < 2)) || (s.tool === "eraser" && !item.strokes.length)) {
           c.renderLive(null);
           show();
           return;
         }
-        if (s.tool === "eraser" && !latest.current.item!.strokes.length) {
-          c.renderLive(null);
-          show();
-          return;
-        }
-        const next = [...latest.current.item!.strokes, s];
+        const next = [...item.strokes, s];
         if (c.canCommitLive(s)) {
           if (c.drawing !== s) c.renderLive(s);
           c.commitLive(next);
@@ -236,7 +233,7 @@ export function MaskTools(p: Props) {
       engine.setTool(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine]);
+  }, [engine, p.item?.id, p.item?.tex, p.disabled]);
 
   // Cursor over the canvas: ring for brushes, crosshair for rectangles.
   useEffect(() => {
@@ -244,7 +241,7 @@ export function MaskTools(p: Props) {
     const precise = p.tool === "rectangle" || isInkTool(p.tool);
     c.classList.toggle("tool-brush", !!p.item && !p.disabled && !precise);
     c.classList.toggle("tool-rect", !!p.item && !p.disabled && precise);
-    if (precise && ring.current) ring.current.style.opacity = "0";
+    if ((precise || p.disabled || !p.item) && ring.current) ring.current.style.opacity = "0";
   }, [engine, p.tool, p.item, p.disabled]);
 
   return <div className="brush-ring" ref={ring} aria-hidden="true" />;

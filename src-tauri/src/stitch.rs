@@ -1,6 +1,8 @@
 //! Find scrolling content separately from the stationary toolbar and footer.
 //! Inputs are top-down BI_RGB. Only the overlap search samples pixels, never the output.
 
+use std::ops::Range;
+
 const MIN_OVERLAP: usize = 12;
 const MAX_ROWS: usize = 100_000;
 const MAX_PIXELS: usize = 128 * 1024 * 1024;
@@ -9,13 +11,50 @@ pub fn limit(w: usize) -> usize {
     MAX_ROWS.min(MAX_PIXELS / w)
 }
 
-fn interior(w: usize) -> std::ops::Range<usize> {
-    w * 2 / 100..w - (w * 6 / 100).max(14).min(w / 3)
+fn interior(pane: &Range<usize>) -> Range<usize> {
+    let w = pane.len();
+    pane.start + w * 2 / 100..pane.end - (w * 6 / 100).max(14).min(w / 3)
+}
+
+fn luma(p: u32) -> u32 {
+    ((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8
+}
+
+// Find a scrolling pane only when substantial, textured neighbours stay fixed.
+// Plain whitespace is part of the document, as are narrow margins at either side.
+fn moving_pane(a: &[u32], b: &[u32], w: usize) -> Option<Range<usize>> {
+    let h = a.len() / w;
+    let mut stats = vec![(0u8, 0u8); w];
+    let step = h.div_ceil(96);
+    for y in (step.max(h / 10)..h - h / 10).step_by(step) {
+        let row = y * w;
+        for (x, (motion, texture)) in stats.iter_mut().enumerate() {
+            let i = row + x;
+            let gray = luma(a[i]);
+            *motion += u8::from(gray.abs_diff(luma(b[i])) > 8);
+            *texture += u8::from(gray.abs_diff(luma(a[i - step * w])) > 8);
+        }
+    }
+    let mut active = (w / 30..w - w / 30).filter(|&x| stats[x].0 >= 4);
+    let (Some(mut left), Some(last)) = (active.next(), active.next_back()) else { return Some(0..w) };
+    let mut right = last + 1;
+    // A scrolling ad or a moving pointer beside a stationary document isn't a scroll.
+    if (right <= w / 4 || left >= w * 3 / 4) && right - left > w / 20 {
+        return None;
+    }
+    if right - left <= w / 3 || left > w / 2 || right <= w / 2 {
+        return Some(0..w);
+    }
+    let fixed = |side: &[(u8, u8)]| {
+        side.len() > w / 14 && side.iter().filter(|&&(m, t)| m < 4 && t >= 3).count() > side.len() / 10
+    };
+    if !fixed(&stats[..left]) { left = 0; }
+    if !fixed(&stats[right..]) { right = w; }
+    Some(left..right)
 }
 
 // Sample up to 24 evenly spaced pixels. Ignore the reserved DIB byte.
-fn keys(px: &[u32], w: usize) -> Vec<u64> {
-    let range = interior(w);
+fn keys(px: &[u32], w: usize, range: Range<usize>) -> Vec<u64> {
     let step = range.len().div_ceil(24);
     px.chunks_exact(w)
         .map(|row| {
@@ -94,18 +133,22 @@ struct Row {
     busy: bool,
 }
 
-fn rows_of(px: &[u32], w: usize) -> Vec<Row> {
-    let range = interior(w);
+fn rows_of(px: &[u32], w: usize, range: &Range<usize>, stride: usize) -> Vec<Row> {
     let span = range.len().max(BINS);
+    // Precompute the same bins as floor(pixel * BINS / span), without a divide per pixel.
+    let edge = |bin: usize| range.end.min(range.start + (bin * span).div_ceil(BINS));
+    let bands: [_; BINS] = std::array::from_fn(|i| edge(i)..edge(i + 1));
     px.chunks_exact(w)
         .map(|row| {
             let mut bins = [0u32; BINS];
             let (mut lo, mut hi) = (255u32, 0u32);
-            for (i, &p) in row[range.clone()].iter().enumerate() {
-                let l = ((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8;
-                bins[i * BINS / span] += l;
-                lo = lo.min(l);
-                hi = hi.max(l);
+            for (bin, band) in bins.iter_mut().zip(&bands) {
+                for &p in row[band.clone()].iter().step_by(stride) {
+                    let l = luma(p);
+                    *bin += l;
+                    lo = lo.min(l);
+                    hi = hi.max(l);
+                }
             }
             Row { bins, busy: hi - lo > 24 }
         })
@@ -114,21 +157,27 @@ fn rows_of(px: &[u32], w: usize) -> Vec<Row> {
 
 // Fallback for subpixel text, animation and small rendering changes. Rank candidates
 // by support as well as ratio so a few repeated rows do not beat a full overlap.
-fn tolerant(a: &[u32], b: &[u32], w: usize, expected: Option<usize>) -> Motion {
-    let (prev, next) = (rows_of(a, w), rows_of(b, w));
+fn tolerant(a: &[u32], b: &[u32], w: usize, range: Range<usize>, expected: Option<usize>) -> Motion {
+    // Avoid averaging away text detail on wide displays. Only matching is sampled.
+    let stride = range.len().div_ceil(BINS * 8);
+    let (prev, next) = (rows_of(a, w, &range, stride), rows_of(b, w, &range, stride));
     let h = prev.len();
-    let threshold = (interior(w).len() * 3) as u32;
+    let threshold = (range.len().div_ceil(stride) * 3) as u32;
     let close = |a: &Row, b: &Row| a.bins.iter().zip(&b.bins).map(|(x, y)| x.abs_diff(*y)).sum::<u32>() < threshold;
     let mut best = 0;
     let mut found = Motion::Uncertain;
     for d in 0..=h - MIN_OVERLAP.max(h / 8) {
         let (mut hits, mut seen) = (0, 0);
-        for (x, y) in prev[d..].iter().zip(&next) {
+        for (i, (x, y)) in prev[d..].iter().zip(&next).enumerate() {
             if !x.busy && !y.busy {
                 continue;
             }
             seen += 1;
             hits += usize::from(close(x, y));
+            let remaining = h - d - i - 1;
+            if d > 0 && (hits + remaining) * 100 < (seen + remaining) * 55 {
+                break;
+            }
         }
         if d == 0 {
             if seen == 0 || hits * 100 >= seen * 97 {
@@ -161,6 +210,7 @@ pub struct Stitch {
     hashes: Vec<u64>,
     pixels: Vec<u8>,
     step: Option<usize>,
+    pub(crate) pane: Range<usize>,
 }
 
 impl Stitch {
@@ -172,7 +222,7 @@ impl Stitch {
         if h < 48 || h > limit(w) {
             return Err("选区高度超出范围");
         }
-        let mut result = Self { width: w, height: h, hashes: keys(&first, w), last: Vec::new(), pixels: Vec::new(), step: None };
+        let mut result = Self { width: w, height: h, hashes: keys(&first, w, interior(&(0..w))), pane: 0..w, last: Vec::new(), pixels: Vec::new(), step: None };
         result.replace_tail(0, &first)?;
         result.last = first;
         Ok(result)
@@ -184,9 +234,9 @@ impl Stitch {
             let remaining = limit(self.width) * self.width * 4 - self.pixels.len();
             self.pixels.try_reserve_exact(bytes.max(16 << 20).min(remaining)).map_err(|_| "可用内存不足")?;
         }
-        self.pixels.truncate(cut);
-        for &p in src {
-            self.pixels.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+        self.pixels.resize(cut + src.len() * 4, 0);
+        for (dst, &p) in self.pixels[cut..].as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *dst = [(p >> 16) as u8, (p >> 8) as u8, p as u8, 255];
         }
         Ok(())
     }
@@ -200,20 +250,40 @@ impl Stitch {
         if next.len() != w * h {
             return Err("屏幕捕获中断");
         }
-        let hashes = keys(&next, w);
-        let motion = match exact(&self.hashes, &hashes, self.step) {
-            Motion::Still if self.last != next => tolerant(&self.last, &next, w, self.step),
-            Motion::Uncertain => tolerant(&self.last, &next, w, self.step),
-            other => other,
-        };
+        let mut hashes = keys(&next, w, interior(&self.pane));
+        let mut motion = exact(&self.hashes, &hashes, self.step);
+        if motion == Motion::Still && self.last == next { return Ok(motion); }
+        // The centre may still match perfectly after a sidebar disappears.
+        // Keep the full frame and widen the suggested trim for newly visible content.
+        let mut pane = self.pane.clone();
+        if self.step.is_none() || pane.len() < w || !matches!(motion, Motion::Moved(_)) {
+            let Some(moving) = moving_pane(&self.last, &next, w) else { return Ok(Motion::Uncertain) };
+            pane = if self.step.is_none() { moving } else {
+                pane.start.min(moving.start)..pane.end.max(moving.end)
+            };
+        }
+        let changed = pane != self.pane;
+        let previous = (changed && !matches!(motion, Motion::Moved(_))).then(|| {
+            hashes = keys(&next, w, interior(&pane));
+            keys(&self.last, w, interior(&pane))
+        });
+        if let Some(prev) = &previous { motion = exact(prev, &hashes, self.step); }
+        if !matches!(motion, Motion::Moved(_)) {
+            motion = tolerant(&self.last, &next, w, interior(&pane), self.step);
+        }
         let Motion::Moved(d) = motion else { return Ok(motion) };
         let take = d.min(limit(w) - self.rows());
         // Splice inside the overlap. Replacing the old tail also replaces any sticky footer.
         let mid = (h - d) / 2;
-        let seam = (0..h - d).filter(|&i| hashes[i] == self.hashes[i + d]).min_by_key(|i| i.abs_diff(mid)).unwrap_or(mid);
+        let old = previous.as_ref().unwrap_or(&self.hashes);
+        let seam = (0..h - d).filter(|&i| hashes[i] == old[i + d]).min_by_key(|i| i.abs_diff(mid)).unwrap_or(mid);
         let cut = (self.rows() - h + seam + d) * w * 4;
         let end = h - (d - take);
         self.replace_tail(cut, &next[seam * w..end * w])?;
+        if changed && previous.is_none() {
+            hashes = keys(&next, w, interior(&pane));
+        }
+        self.pane = pane;
         self.step = Some(d);
         self.last = next;
         self.hashes = hashes;
@@ -323,6 +393,68 @@ mod tests {
 
     fn rgb(px: &[u32]) -> Vec<u8> {
         px.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]).collect()
+    }
+
+    #[test]
+    fn centre_pane_stitches_even_with_fixed_panes_on_both_sides() {
+        let (w, h) = (401, 386);
+        let p = page(1600, w);
+        for (left, right) in [(124, w), (0, 245), (85, 318)] {
+            let frame = |y| {
+                let mut v = screen(&p, w, y, h, 32);
+                for (row, fixed) in v.chunks_exact_mut(w).zip(p.chunks_exact(w)) {
+                    row[..left].copy_from_slice(&fixed[..left]);
+                    row[right..].copy_from_slice(&fixed[right..]);
+                }
+                v
+            };
+            let mut s = Stitch::new(frame(0), w).unwrap();
+            let mut y = 0;
+            for delta in [140, 132, 160, 1, 89] {
+                y += delta;
+                assert_eq!(s.push(frame(y)), Ok(Motion::Moved(delta)));
+            }
+            assert_eq!(s.pane, left..right);
+            let (pixels, width, height) = s.finish();
+            // Keep the original width so a preview trim can be undone.
+            assert_eq!((width, height), (w as u32, (h + y) as u32));
+            let wanted = rgb(&screen(&p, w, 0, h + y, 32));
+            for (actual, expected) in pixels.chunks_exact(w*4).zip(wanted.chunks_exact(w*4)) {
+                assert_eq!(actual[left*4..right*4], expected[left*4..right*4]);
+            }
+        }
+    }
+
+    #[test]
+    fn widening_pane_updates_trim_even_when_the_centre_still_matches() {
+        let (w, h) = (480, 370);
+        let p = page(1500, w);
+        let frame = |y, left| {
+            let mut v = screen(&p, w, y, h, 0);
+            for (row, fixed) in v.chunks_exact_mut(w).zip(p.chunks_exact(w)) {
+                row[..left].copy_from_slice(&fixed[..left]);
+            }
+            v
+        };
+        let mut s = Stitch::new(frame(0, 152), w).unwrap();
+        assert_eq!(s.push(frame(130, 152)), Ok(Motion::Moved(130)));
+        assert_eq!(s.pane, 152..w);
+        assert_eq!(s.push(frame(260, 51)), Ok(Motion::Moved(130)));
+        assert_eq!(s.pane, 51..w);
+    }
+
+    #[test]
+    fn movement_confined_to_a_narrow_edge_does_not_scroll_the_selection() {
+        let (w, h) = (300, 327);
+        let p = page(1200, w);
+        let a = screen(&p, w, 0, h, 0);
+        let mut b = screen(&p, w, 102, h, 0);
+        for (row, fixed) in b.chunks_exact_mut(w).zip(a.chunks_exact(w)) {
+            row[55..].copy_from_slice(&fixed[55..]);
+        }
+        let mut s = Stitch::new(a, w).unwrap();
+        assert!(!matches!(s.push(b), Ok(Motion::Moved(_))));
+        assert_eq!(s.rows(), h);
     }
 
     #[test]
