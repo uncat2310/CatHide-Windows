@@ -1,4 +1,4 @@
-import { inStrip, type Stroke } from "../lib/strokes";
+import { stripPlan, type Stroke } from "../lib/strokes";
 import type { ImageItem } from "../lib/images";
 import { visibleRows } from "../lib/long";
 import type { Frame, GlassRenderer } from "./renderer";
@@ -15,6 +15,8 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
   let top = 0, rows = 0;
   let committed: Stroke[] | null = null;
   let live: Stroke | null = null;
+  let indexed: Stroke[] | null = null;
+  let select: ReturnType<typeof stripPlan>;
   let painter: MaskCompositor | null = null;
   let canvas: OffscreenCanvas | null = null;
   // Keep the decoded source only for the active item, never the entire filmstrip.
@@ -38,16 +40,8 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
       if (!g) return null;
       g.globalCompositeOperation = "copy";
       g.drawImage(bitmap, 0, offset, width, length, 0, 0, width, length);
-      if (strip && rows === length) {
-        const gl = renderer.gl;
-        gl.bindTexture(gl.TEXTURE_2D, strip);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
-        gl.generateMipmap(gl.TEXTURE_2D);
-      } else {
-        if (strip) renderer.deleteTexture(strip);
-        strip = renderer.createImageTexture(canvas);
-      }
+      if (strip && rows !== length) renderer.deleteTexture(strip);
+      strip = renderer.createImageTexture(canvas, true, rows === length ? strip ?? undefined : undefined);
       top = offset;
       rows = length;
       painter?.setSource(strip, width, rows, width, height, rows, top);
@@ -61,12 +55,16 @@ export function longDetail(renderer: GlassRenderer, item: ImageItem, main: MaskC
         painter.setSource(strip, width, rows, width, height, rows, top);
       }
       if (committed !== main.strokes) {
-        painter.renderAll(main.strokes.map((s) => inStrip(s, top)));
+        if (indexed !== main.strokes) {
+          indexed = main.strokes;
+          select = stripPlan(indexed, height);
+        }
+        painter.renderAll(main.strokes, select(top, rows));
         committed = main.strokes;
         live = null;
       }
       if (live !== main.drawing) {
-        painter.renderLive(main.drawing && inStrip(main.drawing, top));
+        painter.renderLive(main.drawing);
         live = main.drawing;
       }
       tex = painter.display!;

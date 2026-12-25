@@ -20,7 +20,7 @@ export interface AppPrefs {
   /** Why turning it on did not work. */
   adminMessage: string | null;
   setAdminHotkeys: (on: boolean) => void;
-  /** 录屏画质: 0 小文件, 1 标准, 2 清晰, 3 2K 60, 4 2K 120. */
+  recProfiles: [height: number, fps: number, mbPerMinute: number][];
   recQuality: number;
   /** 录屏声音: what the speakers play, the microphone (either, both or none). */
   recSystem: boolean;
@@ -138,6 +138,7 @@ export function useAppPrefs(migrateEditorKey = false): AppPrefs {
     pickRecordDir: () => recDirCall("pick_record_dir"),
     resetRecordDir: () => recDirCall("reset_record_dir"),
     openRecordDir: () => recDirCall("open_record_dir"),
+    recProfiles: state?.recProfiles ?? [],
     recQuality: state?.recQuality ?? 1,
     recSystem: state?.recSystem ?? true,
     recMic: state?.recMic ?? false,

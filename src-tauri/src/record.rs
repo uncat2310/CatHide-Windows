@@ -26,7 +26,6 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1};
-use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS};
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Graphics::GdiPlus as gp;
 use windows::Win32::Media::Audio::*;
@@ -83,8 +82,7 @@ struct Preset {
     bps: u32,
 }
 
-/// 小文件, 标准, 清晰, 2K 60 帧, 2K 120 帧: about 8, 19, 38, 60 and 90 MB a minute at full
-/// size. The frame rate never goes above the screen's refresh rate.
+/// Persisted by index. The monitor and encoder may lower the requested frame rate.
 const PRESETS: [Preset; 5] = [
     Preset { long: 1280, short: 720, fps: 30, bps: 1_000_000 },
     Preset { long: 1920, short: 1080, fps: 30, bps: 2_500_000 },
@@ -92,6 +90,14 @@ const PRESETS: [Preset; 5] = [
     Preset { long: 2560, short: 1440, fps: 60, bps: 8_000_000 },
     Preset { long: 2560, short: 1440, fps: 120, bps: 12_000_000 },
 ];
+
+const AAC_BYTES_PER_SEC: u32 = 16_000;
+
+/// The menu and encoder share a single preset table. Both audio sources mix to one track.
+pub fn profiles(with_audio: bool) -> [(u32, u32, u32); PRESETS.len()] {
+    let audio = if with_audio { AAC_BYTES_PER_SEC } else { 0 };
+    PRESETS.each_ref().map(|p| (p.short, p.fps, ((p.bps / 8 + audio) * 60 + 500_000) / 1_000_000))
+}
 
 /// The monitor's refresh rate in Hz (None when Windows doesn't say).
 unsafe fn refresh_rate(monitor: HMONITOR) -> Option<u32> {
@@ -260,6 +266,13 @@ unsafe fn media_type(major: &windows::core::GUID, sub: &windows::core::GUID) -> 
     Ok(t)
 }
 
+fn source_rect(area: Option<RECT>, width: i32, height: i32) -> Option<RECT> {
+    let full = RECT { left: 0, top: 0, right: width, bottom: height };
+    let r = area.unwrap_or(full);
+    let crop = RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(width), bottom: r.bottom.min(height) };
+    (crop.right.saturating_sub(crop.left) >= 16 && crop.bottom.saturating_sub(crop.top) >= 16).then_some(crop)
+}
+
 unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
     let mut preset = &PRESETS[(opts.quality as usize).min(PRESETS.len() - 1)];
     // Without a graphics-card encoder the processor does it all: 1080p 30 at most, which most
@@ -296,12 +309,8 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         _ => preset.fps,
     };
     let size = item.Size().map_err(fail("屏幕"))?;
-    let crop = area.unwrap_or(RECT { left: 0, top: 0, right: size.Width, bottom: size.Height });
-    let crop = RECT { left: crop.left.max(0), top: crop.top.max(0), right: crop.right.min(size.Width), bottom: crop.bottom.min(size.Height) };
-    let (cw, ch) = ((crop.right - crop.left).max(0) as u32, (crop.bottom - crop.top).max(0) as u32);
-    if cw < 16 || ch < 16 {
-        return Err("选区太小，没法录屏。".into());
-    }
+    let crop = source_rect(area, size.Width, size.Height).ok_or("选区太小，没法录屏。")?;
+    let (cw, ch) = ((crop.right - crop.left) as u32, (crop.bottom - crop.top) as u32);
     let (ow, oh) = fit(cw, ch, preset);
     // Fewer frames than the preset (a slower screen): fewer bits, though not in proportion.
     let bps = (bitrate(ow, oh, preset) as f64 * (fps as f64 / preset.fps as f64).sqrt()) as u32;
@@ -323,7 +332,8 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let session = pool.CreateCaptureSession(&item).map_err(fail("屏幕"))?;
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(opts.cursor);
-    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000_000 / fps as i64 });
+    // Leave 10% slack for WGC jitter. The writer still clocks the requested frame rate.
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 9_000_000 / fps as i64 });
 
     // Crop → scale → NV12 on the GPU, into a ring of pictures for the encoder.
     let vdev: ID3D11VideoDevice = device.cast().map_err(fail("显卡"))?;
@@ -332,7 +342,8 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     for _ in 0..RING {
         ring.push(texture(&device, ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32)?);
     }
-    let stage = std::cell::RefCell::new(Stage::new(&device, &vdev, &vctx, crop, (ow, oh), fps, &ring)?);
+    let make_stage = |rect| Stage::new(&device, &vdev, &vctx, rect, (ow, oh), fps, &ring);
+    let mut st = make_stage(crop)?;
 
     // The sound, opened before the file so the file knows whether it has any.
     let mut sound: Vec<AudioIn> = Vec::new();
@@ -367,6 +378,8 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         let _ = t.SetUINT64(&MF_MT_FRAME_SIZE, pack(ow, oh));
         let _ = t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1));
         let _ = t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1));
+        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
         let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
     }
@@ -397,7 +410,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
             let _ = t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE);
             let _ = t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
         }
-        let _ = aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000);
+        let _ = aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC);
         let _ = pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
         let _ = pcm.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4);
         let stream = writer.AddStream(&aac).map_err(fail("声音编码器"))?;
@@ -409,37 +422,33 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     session.StartCapture().map_err(fail("屏幕"))?;
     // Copies the newest screen (if any came) into the next picture of the ring.
     let mut current = 0usize;
-    let pool_size = std::cell::Cell::new(size);
-    let follow = window.is_some();
-    let take_newest = |current: &mut usize| -> bool {
+    let mut pool_size = size;
+    let mut take_newest = |current: &mut usize| -> bool {
         let mut newest = None;
         while let Ok(f) = pool.TryGetNextFrame() {
             newest = Some(f);
         }
         let Some(frame) = newest else { return false };
+        // Keep the last complete picture while minimised or resizing. Never mix pixels
+        // from the old allocation with a partial frame from the new one.
+        let Ok(c) = frame.ContentSize() else { return false };
+        if c.Width != pool_size.Width || c.Height != pool_size.Height {
+            let _ = frame.Close();
+            let Some(rect) = source_rect(area, c.Width, c.Height) else { return false };
+            let Ok(next) = make_stage(rect) else { return false };
+            if pool.Recreate(&rt, format, 2, c).is_ok() {
+                st = next;
+                pool_size = c;
+            }
+            return false;
+        }
         let tex: Option<ID3D11Texture2D> = frame.Surface().ok().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>().ok()).and_then(|a| a.GetInterface().ok());
         let Some(tex) = tex else { return false };
-        // The screen changed resolution, or the recorded window its size: new buffers. A
-        // window's new size is fitted into the video (black bars), the video size stays.
-        if let Ok(c) = frame.ContentSize() {
-            let had = pool_size.get();
-            if c.Width != had.Width || c.Height != had.Height {
-                let _ = pool.Recreate(&rt, format, 2, c);
-                pool_size.set(c);
-                if follow && c.Width >= 16 && c.Height >= 16 {
-                    if let Ok(st) = Stage::new(&device, &vdev, &vctx, RECT { left: 0, top: 0, right: c.Width, bottom: c.Height }, (ow, oh), fps, &ring) {
-                        *stage.borrow_mut() = st;
-                    }
-                }
-                return false;
-            }
-        }
-        let st = stage.borrow();
         let crop = st.crop;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
-        let (right, bottom) = ((crop.right as u32).min(desc.Width), (crop.bottom as u32).min(desc.Height));
-        if right <= crop.left as u32 || bottom <= crop.top as u32 {
+        let (right, bottom) = (crop.right as u32, crop.bottom as u32);
+        if right > desc.Width || bottom > desc.Height {
             return false;
         }
         let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right, bottom, back: 1 };
@@ -475,6 +484,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let mut index = 0u64;
     let mut written = 0u64; // sound frames
     let mut dropped = 0u64;
+    let mut moving = false;
     let mut error = None;
     loop {
         // The recorded window was closed: the recording ends with it.
@@ -484,6 +494,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         let stopping = STOP.load(Ordering::Relaxed);
         // Pauses: nothing is written; the sound read meanwhile is dropped.
         if PAUSED.load(Ordering::Relaxed) && !stopping {
+            moving = false;
             let at = *paused_at.get_or_insert_with(Instant::now);
             take_newest(&mut current);
             for s in &mut sound {
@@ -521,7 +532,17 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
             index += behind;
             dropped += behind;
         }
-        take_newest(&mut current);
+        // During motion a frame may arrive just after the sample clock. Give it up
+        // to half a 120 Hz interval once, then stop polling on a static desktop.
+        let mut fresh = take_newest(&mut current);
+        if !fresh && moving && behind == 0 {
+            let retry = Duration::from_micros(4200).saturating_sub(start.elapsed() - paused_total - due);
+            if !retry.is_zero() {
+                wait(timer, retry);
+                fresh = take_newest(&mut current);
+            }
+        }
+        moving = fresh;
         let sample = (|| -> windows::core::Result<()> {
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &ring[current], 0, false)?;
             let len = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
@@ -993,15 +1014,6 @@ pub fn bar_done(text: String, file: Option<PathBuf>) {
 unsafe fn run_bar(area: RECT, opts: BarOptions, tx: std::sync::mpsc::Sender<()>) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let instance = GetModuleHandleW(None).unwrap_or_default();
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(bar_proc),
-        hInstance: instance.into(),
-        hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
-        lpszClassName: w!("CatHideRecordBar"),
-        ..Default::default()
-    };
-    RegisterClassExW(&class);
     let edge_class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(crate::elevate::plain_proc),
@@ -1045,24 +1057,11 @@ unsafe fn run_bar(area: RECT, opts: BarOptions, tx: std::sync::mpsc::Sender<()>)
     let (bw, bh, pad) = ((250.0 * s) as i32, (40.0 * s) as i32, (12.0 * s) as i32);
     let (x, y) = bar_spot(area, bw, bh, t, s);
     STATE.with(|st| *st.borrow_mut() = Some(BarState { w: bw, h: bh, pad, scale: s, frame, t, area, follow, hidden: false, done: None }));
-    let Ok(hwnd) = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        w!("CatHideRecordBar"),
-        w!("录屏"),
-        WS_POPUP,
-        x - pad,
-        y - pad,
-        bw + pad * 2,
-        bh + pad * 2,
-        None,
-        None,
-        Some(instance.into()),
-        None,
-    ) else {
+    let Ok(hwnd) = crate::bar::create(w!("CatHideRecordBar"), w!("录屏"), Some(bar_proc),
+        POINT { x: x - pad, y: y - pad }, SIZE { cx: bw + pad * 2, cy: bh + pad * 2 }) else {
         let _ = tx.send(());
         return;
     };
-    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     BAR.store(hwnd.0 as isize, Ordering::Relaxed);
     render(hwnd);
     SetTimer(Some(hwnd), 1, 250, None);
@@ -1077,11 +1076,7 @@ unsafe fn run_bar(area: RECT, opts: BarOptions, tx: std::sync::mpsc::Sender<()>)
         std::thread::spawn(move || run_clicks(area, s, tx));
         rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0)
     });
-    let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    crate::snip::window_loop();
     if let Some(tid) = clicks.filter(|t| *t != 0) {
         let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
     }
@@ -1152,7 +1147,7 @@ unsafe fn run_clicks(area: RECT, s: f32, tx: std::sync::mpsc::Sender<u32>) {
     let size = (48.0 * s).round() as i32;
     let mut ripples: Vec<(HWND, Instant, POINT)> = Vec::new();
     let mut timer = 0usize;
-    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         match msg.message {
             WM_APP_CLICK => {
                 let p = POINT { x: msg.wParam.0 as isize as i32, y: msg.lParam.0 as i32 };
@@ -1214,36 +1209,18 @@ unsafe fn run_clicks(area: RECT, s: f32, tx: std::sync::mpsc::Sender<u32>) {
 
 /// One step (`t` 0–1) of the ring at `p`.
 unsafe fn draw_ripple(hwnd: HWND, p: POINT, size: i32, s: f32, t: f32) {
-    let px = ripple_pixels(size, s, t);
-    let screen = GetDC(None);
-    let mem = CreateCompatibleDC(Some(screen));
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-        let old = SelectObject(mem, bmp.into());
-        std::slice::from_raw_parts_mut(bits as *mut u8, px.len()).copy_from_slice(&px);
-        let pos = POINT { x: p.x - size / 2, y: p.y - size / 2 };
-        let sz = SIZE { cx: size, cy: size };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&sz), Some(mem), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-    }
-    let _ = DeleteDC(mem);
-    ReleaseDC(None, screen);
+    let Some(mut surface) = crate::snip::Surface::new(size, size) else { return };
+    ripple_pixels(surface.pixels_mut(), size, s, t);
+    surface.present(hwnd, POINT { x: p.x - size / 2, y: p.y - size / 2 }, 255);
 }
 
-/// The ring's pixels (premultiplied BGRA, `size`×`size`) at step `t`: it grows quickly, then fades.
-fn ripple_pixels(size: i32, s: f32, t: f32) -> Vec<u8> {
+/// Premultiplied BGRA ring at step t, drawn straight into the window bitmap.
+fn ripple_pixels(px: &mut [u8], size: i32, s: f32, t: f32) {
     let grow = 1.0 - (1.0 - t).powi(3);
     let fade = if t < 0.35 { 1.0 } else { (1.0 - t) / 0.65 };
     let c = size as f32 / 2.0;
     let ring = (2.0 * s).max(2.0);
     let r = (c - ring) * (0.35 + 0.65 * grow);
-    let mut px = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
             let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
@@ -1256,12 +1233,11 @@ fn ripple_pixels(size: i32, s: f32, t: f32) -> Vec<u8> {
             px[i..i + 4].copy_from_slice(&[v, v, v, (a * 255.0) as u8]);
         }
     }
-    px
 }
 
 /// Test builds: the bar alone for `area` (nothing recorded), saved while recording, paused and
 /// done to `TEST_OUT` + "-rec.png" / "-paused.png" / "-done.png", then closed.
-pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/record-bar";
+pub const TEST_OUT: &str = "record-bar";
 static TEST_DUMP: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
 pub fn test_bar(area: RECT) {
@@ -1287,8 +1263,9 @@ pub fn test_bar(area: RECT) {
         let size = 96;
         let steps = [0.0f32, 0.25, 0.5, 0.75];
         let mut strip = vec![0u8; (size * size * 4) as usize * steps.len()];
+        let mut px = vec![0u8; (size * size * 4) as usize];
         for (k, t) in steps.iter().enumerate() {
-            let px = ripple_pixels(size, 2.0, *t);
+            ripple_pixels(&mut px, size, 2.0, *t);
             for y in 0..size as usize {
                 let row = (size * 4) as usize;
                 let dst = (y * steps.len() + k) * row;
@@ -1296,7 +1273,7 @@ pub fn test_bar(area: RECT) {
             }
         }
         if let Ok(png) = crate::encode_png((size as usize * steps.len()) as u32, size as u32, &crate::glass::over_grey(&strip)) {
-            let _ = std::fs::write(format!("{TEST_OUT}-clicks.png"), png);
+            crate::test_png(&format!("{TEST_OUT}-clicks.png"), png);
         }
         bar_done("已保存并复制，可直接粘贴发送（12.3 MB）· 点这里查看".into(), None);
         std::thread::sleep(Duration::from_millis(400));
@@ -1309,14 +1286,15 @@ pub fn test_bar(area: RECT) {
 
 unsafe fn render(hwnd: HWND) {
     let Some((bw, bh, pad, s, done)) = STATE.with(|st| st.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale, b.done.clone()))) else { return };
-    let pixels = crate::long::paint_glass_bar(hwnd, bw, bh, pad, s, &|g, r, dark| {
+    let dump = TEST_DUMP.lock().unwrap().take().map(|name| format!("{TEST_OUT}-{name}.png"));
+    crate::bar::paint(hwnd, bw, bh, pad, s, dump.as_deref(), |g, r, dark| {
         let ink = if dark { 0xF5FF_FFFF } else { 0xF01C_1C1E };
         let w = (r.right - r.left) as f32;
         let h = (r.bottom - r.top) as f32;
         let (x0, y0) = (r.left as f32, r.top as f32);
         if let Some((text, _)) = &done {
             let box_ = gp::RectF { X: x0 + 10.0 * s, Y: y0, Width: w - 20.0 * s, Height: h };
-            crate::long::bar_text(g, text, box_, h * 0.33, ink, true);
+            crate::bar::bar_text(g, text, box_, h * 0.33, ink, true);
             return;
         }
         let (pause, stop) = buttons(bw, bh, s);
@@ -1325,10 +1303,10 @@ unsafe fn render(hwnd: HWND) {
         let left = COUNTDOWN.load(Ordering::Relaxed);
         if left > 0 {
             let text_box = gp::RectF { X: x0 + 16.0 * s, Y: y0, Width: stop.left as f32 - 20.0 * s, Height: h };
-            crate::long::bar_text(g, &format!("{left} 秒后开始录屏"), text_box, h * 0.36, ink, false);
+            crate::bar::bar_text(g, &format!("{left} 秒后开始录屏"), text_box, h * 0.36, ink, false);
             let rf = pill_at(stop);
-            crate::long::pill(g, rf, if dark { 0x33FF_FFFF } else { 0x1A00_0000 });
-            crate::long::bar_text(g, "取消", rf, rf.Height * 0.5, ink, true);
+            crate::bar::pill(g, rf, if dark { 0x33FF_FFFF } else { 0x1A00_0000 });
+            crate::bar::bar_text(g, "取消", rf, rf.Height * 0.5, ink, true);
             return;
         }
         let paused = PAUSED.load(Ordering::Relaxed);
@@ -1341,21 +1319,16 @@ unsafe fn render(hwnd: HWND) {
         gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
         let time = format!("{}{}:{:02}", if paused { "已暂停 " } else { "" }, secs / 60, secs % 60);
         let text_box = gp::RectF { X: x0 + 14.0 * s + d + 8.0 * s, Y: y0, Width: pause.left as f32 - (14.0 * s + d + 8.0 * s), Height: h };
-        crate::long::bar_text(g, &time, text_box, h * 0.36, ink, false);
+        crate::bar::bar_text(g, &time, text_box, h * 0.36, ink, false);
         for (rect, label, fill, color) in [
             (pause, if paused { "继续" } else { "暂停" }, if dark { 0x33FF_FFFF } else { 0x1A00_0000 }, ink),
             (stop, "完成", 0xFFFF_3B30, 0xFFFF_FFFF),
         ] {
             let rf = pill_at(rect);
-            crate::long::pill(g, rf, fill);
-            crate::long::bar_text(g, label, rf, rf.Height * 0.5, color, true);
+            crate::bar::pill(g, rf, fill);
+            crate::bar::bar_text(g, label, rf, rf.Height * 0.5, color, true);
         }
     });
-    if let (Some(name), Some(px)) = (TEST_DUMP.lock().unwrap().take(), pixels) {
-        if let Ok(png) = crate::encode_png((bw + pad * 2) as u32, (bh + pad * 2) as u32, &crate::glass::over_grey(&px)) {
-            let _ = std::fs::write(format!("{TEST_OUT}-{name}.png"), png);
-        }
-    }
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1424,18 +1397,8 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            return LRESULT(0);
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            return LRESULT(0);
-        }
-        _ => {}
+        _ => crate::bar::default_proc(hwnd, msg, wp, lp),
     }
-    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 #[cfg(test)]
@@ -1443,8 +1406,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_profiles_follow_encoder_order_and_include_one_mixed_audio_track() {
+        assert_eq!(profiles(false), [(720, 30, 8), (1080, 30, 19), (1080, 60, 38), (1440, 60, 60), (1440, 120, 90)]);
+        assert_eq!(profiles(true).map(|(_, _, mb)| mb), [8, 20, 38, 61, 91]);
+    }
+
+    #[test]
+    fn resize_preserves_region_and_rejects_minimised_frames() {
+        assert!(source_rect(None, 0, 0).is_none());
+        assert!(source_rect(None, 15, 960).is_none());
+        let area = Some(RECT { left: 48, top: 50, right: 1900, bottom: 1050 });
+        assert!(source_rect(area, 50, 80).is_none());
+        let smaller = source_rect(area, 1280, 720).unwrap();
+        assert_eq!((smaller.left, smaller.top, smaller.right, smaller.bottom), (48, 50, 1280, 720));
+        assert_eq!(source_rect(area, 3840, 2160), area);
+        assert_eq!(source_rect(None, 640, 480).unwrap().bottom, 480);
+    }
+
+    #[test]
     fn sizes() {
-        // A 4K screen: 1080p at 标准, 720p at 小文件; a small area stays as it is.
         assert_eq!(fit(3840, 2160, &PRESETS[1]), (1920, 1080));
         assert_eq!(fit(3840, 2160, &PRESETS[0]), (1280, 720));
         assert_eq!(fit(801, 601, &PRESETS[1]), (800, 600));

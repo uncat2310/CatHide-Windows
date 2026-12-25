@@ -2,6 +2,12 @@ import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 
+// Resolve OS appearance once per window, including the editor-free popups.
+const scheme = matchMedia("(prefers-color-scheme: dark)");
+const followSystem = () => document.documentElement.toggleAttribute("data-system-dark", scheme.matches);
+followSystem();
+scheme.addEventListener("change", followSystem);
+
 // Each window loads only its own code: the 划词 popup and the 长截图 window open faster and use
 // less memory without the editor.
 const App = lazy(() => import("./App"));

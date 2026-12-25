@@ -4,6 +4,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "re
 interface Props {
   value: string;
   options: string[];
+  format?: (value: string) => React.ReactNode;
   onChange: (value: string) => void;
   /** Free text allowed (model names); otherwise a plain pick-one list (providers). */
   editable?: boolean;
@@ -21,7 +22,7 @@ interface Props {
  * Drop-down in the settings' own style. Opening it shows every option; typing (editable only)
  * narrows the list. Arrow keys move, Enter picks, Esc closes.
  */
-export function Combo({ value, options, onChange, editable, placeholder, emptyLabel, ariaLabel, emptyHint, onOpen }: Props) {
+export function Combo({ value, options, format, onChange, editable, placeholder, emptyLabel, ariaLabel, emptyHint, onOpen }: Props) {
   const [open, setOpen] = useState(false);
   /** What the user typed since opening: only then is the list filtered. */
   const [query, setQuery] = useState<string | null>(null);
@@ -110,7 +111,7 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
       setOpen(false);
     }
   };
-  const label = (o: string) => (o === "" && emptyLabel !== undefined ? emptyLabel : o);
+  const label = format ?? ((o: string) => (o === "" && emptyLabel !== undefined ? emptyLabel : o));
 
   return (
     <div className={open ? "combo open" : "combo"} ref={box} onKeyDown={key}
@@ -136,7 +137,7 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
           onClick={() => (open ? setOpen(false) : show())}
         />
       ) : (
-        <button type="button" className="combo-face" aria-label={ariaLabel} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? listId : undefined} onClick={() => (open ? setOpen(false) : show())}>
+        <button type="button" className="combo-face" aria-label={ariaLabel} aria-description={value || emptyLabel} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? listId : undefined} onClick={() => (open ? setOpen(false) : show())}>
           {label(value) || placeholder}
         </button>
       )}
@@ -150,6 +151,7 @@ export function Combo({ value, options, onChange, editable, placeholder, emptyLa
             <li
               key={o || "__empty"}
               id={`${listId}-${i}`}
+              aria-label={format ? o : undefined}
               data-i={i}
               role="option"
               aria-selected={o === value}

@@ -22,8 +22,10 @@ interface Props {
   title: TitleInfo | null;
   multi: boolean;
   theme: ThemeMode;
+  canShare: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  canClear: boolean;
   comparing: boolean;
   /** Cropping now, or the image has a crop / rotation applied. */
   cropActive: boolean;
@@ -171,6 +173,7 @@ function ExportMenu(p: Props) {
     {
       label: <Item title={p.isPdf ? "导出当前 PDF…" : "导出当前图片…"} kbd={p.sc("exportCurrent")} />,
       icon: p.isPdf ? <FileText /> : <ImageIcon />,
+      disabled: !p.canShare,
       onSelect: () => p.onExport(false),
     },
   ];
@@ -178,10 +181,10 @@ function ExportMenu(p: Props) {
     items.push({
       label: <Item title={p.batchCount ? `批量导出（${p.batchCount}）…` : "批量导出…"} />,
       icon: <Layers />,
-      disabled: !p.batchCount,
+      disabled: !p.canShare || !p.batchCount,
       onSelect: () => p.onExport(true),
     });
-  items.push("separator", { label: <Item title="智能压缩…" />, icon: <Minimize2 />, onSelect: p.onCompress });
+  items.push("separator", { label: <Item title="智能压缩…" />, icon: <Minimize2 />, onSelect: p.onCompress, disabled: !p.canShare });
   return <Menu className="export-menu" aria-label="导出" icon={<Share {...ICON} />} align="start" items={items} />;
 }
 
@@ -189,14 +192,14 @@ function ExportMenu(p: Props) {
 function EditTools(p: Props) {
   const busy = (active: boolean) => !p.canDetect && !active;
   const tools: ToolbarItem[] = [
-    { label: "裁剪与旋转", icon: <Crop {...ICON} />, onSelect: p.onCrop, pressed: p.cropActive },
+    { label: "裁剪与旋转", icon: <Crop {...ICON} />, onSelect: p.onCrop, pressed: p.cropActive, disabled: !p.canShare && !p.cropActive },
     { label: `自动识别敏感信息 (${p.sc("autoDetect")})`, icon: <ScanText {...ICON} />, onSelect: p.onDetect, pressed: p.detectActive, disabled: busy(p.detectActive) },
   ];
   if (p.onOcr) tools.push({ label: `识别图中文字 (${p.sc("ocrText")})`, icon: <TextSelect {...ICON} />, onSelect: p.onOcr, pressed: p.ocrActive, disabled: busy(p.ocrActive) });
   if (p.onTranslate)
     tools.push({ label: `翻译图中文字 (${p.sc("translate")})`, icon: <Languages {...ICON} />, onSelect: p.onTranslate, pressed: p.translateActive, disabled: busy(p.translateActive) });
   if (p.onPalette) tools.push({ label: `取色与主色提取 (${p.sc("palette")})`, icon: <Palette {...ICON} />, onSelect: p.onPalette, pressed: p.paletteActive, disabled: busy(p.paletteActive) });
-  if (p.onPin) tools.push({ label: "贴到屏幕", icon: <Pin {...ICON} />, onSelect: p.onPin });
+  if (p.onPin) tools.push({ label: "贴到屏幕", icon: <Pin {...ICON} />, onSelect: p.onPin, disabled: !p.canShare });
   tools.push({ label: COMPARE, icon: <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />, pressed: p.comparing });
   const held = (e: React.PointerEvent) => (e.target as Element).closest<HTMLElement>(`.lg-toolbar-item[aria-label="${CSS.escape(COMPARE)}"]`);
   return (
@@ -213,9 +216,9 @@ function EditTools(p: Props) {
       onLostPointerCapture={(e) => held(e) && p.onCompare(false)}
       items={[
         [
-          { label: `撤销上一笔 (${p.sc("undo")})`, icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
+          { label: `撤销 (${p.sc("undo")})`, icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
           { label: `重做 (${p.sc("redo")})`, icon: <Redo2 {...ICON} />, onSelect: p.onRedo, disabled: !p.canRedo },
-          { label: "清空所有打码", icon: <RotateCcw {...ICON} />, onSelect: p.onClear, disabled: !p.canUndo },
+          { label: "清空打码和标注", icon: <RotateCcw {...ICON} />, onSelect: p.onClear, disabled: !p.canClear },
         ],
         tools,
       ]}

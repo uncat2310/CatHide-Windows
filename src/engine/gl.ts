@@ -39,7 +39,8 @@ export function linkProgram(gl: WebGL2RenderingContext, vs: WebGLShader, fsSourc
 
 /** Empty RGBA8 (or single-channel R8) texture, linear filtering, clamped edges. */
 export function makeTexture(gl: WebGL2RenderingContext, w: number, h: number, red = false) {
-  const t = gl.createTexture()!;
+  const t = gl.createTexture();
+  if (!t) throw new Error("无法分配图像纹理");
   gl.bindTexture(gl.TEXTURE_2D, t);
   gl.texImage2D(gl.TEXTURE_2D, 0, red ? gl.R8 : gl.RGBA8, w, h, 0, red ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, null);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -51,7 +52,11 @@ export function makeTexture(gl: WebGL2RenderingContext, w: number, h: number, re
 
 export function makeTarget(gl: WebGL2RenderingContext, w: number, h: number, red = false): Target {
   const t = makeTexture(gl, w, h, red);
-  const f = gl.createFramebuffer()!;
+  const f = gl.createFramebuffer();
+  if (!f) {
+    gl.deleteTexture(t);
+    throw new Error("无法分配图像缓冲区");
+  }
   gl.bindFramebuffer(gl.FRAMEBUFFER, f);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
   return { t, f, w, h };

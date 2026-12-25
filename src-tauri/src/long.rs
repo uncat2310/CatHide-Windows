@@ -7,17 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus as gp;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::stitch::{limit, Motion, Stitch};
 
-type Capture = Result<(Vec<u8>, u32, u32, &'static str), &'static str>;
+type Capture = Result<(Vec<u8>, u32, u32, (u32, u32), &'static str), &'static str>;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -50,7 +49,7 @@ pub fn capture(area: RECT, done: impl FnOnce(Capture) + Send + 'static) {
     });
 }
 
-pub(crate) use crate::snip::grab;
+use crate::snip::grab;
 
 fn stopped() -> bool {
     STOP.load(Ordering::Relaxed) || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 }
@@ -142,8 +141,9 @@ unsafe fn scroll_and_stitch(area: RECT) -> Capture {
             }
         }
     };
-    let (rgba,w,h) = stitch.finish();
-    Ok((rgba,w,h,note))
+    let pane = stitch.pane.clone();
+    let (rgba, w, h) = stitch.finish();
+    Ok((rgba, w, h, (pane.start as u32, w.min(pane.end as u32)), note))
 }
 
 fn centre(area: RECT) -> POINT {
@@ -189,16 +189,6 @@ thread_local! {
 
 unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<AtomicBool>) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let instance = GetModuleHandleW(None).unwrap_or_default();
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(bar_proc),
-        hInstance: instance.into(),
-        hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
-        lpszClassName: w!("CatHideLongBar"),
-        ..Default::default()
-    };
-    RegisterClassExW(&class);
     let monitor = MonitorFromPoint(POINT { x: area.left, y: area.bottom }, MONITOR_DEFAULTTONEAREST);
     let (work, s) = crate::glass::monitor_work_area(monitor);
     let (bw, bh, pad) = ((330.0 * s) as i32, (38.0 * s) as i32, (12.0 * s) as i32);
@@ -215,40 +205,22 @@ unsafe fn run_bar(area: RECT, tx: std::sync::mpsc::Sender<isize>, finished: Arc<
     x = x.clamp(work.left, (work.right - bw).max(work.left));
     y = y.clamp(work.top, (work.bottom - bh).max(work.top));
     BAR.with(|b| *b.borrow_mut() = Some(Bar { finished, w: bw, h: bh, pad, scale: s }));
-    let Ok(hwnd) = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        w!("CatHideLongBar"),
-        w!("长截图"),
-        WS_POPUP,
-        x - pad,
-        y - pad,
-        bw + pad * 2,
-        bh + pad * 2,
-        None,
-        None,
-        Some(instance.into()),
-        None,
-    ) else {
+    let Ok(hwnd) = crate::bar::create(w!("CatHideLongBar"), w!("长截图"), Some(bar_proc),
+        POINT { x: x - pad, y: y - pad }, SIZE { cx: bw + pad * 2, cy: bh + pad * 2 }) else {
         let _ = tx.send(0);
         return;
     };
-    // Not in our own captures (nor in the grab of what is behind it).
-    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     render_bar(hwnd);
     SetTimer(Some(hwnd), 1, 150, None);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     let _ = tx.send(hwnd.0 as isize);
-    let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    crate::snip::window_loop();
     BAR.with(|b| *b.borrow_mut() = None);
 }
 
 /// Test builds: shows the bar alone under `area` (nothing scrolls), saves what it drew once to
 /// `TEST_OUT`, and closes after a moment.
-pub const TEST_OUT: &str = "E:/Projects/CatHide-Windows/.tools/shots/r2/long-bar.png";
+pub const TEST_OUT: &str = "long-bar.png";
 static TEST_DUMP: AtomicBool = AtomicBool::new(false);
 
 pub fn test_bar(area: RECT) {
@@ -270,110 +242,11 @@ pub fn test_bar(area: RECT) {
 unsafe fn render_bar(hwnd: HWND) {
     let Some((bw, bh, pad, s)) = BAR.with(|b| b.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale))) else { return };
     let dump = TEST_DUMP.swap(false, Ordering::Relaxed);
-    let pixels = paint_glass_bar(hwnd, bw, bh, pad, s, &|g, r, dark| {
+    crate::bar::paint(hwnd, bw, bh, pad, s, dump.then_some(TEST_OUT), |g, r, dark| {
         let n = TAKEN.load(Ordering::Relaxed);
         let layout = gp::RectF { X: r.left as f32, Y: r.top as f32, Width: (r.right - r.left) as f32, Height: (r.bottom - r.top) as f32 };
-        bar_text(g, &format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束"), layout, layout.Height * 0.36, if dark { 0xF5FFFFFF } else { 0xF01C1C1E }, true);
+        crate::bar::bar_text(g, &format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束"), layout, layout.Height * 0.36, if dark { 0xF5FFFFFF } else { 0xF01C1C1E }, true);
     });
-    if let (true, Some(out)) = (dump, pixels) {
-        if let Ok(png) = crate::encode_png((bw + pad * 2) as u32, (bh + pad * 2) as u32, &crate::glass::over_grey(&out)) {
-            let _ = std::fs::write(TEST_OUT, png);
-        }
-    }
-}
-
-/// A glass bar window's picture: glass made from what is behind it now, with a soft shadow;
-/// `draw` puts the content on it (GDI+ on the premultiplied pixels; the panel's rectangle and
-/// whether the theme is dark). Hands it to the layered window and returns the pixels.
-pub(crate) unsafe fn paint_glass_bar(hwnd: HWND, bw: i32, bh: i32, pad: i32, s: f32, draw: &dyn Fn(*mut gp::GpGraphics, RECT, bool)) -> Option<Vec<u8>> {
-    let mut wr = RECT::default();
-    let _ = GetWindowRect(hwnd, &mut wr);
-    let (px, py) = (wr.left + pad, wr.top + pad);
-    // What is behind, with room for the blur.
-    let m = crate::glass::reach(s);
-    let back_rect = RECT { left: px - m, top: py - m, right: px + bw + m, bottom: py + bh + m };
-    let back: Vec<u8> = grab(back_rect).iter().flat_map(|p| p.to_le_bytes()).collect();
-    let (gw, gh) = ((bw + m * 2) as usize, (bh + m * 2) as usize);
-    if back.len() != gw * gh * 4 {
-        return None;
-    }
-    let dark = crate::glass::dark();
-    let radius = bh as f32 / 2.0;
-    let glass = crate::glass::acrylic(&back, gw, gh, m as usize, m as usize, bw as usize, bh as usize, radius, s, dark);
-    // The window: the glass with a soft shadow around it.
-    let pixels = crate::glass::with_shadow(&glass, bw, bh, pad, radius, s);
-    drop(glass);
-    let (ww, wh) = (bw + pad * 2, bh + pad * 2);
-    let screen = GetDC(None);
-    let mem = CreateCompatibleDC(Some(screen));
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: ww, biHeight: -wh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let mut result = None;
-    if let Ok(bmp) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-        let old = SelectObject(mem, bmp.into());
-        let out = std::slice::from_raw_parts_mut(bits as *mut u8, (ww * wh * 4) as usize);
-        out.copy_from_slice(&pixels);
-        let mut image = std::ptr::null_mut();
-        if gp::GdipCreateBitmapFromScan0(ww, wh, ww * 4, 0x000E_200B, Some(bits as *mut u8), &mut image) == gp::Ok {
-            let mut g = std::ptr::null_mut();
-            gp::GdipGetImageGraphicsContext(image as *mut gp::GpImage, &mut g);
-            gp::GdipSetTextRenderingHint(g, gp::TextRenderingHintAntiAliasGridFit);
-            gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
-            draw(g, RECT { left: pad, top: pad, right: pad + bw, bottom: pad + bh }, dark);
-            gp::GdipDeleteGraphics(g);
-            gp::GdipDisposeImage(image as *mut gp::GpImage);
-        }
-        let size = SIZE { cx: ww, cy: wh };
-        let src = POINT::default();
-        let pos = POINT { x: wr.left, y: wr.top };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-        result = Some(out.to_vec());
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-    }
-    let _ = DeleteDC(mem);
-    ReleaseDC(None, screen);
-    result
-}
-
-/// One line of text on a glass bar, centred (or left-aligned) and centred vertically.
-pub(crate) unsafe fn bar_text(g: *mut gp::GpGraphics, text: &str, layout: gp::RectF, px: f32, argb: u32, centre: bool) {
-    let mut family = std::ptr::null_mut();
-    gp::GdipCreateFontFamilyFromName(windows::core::w!("Microsoft YaHei UI"), std::ptr::null_mut(), &mut family);
-    let mut font = std::ptr::null_mut();
-    gp::GdipCreateFont(family, px, 0, gp::UnitPixel, &mut font);
-    let mut format = std::ptr::null_mut();
-    gp::GdipCreateStringFormat(0x0000_1000, 0, &mut format); // no wrapping
-    gp::GdipSetStringFormatAlign(format, if centre { gp::StringAlignmentCenter } else { gp::StringAlignmentNear });
-    gp::GdipSetStringFormatLineAlign(format, gp::StringAlignmentCenter);
-    gp::GdipSetStringFormatTrimming(format, gp::StringTrimmingEllipsisCharacter);
-    let mut brush = std::ptr::null_mut();
-    gp::GdipCreateSolidFill(argb, &mut brush);
-    let text: Vec<u16> = text.encode_utf16().collect();
-    gp::GdipDrawString(g, windows::core::PCWSTR(text.as_ptr()), text.len() as i32, font, &layout, format, brush as *mut gp::GpBrush);
-    gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
-    gp::GdipDeleteStringFormat(format);
-    gp::GdipDeleteFont(font);
-    gp::GdipDeleteFontFamily(family);
-}
-
-/// A filled capsule (button) on a glass bar.
-pub(crate) unsafe fn pill(g: *mut gp::GpGraphics, r: gp::RectF, argb: u32) {
-    let d = r.Height;
-    let mut path = std::ptr::null_mut();
-    gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
-    gp::GdipAddPathArc(path, r.X, r.Y, d, d, 90.0, 180.0);
-    gp::GdipAddPathArc(path, r.X + r.Width - d, r.Y, d, d, 270.0, 180.0);
-    gp::GdipClosePathFigure(path);
-    let mut brush = std::ptr::null_mut();
-    gp::GdipCreateSolidFill(argb, &mut brush);
-    gp::GdipFillPath(g, brush as *mut gp::GpBrush, path);
-    gp::GdipDeleteBrush(brush as *mut gp::GpBrush);
-    gp::GdipDeletePath(path);
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -391,16 +264,6 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             STOP.store(true, Ordering::Relaxed);
             return LRESULT(0);
         }
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            return LRESULT(0);
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            return LRESULT(0);
-        }
-        _ => {}
+        _ => crate::bar::default_proc(hwnd, msg, wp, lp),
     }
-    DefWindowProcW(hwnd, msg, wp, lp)
 }

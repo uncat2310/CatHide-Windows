@@ -4,7 +4,6 @@
 use crate::detect::Rect;
 use crate::translate::{self, Paragraph};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 pub fn style(rgba: &[u8], w: u32, h: u32, p: &Paragraph, origin: (u32, u32)) -> Value {
     let (dx, dy) = (origin.0 as f32, origin.1 as f32);
@@ -40,30 +39,29 @@ pub fn read(mut rgba: Vec<u8>, w: u32, h: u32, origin: (u32, u32)) -> Result<Val
 }
 
 type BoxText = ([f32; 4], String, bool);
-fn key(r: &Rect) -> [u32; 4] { [r.x, r.y, r.w, r.h].map(f32::to_bits) }
-
 /// Group after seam reconciliation so the line after a hard tile cut can
 /// still continue its paragraph. Return indices instead of re-sending PNGs.
 pub fn plan(rows: Vec<BoxText>, requested: Option<&str>) -> Result<Value, String> {
     if rows.is_empty() { return Err("图里没有识别到文字".into()); }
-    let mut indices = HashMap::new();
+    let mut indices = Vec::with_capacity(rows.len());
     let mut items = Vec::new();
     let mut vertical = Vec::new();
     for (i, ([x, y, w, h], text, column)) in rows.into_iter().enumerate() {
         let r = Rect { x, y, w, h };
-        indices.insert(key(&r), i);
         if column {
-            vertical.push(Paragraph { rect: r, text, rows: 2, row_h: w, lines: vec![r], vertical: true });
+            vertical.push((Paragraph { rect: r, text, rows: 2, row_h: w, lines: vec![r], vertical: true }, vec![i]));
         } else {
+            indices.push(i);
             items.push((r, text));
         }
     }
-    let mut paragraphs = translate::paragraphs_from_rows(&items);
+    let mut paragraphs = translate::paragraphs_from_rows(&items, |p, rows| {
+        (p, rows.iter().map(|&i| indices[i]).collect::<Vec<_>>())
+    });
     paragraphs.extend(vertical);
-    let texts: Vec<_> = paragraphs.iter().map(|p| p.text.clone()).collect();
+    let texts: Vec<_> = paragraphs.iter().map(|(p, _)| p.text.clone()).collect();
     let (target, todo) = translate::work_for(&texts, requested)?;
-    let groups = paragraphs.into_iter().map(|p| {
-        let ids: Vec<_> = p.lines.iter().map(|r| indices[&key(r)]).collect();
+    let groups = paragraphs.into_iter().map(|(p, ids)| {
         json!({ "indices": ids, "text": p.text, "x": p.rect.x, "y": p.rect.y,
             "width": p.rect.w, "height": p.rect.h, "rowH": p.row_h, "vertical": p.vertical })
     }).collect::<Vec<_>>();
@@ -73,6 +71,21 @@ pub fn plan(rows: Vec<BoxText>, requested: Option<&str>) -> Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_boxes_keep_their_own_indices() {
+        let r = [24., 8092., 240., 20.];
+        let result = plan(vec![
+            (r, "Ticket counter.".into(), false),
+            (r, "入口".into(), true),
+            (r, "Station exit.".into(), false),
+        ], Some("zh")).unwrap();
+        let groups = result["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["indices"], json!([0]));
+        assert_eq!(groups[1]["indices"], json!([2]));
+        assert_eq!(groups[2]["indices"], json!([1]));
+    }
 
     #[test]
     fn across_seam_and_across_columns() {

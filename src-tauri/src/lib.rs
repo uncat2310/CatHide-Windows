@@ -17,6 +17,8 @@ mod elevate;
 #[cfg(windows)]
 mod glass;
 #[cfg(windows)]
+mod bar;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod long;
@@ -118,23 +120,46 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Writes an exported image. The bytes arrive as the raw request body, the destination (chosen by
-/// the user in a save dialog or folder picker) as a percent-encoded `x-path` header.
+/// Complete the new file beside the destination before replacing an existing export.
+fn save_export(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), String> {
+    use std::{fs, io, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let message = |e| format!("写入 {} 失败：{e}", path.display());
+    let (temp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".cathide-{}-{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(message(e)),
+        }
+    };
+    let result = write(&mut file);
+    drop(file);
+    result.and_then(|_| fs::rename(&temp, path)).map_err(|e| {
+        let _ = fs::remove_file(temp);
+        message(e)
+    })
+}
+
+fn save_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if data.is_empty() { return Err("没有可保存的内容".into()); }
+    save_export(path, |file| file.write_all(data))
+}
+
+fn export_request<'a>(request: &'a Request<'_>) -> Result<(PathBuf, &'a [u8]), String> {
+    let raw = request.headers().get("x-path").and_then(|v| v.to_str().ok()).ok_or("缺少保存路径")?;
+    let path = PathBuf::from(percent_decode(raw));
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("导出数据格式不对".into()) };
+    Ok((path, bytes))
+}
+
 #[tauri::command]
 fn write_file(request: Request) -> Result<(), String> {
-    let raw = request
-        .headers()
-        .get("x-path")
-        .and_then(|v| v.to_str().ok())
-        .ok_or("缺少保存路径")?;
-    let path = PathBuf::from(percent_decode(raw));
-    if !is_image(&path) {
-        return Err(format!("只能保存为图片文件：{}", path.display()));
-    }
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("导出数据格式不对".into());
-    };
-    std::fs::write(&path, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+    let (path, bytes) = export_request(&request)?;
+    if !is_image(&path) { return Err(format!("只能保存为图片文件：{}", path.display())); }
+    save_bytes(&path, bytes)
 }
 
 /// `dir/base.ext`, or `dir/base-2.ext`, `-3`… when that name is taken (batch export never overwrites).
@@ -176,6 +201,14 @@ fn test_only() -> Result<(), String> {
         return Err("只在测试时可用".into());
     }
     Ok(())
+}
+
+/// Keep UI test output in the test process's temporary directory.
+#[cfg(windows)]
+fn test_png(name: &str, png: Vec<u8>) {
+    if test_only().is_ok() {
+        let _ = std::fs::write(std::env::temp_dir().join(name), png);
+    }
 }
 
 /// Writes one of the app's small settings files, only when its content changed (no needless
@@ -237,18 +270,12 @@ struct PdfPageHeader {
 /// describing the pages, then their JPEGs back to back. Destination: percent-encoded `x-path` header.
 #[tauri::command]
 fn write_pdf(request: Request) -> Result<(), String> {
-    let raw = request.headers().get("x-path").and_then(|v| v.to_str().ok()).ok_or("缺少保存路径")?;
-    let path = PathBuf::from(percent_decode(raw));
-    if !is_pdf(&path) {
-        return Err(format!("只能保存为 PDF 文件：{}", path.display()));
-    }
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("导出数据格式不对".into());
-    };
+    let (path, bytes) = export_request(&request)?;
+    if !is_pdf(&path) { return Err(format!("只能保存为 PDF 文件：{}", path.display())); }
     let bad = || "页面数据不完整".to_string();
     let meta_len = u32::from_le_bytes(bytes.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
-    let pages: Vec<PdfPageHeader> = serde_json::from_slice(bytes.get(4..4 + meta_len).ok_or_else(bad)?).map_err(|e| e.to_string())?;
-    let mut at = 4 + meta_len;
+    let mut at = 4usize.checked_add(meta_len).ok_or_else(bad)?;
+    let pages: Vec<PdfPageHeader> = serde_json::from_slice(bytes.get(4..at).ok_or_else(bad)?).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(pages.len());
     for p in &pages {
         let end = at.checked_add(p.len).ok_or_else(bad)?;
@@ -257,7 +284,31 @@ fn write_pdf(request: Request) -> Result<(), String> {
         out.push(pdf::OutPage { jpeg, px_w: p.w, px_h: p.h, pt_w: p.pt_w, pt_h: p.pt_h });
     }
     if out.is_empty() || at != bytes.len() { return Err(bad()); }
-    std::fs::write(&path, pdf::write_image_pdf(&out)).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+    save_export(&path, |file| pdf::write_image_pdf(file, &out))
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn incomplete_exports_do_not_replace_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("cathide-export-{}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("示例.pdf");
+        save_bytes(&path, b"old").unwrap();
+        assert!(save_bytes(&path, b"").is_err());
+        assert!(save_export(&path, |f| {
+            f.write_all(b"partial")?;
+            Err(std::io::Error::other("test write failed"))
+        }).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        save_bytes(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }
 
 /// While the window is minimised, ask WebView2 to give back what memory it can (caches, GPU
@@ -1249,7 +1300,7 @@ fn handle_shot(app: &AppHandle, action: snip::Action, shot: snip::Shot, previous
             let early = app.clone();
             std::thread::spawn(move || drop(long_window(&early)));
             long::capture(area, move |result| match result {
-                Ok((rgba, w, h, note)) => show_long(&app, rgba, w, h, note),
+                Ok((rgba, w, h, pane, note)) => show_long(&app, rgba, w, h, pane, note),
                 Err(e) => report_shot_error(&app, "长截图失败", Err(e.into())),
             });
         }
@@ -1415,9 +1466,10 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
                 }
             });
             let opts = record::Options { quality, system_audio: sound, mic: false, countdown: 0, cursor: true };
-            let done = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts)?;
+            let result = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts);
             let used = cpu() - before;
             decoy.store(false, std::sync::atomic::Ordering::SeqCst);
+            let done = result?;
             Ok(serde_json::json!({ "active": active, "steps": steps.join(" "), "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
         })
         .await;
@@ -1442,6 +1494,7 @@ struct LongShot {
     w: u32,
     h: u32,
     preview: Vec<u8>,
+    pane: (u32, u32),
     full_preview: bool,
     note: &'static str,
 }
@@ -1556,7 +1609,7 @@ fn shrink(rgba: &[u8], w: u32, h: u32, (kx, ky): (u32, u32)) -> (Vec<u8>, u32, u
 
 /// Only encode a second, full-size PNG if the user actually requests it.
 #[cfg(windows)]
-fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32, note: &'static str) {
+fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32, pane: (u32, u32), note: &'static str) {
     static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let steps = preview_steps(w, h);
     let full_preview = steps == (1, 1);
@@ -1572,7 +1625,7 @@ fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32, note: &'static str)
     };
     if let Some(win) = long_window(app) {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *LONG.lock().unwrap() = Some(Arc::new(LongShot { id, rgba: Arc::new(rgba), w, h, preview, note, full_preview }));
+        *LONG.lock().unwrap() = Some(Arc::new(LongShot { id, rgba: Arc::new(rgba), w, h, preview, pane, note, full_preview }));
         let _ = win.emit_to("long", "long-ready", ());
         let _ = win.unminimize();
         let _ = win.show();
@@ -1582,15 +1635,17 @@ fn show_long(app: &AppHandle, rgba: Vec<u8>, w: u32, h: u32, note: &'static str)
     }
 }
 
-/// Little-endian width, height, snapshot ID, UTF-8 note length, then the note and preview PNG.
+/// Little-endian width, height, snapshot ID, UTF-8 note length, left & right edges, then the note and preview PNG.
 #[tauri::command]
 fn long_image() -> Result<Response, String> {
     let l = LONG.lock().unwrap().clone().ok_or("没有长截图")?;
-    let mut body = Vec::with_capacity(16 + l.note.len() + l.preview.len());
+    let mut body = Vec::with_capacity(24 + l.note.len() + l.preview.len());
     body.extend_from_slice(&l.w.to_le_bytes());
     body.extend_from_slice(&l.h.to_le_bytes());
     body.extend_from_slice(&l.id.to_le_bytes());
     body.extend_from_slice(&(l.note.len() as u32).to_le_bytes());
+    body.extend_from_slice(&l.pane.0.to_le_bytes());
+    body.extend_from_slice(&l.pane.1.to_le_bytes());
     body.extend_from_slice(l.note.as_bytes());
     body.extend_from_slice(&l.preview);
     Ok(Response::new(body))
@@ -1605,7 +1660,7 @@ fn long_test_show(app: AppHandle, request: Request<'_>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let rgba = rgba.clone();
-        std::thread::spawn(move || show_long(&app, rgba, w, h, ""));
+        std::thread::spawn(move || show_long(&app, rgba, w, h, (0, w), ""));
     }
     #[cfg(not(windows))]
     let _ = (app, rgba, w, h);
@@ -1656,9 +1711,7 @@ fn save_shot(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
         dialog = dialog.set_directory(dir);
     }
     if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
-        let result = encode_png(width, height, rgba).and_then(|png| {
-            std::fs::write(&path, png).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
-        });
+        let result = encode_png(width, height, rgba).and_then(|png| save_bytes(&path, &png));
         if result.is_ok() {
             if let Some(dir) = path.parent() {
                 save_data(shot_dir_file(app), dir.to_string_lossy().as_bytes());
@@ -1836,7 +1889,7 @@ struct Prefs {
     admin_hotkeys: bool,
     /// The exe the helper's scheduled task starts (it must be this one).
     admin_exe: String,
-    /// 录屏画质: 0 小文件, 1 标准, 2 清晰, 3 2K 60, 4 2K 120.
+    /// Index into the recording preset table.
     rec_quality: u8,
     /// 录屏声音: what the speakers play, and / or the microphone.
     rec_system: bool,
@@ -1951,7 +2004,9 @@ struct PrefsState {
     /// 在管理员窗口里也能用快捷键.
     #[serde(rename = "adminHotkeys")]
     admin_hotkeys: bool,
-    /// 录屏: 画质 0–2 and which sound.
+    #[cfg(windows)]
+    #[serde(rename = "recProfiles")]
+    rec_profiles: [(u32, u32, u32); 5],
     #[serde(rename = "recQuality")]
     rec_quality: u8,
     #[serde(rename = "recSystem")]
@@ -1987,7 +2042,10 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     #[cfg(not(windows))]
     let admin_hotkeys = false;
     let rec_dir = APP.get().and_then(|app| record_dir(app, p)).map(|d| d.display().to_string()).unwrap_or_default();
-    PrefsState { tray: p.tray, autostart, auto_update: p.auto_update, background_install: p.auto_update && p.background_install, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, snip_keys: snip_keys_of(p), version }
+    PrefsState {
+        #[cfg(windows)]
+        rec_profiles: record::profiles(p.rec_system || p.rec_mic),
+        tray: p.tray, autostart, auto_update: p.auto_update, background_install: p.auto_update && p.background_install, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, snip_keys: snip_keys_of(p), version }
 }
 
 /// Turns 在管理员窗口里也能用快捷键 on (asks for administrator rights once, to create the
@@ -2476,7 +2534,7 @@ fn native_glass_test(what: String) -> Result<(), String> {
         } else if what == "menu" {
             menu::test(None, menu::TEST_OUT);
         } else if what == "tray" {
-            menu::test(Some(tray_entries()), "E:/Projects/CatHide-Windows/.tools/shots/r2/tray-menu.png");
+            menu::test(Some(tray_entries()), "tray-menu.png");
         } else if what == "record" {
             use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
             let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -2992,7 +3050,7 @@ mod screenshot_tests {
 
     #[test]
     fn long_shot_keeps_exact_rows_and_shares_the_uncut_source() {
-        let shot = LongShot { id: 1, rgba: Arc::new((0..60).collect()), w: 3, h: 5, preview: vec![], full_preview: false, note: "" };
+        let shot = LongShot { id: 1, rgba: Arc::new((0..60).collect()), w: 3, h: 5, preview: vec![], pane: (0, 3), full_preview: false, note: "" };
         let (all, h) = shot.crop(&[(0, 5)], (0, 3)).unwrap();
         assert_eq!(h, 5);
         assert!(Arc::ptr_eq(&shot.rgba, &all));

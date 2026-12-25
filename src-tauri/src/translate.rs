@@ -105,11 +105,18 @@ fn language_name(code: &str) -> &'static str {
 
 /// The text's own language, by script: kana → Japanese, hangul → Korean, mostly Han → Chinese.
 fn source_of(text: &str) -> &'static str {
-    let count = |f: fn(u32) -> bool| text.chars().filter(|&c| f(c as u32)).count();
-    let kana = count(|c| matches!(c, 0x3040..=0x30FF));
-    let hangul = count(|c| matches!(c, 0xAC00..=0xD7AF | 0x1100..=0x11FF));
-    let han = count(|c| matches!(c, 0x3400..=0x4DBF | 0x4E00..=0x9FFF));
-    let letters = text.chars().filter(|c| c.is_alphabetic()).count().max(1);
+    if text.is_ascii() { return "en"; }
+    let (mut kana, mut hangul, mut han, mut letters) = (0usize, 0usize, 0usize, 0usize);
+    for c in text.chars() {
+        match c as u32 {
+            0x3040..=0x30FF => kana += 1,
+            0xAC00..=0xD7AF | 0x1100..=0x11FF => hangul += 1,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF => han += 1,
+            _ => {}
+        }
+        letters += usize::from(c.is_alphabetic());
+    }
+    let letters = letters.max(1);
     if kana * 20 >= letters { "ja" } else if hangul * 10 >= letters { "ko" } else if han * 10 >= letters * 3 { "zh" } else { "en" }
 }
 
@@ -427,37 +434,52 @@ pub(crate) fn row_items(lines: &[crate::detect::Line]) -> Vec<(crate::detect::Re
 }
 
 fn horizontal_paragraphs(lines: &[crate::detect::Line]) -> Vec<Paragraph> {
-    paragraphs_from_rows(&row_items(lines))
+    paragraphs_from_rows(&row_items(lines), |paragraph, _| paragraph)
 }
 
-pub(crate) fn paragraphs_from_rows(texts: &[(crate::detect::Rect, String)]) -> Vec<Paragraph> {
+/// Pass through the original row indices. Overlapping tile boundaries can
+/// yield two rows with identical boxes, so geometry alone is not an ID.
+pub(crate) fn paragraphs_from_rows<T>(texts: &[(crate::detect::Rect, String)], mut emit: impl FnMut(Paragraph, &[usize]) -> T) -> Vec<T> {
     use crate::detect::Rect;
 
     // 3. Columns: a row joins the column right above it when they overlap sideways and sit close
     //    (a chat's contact list and its messages, a page's two columns stay apart).
     let mut order: Vec<usize> = (0..texts.len()).collect();
     order.sort_by(|&a, &b| texts[a].0.y.total_cmp(&texts[b].0.y));
+    let max_h = texts.iter().map(|r| r.0.h).fold(0f32, f32::max);
     let mut columns: Vec<Vec<usize>> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
     for i in order {
         let r = texts[i].0;
-        let column = columns.iter_mut().filter(|c| {
-            let o = texts[*c.last().unwrap()].0;
+        let tail = |j: usize| texts[*columns[j].last().unwrap()].0;
+        // Rows arrive top to bottom. Once even the tallest possible row
+        // cannot bridge the gap, the column can never be extended again.
+        if active.len() > 8 {
+            active.retain(|&j| {
+                let o = tail(j);
+                r.y - (o.y + o.h) < 3.5 * max_h
+            });
+        }
+        let column = active.iter().rfind(|&&j| {
+            let o = tail(j);
             let overlap = (r.x + r.w).min(o.x + o.w) - r.x.max(o.x);
             overlap > 0.0 && r.y - (o.y + o.h) < 3.5 * r.h.max(o.h)
-        }).last();
-        match column {
-            Some(c) => c.push(i),
-            None => columns.push(vec![i]),
+        });
+        if let Some(&j) = column {
+            columns[j].push(i);
+        } else {
+            active.push(columns.len());
+            columns.push(vec![i]);
         }
     }
-    // Columns side by side read left to right; otherwise top to bottom.
-    columns.sort_by(|a, b| texts[a[0]].0.y.total_cmp(&texts[b[0]].0.y));
 
-    // 4. Paragraphs within a column: a wrapped row continues on the next.
-    let mut out: Vec<Paragraph> = Vec::new();
+    // Columns already follow the sorted order of their first row.
+    let mut out = Vec::new();
     for column in &columns {
         let widest = column.iter().map(|&i| texts[i].0.w).fold(0.0f32, f32::max);
         let right = column.iter().map(|&i| texts[i].0.x + texts[i].0.w).fold(f32::MIN, f32::max);
+        let mut paragraph: Option<Paragraph> = None;
+        let mut start = 0;
         for (k, &i) in column.iter().enumerate() {
             let (r, t) = &texts[i];
             let wraps = k > 0 && {
@@ -477,7 +499,7 @@ pub(crate) fn paragraphs_from_rows(texts: &[(crate::detect::Rect, String)]) -> V
                 // …and in the same language: a Japanese line over a Korean one are two paragraphs.
                 p.w >= 0.72 * widest && !ends && !fits && !item && gap < 0.9 * p.h.max(r.h) && (r.x - p.x).abs() < 1.5 * p.h && source_of(pt) == source_of(t)
             };
-            match out.last_mut() {
+            match paragraph.as_mut() {
                 Some(para) if wraps => {
                     let spaced = |c: char| !is_cjk(c) || matches!(c as u32, 0xAC00..=0xD7AF);
                     let latin = para.text.chars().last().is_some_and(spaced) && t.chars().next().is_some_and(spaced);
@@ -492,9 +514,14 @@ pub(crate) fn paragraphs_from_rows(texts: &[(crate::detect::Rect, String)]) -> V
                     para.rows += 1;
                     para.lines.push(*r);
                 }
-                _ => out.push(Paragraph { rect: *r, text: t.clone(), rows: 1, row_h: type_height(r.h, t), lines: vec![*r], vertical: false }),
+                _ => {
+                    if let Some(prev) = paragraph.take() { out.push(emit(prev, &column[start..k])); }
+                    start = k;
+                    paragraph = Some(Paragraph { rect: *r, text: t.clone(), rows: 1, row_h: type_height(r.h, t), lines: vec![*r], vertical: false });
+                }
             }
         }
+        if let Some(prev) = paragraph { out.push(emit(prev, &column[start..])); }
     }
     out
 }

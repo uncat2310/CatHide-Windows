@@ -57,3 +57,22 @@ export const DEFAULT_BRUSH = 32;
 export const DEFAULT_ERASER = 16;
 export const ERASER_PRESETS = [4, 8, 16, 32, 64] as const;
 export const clampBrush = (n: number) => Math.max(MIN_BRUSH, Math.min(MAX_BRUSH, Math.round(n)));
+
+// ~128 MiB of mipmapped RGBA source textures. Never reduce the active image to
+// make room for speculative loads. Only keep the previous page if already loaded.
+export function residentImages(
+  pages: readonly { id: string; texWidth: number; texHeight: number; tex: unknown }[], current: number,
+) {
+  const keep = new Set<string>();
+  let budget = 24 * 1024 * 1024;
+  if (!pages[current]) return keep;
+  for (const i of [current, current + 1, current - 1]) {
+    const p = pages[i];
+    if (!p || (i < current && !p.tex)) continue;
+    const pixels = p.texWidth * p.texHeight;
+    if (i !== current && pixels > budget) continue;
+    keep.add(p.id);
+    budget -= pixels;
+  }
+  return keep;
+}

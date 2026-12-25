@@ -61,7 +61,23 @@ struct Picture<'a> {
     w: usize,
     h: usize,
 }
-impl Picture<'_> {
+impl<'a> Picture<'a> {
+    fn from_bgra(pixels: &'a [u8], width: u32, height: u32) -> Option<Self> {
+        let (w, h) = (width as usize, height as usize);
+        if w < 28 || h < 24 || w.checked_mul(h)?.checked_mul(4)? != pixels.len() { return None; }
+        Some(Self { pixels, w, h })
+    }
+
+    fn columns(&self) -> Vec<usize> {
+        rules(self.w, self.h, |x, y| self.tone(x, y))
+    }
+
+    fn rows(&self) -> Vec<usize> {
+        let mut ys = rules(self.h, self.w, |y, x| self.tone(x, y));
+        header_edges(self, &mut ys);
+        ys
+    }
+
     fn tone(&self, x: usize, y: usize) -> i32 {
         let p = (y * self.w + x) * 4;
         (self.pixels[p] as i32 + 2 * self.pixels[p + 1] as i32 + self.pixels[p + 2] as i32) / 4
@@ -147,17 +163,9 @@ fn header_edges(p: &Picture, ys: &mut Vec<usize>) {
 }
 
 fn ruled(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Option<(Cells, Vec<Review>)> {
-    if w < 28 || h < 24 {
-        return None;
-    }
-    let p = Picture {
-        pixels: bgra,
-        w: w as usize,
-        h: h as usize,
-    };
-    let xs = rules(p.w, p.h, |x, y| p.tone(x, y));
-    let mut ys = rules(p.h, p.w, |y, x| p.tone(x, y));
-    header_edges(&p, &mut ys);
+    let p = Picture::from_bgra(bgra, w, h)?;
+    let xs = p.columns();
+    let mut ys = p.rows();
     let flat = if (3..=MAX_COLS + 1).contains(&xs.len()) {
         if ys.len() >= 3 {
             return grid(&p, &xs, &ys, dir, 2);
@@ -522,25 +530,15 @@ pub fn read(
 /// Vision providers return strings without boxes. Require grid lines in the
 /// original pixels to independently confirm the row and column count.
 pub fn review_vision(bgra: &[u8], w: u32, h: u32, cells: &mut Cells) -> Vec<Review> {
-    if w < 28
-        || h < 24
-        || w as u64 * h as u64 > 16_000_000
-        || !cells.iter().flatten().any(|v| glyph::code(v))
-    {
+    let Some(p) = Picture::from_bgra(bgra, w, h) else { return Vec::new() };
+    if w as u64 * h as u64 > 16_000_000 || !cells.iter().flatten().any(|v| glyph::code(v)) {
         return Vec::new();
     }
-    let p = Picture {
-        pixels: bgra,
-        w: w as usize,
-        h: h as usize,
-    };
-    let xs = rules(p.w, p.h, |x, y| p.tone(x, y));
+    let xs = p.columns();
     if xs.len() != cells[0].len() + 1 {
         return Vec::new();
     }
-    let mut ys = rules(p.h, p.w, |y, x| p.tone(x, y));
-    header_edges(&p, &mut ys);
-    glyph::review(&p, &xs, &ys, cells, None)
+    glyph::review(&p, &xs, &p.rows(), cells, None)
 }
 
 /// A plain transcript stays editable text. Only a complete rectangular matrix
@@ -719,7 +717,7 @@ pub async fn save_table(app: tauri::AppHandle, cells: Cells) -> Result<bool, Str
             return Err("请使用 .xlsx 文件扩展名".into());
         }
         let data = workbook(&cells).map_err(|e| e.to_string())?;
-        std::fs::write(path, data).map_err(|e| format!("保存失败，请检查文件是否已打开。{e}"))?;
+        crate::save_bytes(&path, &data)?;
         Ok(true)
     })
     .await
@@ -728,6 +726,15 @@ pub async fn save_table(app: tauri::AppHandle, cells: Cells) -> Result<bool, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn truncated_table_input_is_not_indexed() {
+        assert!(Picture::from_bgra(&[0; 99], 60, 40).is_none());
+        assert!(Picture::from_bgra(&[], u32::MAX, u32::MAX).is_none());
+        assert!(Picture::from_bgra(&[255; 28 * 24 * 4], 28, 24).is_some());
+        let mut cells = vec![vec!["0123".into()]];
+        assert!(review_vision(&[], 60, 40, &mut cells).is_empty());
+    }
+
     fn cell(x: f32, y: f32, text: &str) -> Line {
         Line {
             words: vec![crate::detect::Word {

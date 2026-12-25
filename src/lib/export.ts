@@ -1,9 +1,11 @@
+import { imageBlob } from "./imageEncoder";
+import { renderPage } from "./pdf";
 import { invoke } from "@tauri-apps/api/core";
 import type { MaskCompositor } from "../engine/mask";
 import { preferredFormat } from "./capture";
 import type { GlassRenderer } from "../engine/renderer";
-import { pixelCrop } from "./crop";
-import { blurRadius, blockSize, inStrip, isInk } from "./strokes";
+import { isFullCrop, pixelCrop } from "./crop";
+import { blurRadius, blockSize, isInk, stripPlan } from "./strokes";
 import { embedExif } from "./exif";
 import type { ImageItem } from "./images";
 import { bakeInPlace, requireTranslation, type InPlace } from "./inplace";
@@ -68,28 +70,81 @@ export function exportBaseName(item: ImageItem) {
  */
 export async function renderAndEncode(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, format: ExportFormat, exif: Uint8Array | null = null): Promise<Uint8Array> {
   const out = renderOutput(c, item, format === "jpeg");
-  // Re-encoding through a canvas writes only pixels, so the source metadata is dropped unless
-  // the user chose to keep it, in which case the (orientation-corrected) EXIF block is put back.
-  return encodeCanvas(out, format, exif);
+  try { return await encodeCanvas(out, format, exif); }
+  finally { out.width = 0; }
+}
+
+/** Unmodified PDF pages already have a white background from Windows.Data.Pdf. */
+export async function encodePlainPage(item: ImageItem) {
+  const { doc, texWidth: w, texHeight: h } = item;
+  if (!doc || item.strokes.length || item.rotation || !isFullCrop(item.crop)) throw new Error("页面已修改");
+  requireTranslation(item.id, undefined);
+  const bitmap = await renderPage(doc.pdf, doc.page, w, h);
+  const out = new OffscreenCanvas(w, h);
+  try {
+    const renderer = out.getContext("bitmaprenderer");
+    if (renderer) renderer.transferFromImageBitmap(bitmap);
+    else out.getContext("2d")!.drawImage(bitmap, 0, 0);
+    return await encodeCanvas(out, "jpeg", null);
+  } finally {
+    bitmap.close();
+    out.width = 0;
+  }
 }
 
 async function encodeCanvas(out: OffscreenCanvas, format: ExportFormat, exif: Uint8Array | null) {
-  const blob = await out.convertToBlob(format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
+  const blob = await imageBlob(out, format === "jpeg" ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
   const bytes = new Uint8Array(await blob.arrayBuffer());
   return exif ? embedExif(bytes, format, exif) : bytes;
 }
 
-/** The masked image at full size, rotated and cropped, on a canvas (`white`: no transparency). */
-/** `inPlace`: with the 原位翻译 translations shown on it (not when reading the text to translate). */
-export function renderOutput(c: MaskCompositor, item: ImageItem & { tex: WebGLTexture }, white = false, inPlace = true): OffscreenCanvas {
-  const w = item.texWidth;
-  const h = item.texHeight;
-  const px = c.renderFull(item, item.strokes);
+type TexturedImage = ImageItem & { tex: WebGLTexture };
+
+/** Read the masked selection, never the original pixels under a redaction.
+ * Opaque, upright screenshots are already in IPC order after WebGL readback.
+ * Keep canvas alpha normalization for transparent images (including hidden RGB). */
+export function readOutput(c: MaskCompositor, item: TexturedImage, inPlace = false) {
+  const pixels = c.renderFull(item, item.strokes);
+  const { texWidth: width, texHeight: height } = item;
+  if (!inPlace && !item.rotation) {
+    const crop = pixelCrop(width, height, 0, item.crop);
+    if (crop.width === width && crop.height === height) {
+      // AND the alpha bytes in eight-pixel groups. Keep the canvas conversion
+      // for any transparency so hidden RGB values never reach an OCR reader.
+      const rgba = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
+      let i = 0, alpha = -1;
+      for (; i + 7 < rgba.length && alpha >>> 24 === 255; i += 8) {
+        alpha &= rgba[i] & rgba[i+1] & rgba[i+2] & rgba[i+3] & rgba[i+4] & rgba[i+5] & rgba[i+6] & rgba[i+7];
+      }
+      for (; i < rgba.length && alpha >>> 24 === 255; i++) alpha &= rgba[i];
+      if (alpha >>> 24 === 255) return { pixels, width, height };
+    }
+  }
+  const out = outputFromPixels(pixels, item, false, inPlace);
+  try {
+    const data = out.getContext("2d")!.getImageData(0, 0, out.width, out.height);
+    return { pixels: new Uint8Array(data.data.buffer), width: out.width, height: out.height };
+  } finally { out.width = 0; }
+}
+
+export function renderOutput(c: MaskCompositor, item: TexturedImage, white = false): OffscreenCanvas {
+  return outputFromPixels(c.renderFull(item, item.strokes), item, white, true);
+}
+
+function outputFromPixels(px: Uint8Array, item: ImageItem, white: boolean, inPlace: boolean) {
+  const { texWidth: w, texHeight: h } = item;
   const full = new OffscreenCanvas(w, h);
   full.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), w, h), 0, 0);
-
-  // Rotate, then crop (both non-destructive until here).
-  return cropCanvas(full, item, white, inPlace);
+  const crop = pixelCrop(w, h, item.rotation, item.crop);
+  let result = full;
+  if (white || item.rotation || crop.width !== w || crop.height !== h) {
+    const { out, g } = outputCanvas(full, item, white);
+    g.drawImage(full, 0, 0);
+    full.width = 0;
+    result = out;
+  }
+  if (inPlace) bakeInPlace(result, item.id);
+  return result;
 }
 
 /** Limit extra decoding to images within the long-capture budget. */
@@ -102,9 +157,9 @@ export function canUseSourcePixels(item: ImageItem, maxTextureSize: number) {
 /** A long page can exceed the GPU limit even when only a few rows are kept.
  * Composite overlapping strips at original resolution. The overlap feeds the
  * Gaussian kernel and mosaic samples, but is never written to the result. */
-async function drawStrips(
+function stripRenderer(
   renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem,
-  bitmap: ImageBitmap, out: OffscreenCanvasRenderingContext2D, first: number, end: number,
+  bitmap: ImageBitmap,
 ) {
   const { width, height, strokes } = item;
   let overlap = 0;
@@ -115,66 +170,95 @@ async function drawStrips(
   }
   const step = Math.min(2048, renderer.maxTextureSize - 2 * overlap, Math.floor(4_000_000 / width));
   if (step < 1) throw new Error("图片超出显卡限制");
-  const strip = new OffscreenCanvas(width, Math.min(height, step + 2 * overlap));
-  const ctx = strip.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("无法绘制长图");
-  const gl = renderer.gl;
-  try {
-    for (let row = first; row < end; row += step) {
-      const count = Math.min(step, end - row);
-      const top = Math.max(0, row - overlap);
-      const rows = Math.min(height, row + count + overlap) - top;
-      if (strip.height !== rows) strip.height = rows;
-      ctx.globalCompositeOperation = "copy";
-      ctx.drawImage(bitmap, 0, top, width, rows, 0, 0, width, rows);
-      const tex = renderer.createImageTexture(strip);
-      try {
-        const px = compositor.renderFull(
-          { tex, texWidth: width, texHeight: rows, width, height, stripTop: top },
-          strokes.map(s => inStrip(s, top)),
+  const select = stripPlan(strokes, height);
+  let texture: WebGLTexture | undefined;
+  let pixels: Uint8Array<ArrayBuffer> | undefined;
+  let strip: OffscreenCanvas | undefined;
+  return {
+    async draw(out: OffscreenCanvasRenderingContext2D, first: number, end: number) {
+      for (let row = first; row < end; row += step) {
+        const count = Math.min(step, end - row);
+        const top = Math.max(0, row - overlap);
+        const rows = Math.min(height, row + count + overlap) - top;
+        const layers = select(top, rows);
+        if (!layers.masks.length && !layers.ink.length) {
+          out.drawImage(bitmap, 0, row, width, count, 0, row, width, count);
+          continue;
+        }
+        strip ??= new OffscreenCanvas(width, rows);
+        if (strip.height !== rows) {
+          strip.height = rows;
+          if (texture) renderer.deleteTexture(texture);
+          texture = pixels = undefined;
+        }
+        const ctx = strip.getContext("2d", { willReadFrequently: true });
+        if (!ctx) throw new Error("无法绘制长图");
+        ctx.globalCompositeOperation = "copy";
+        ctx.drawImage(bitmap, 0, top, width, rows, 0, 0, width, rows);
+        texture = renderer.createImageTexture(strip, false, texture);
+        pixels ??= new Uint8Array(width * rows * 4);
+        compositor.renderFull(
+          { tex: texture, texWidth: width, texHeight: rows, width, height, stripTop: top }, layers, pixels,
         );
-        // A graphics error must not produce a partly redacted export.
-        if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw new Error("长图合成失败，请重试");
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), width, rows), 0, 0);
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer), width, rows), 0, 0);
         out.drawImage(strip, 0, row - top, width, count, 0, row, width, count);
-      } finally {
-        renderer.deleteTexture(tex);
+        if (row + step < end) await new Promise<void>(resolve => setTimeout(resolve, 0));
       }
-      if (row + step < end) await new Promise<void>(resolve => setTimeout(resolve, 0));
-    }
+    },
+    close() {
+      if (texture) renderer.deleteTexture(texture);
+      if (strip) strip.width = 0;
+    },
+  };
+}
+
+/** One decode and one set of scratch textures per job. Both consumers see
+ * the same rotated, cropped, redacted pixels, including strip boundaries. */
+async function withSource<T>(
+  renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, source: Blob,
+  consume: (draw: (white: boolean, tile?: Tile) => Promise<OffscreenCanvas>) => Promise<T>,
+) {
+  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
+  let strips: ReturnType<typeof stripRenderer> | undefined;
+  try {
+    if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
+    if (item.strokes.length) strips = stripRenderer(renderer, compositor, item, bitmap);
+    return await consume(async (white, tile) => {
+      const { out, g, first, end } = outputCanvas(bitmap, item, white, tile);
+      try {
+        if (strips) await strips.draw(g, first, end);
+        else g.drawImage(bitmap, 0, 0);
+        return out;
+      } catch (e) {
+        out.width = 0;
+        throw e;
+      }
+    });
   } finally {
-    strip.width = 0;
+    strips?.close();
+    bitmap.close();
   }
 }
 
-/** Decode once. Only masked, cropped pixels are handed to the OCR reader.
- * The overlap for OCR is independent of the blur/mosaic kernel overlap. */
 export async function readSourceTiles<T>(
   renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, tiles: Tile[],
   active: () => boolean, read: (pixels: Uint8Array, tile: Tile) => Promise<T>,
 ) {
-  const bitmap = await createImageBitmap(item.source!, { imageOrientation: "from-image" });
-  try {
-    if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
+  if (!active()) throw new Error("翻译已取消");
+  return withSource(renderer, compositor, item, item.source!, async draw => {
     const results: T[] = [];
     for (const tile of tiles) {
       if (!active()) throw new Error("翻译已取消");
-      const { out, g, first, end } = outputCanvas(bitmap, item, false, tile);
+      const out = await draw(false, tile);
+      let pixels: Uint8Array;
       try {
-        if (item.strokes.length) await drawStrips(renderer, compositor, item, bitmap, g, first, end);
-        else g.drawImage(bitmap, 0, 0);
-        const { data } = g.getImageData(0, 0, out.width, out.height);
-        out.width = 0;
         if (!active()) throw new Error("翻译已取消");
-        results.push(await read(new Uint8Array(data.buffer), tile));
-      } finally {
-        out.width = 0;
-      }
+        pixels = new Uint8Array(out.getContext("2d")!.getImageData(0, 0, out.width, out.height).data.buffer);
+      } finally { out.width = 0; }
+      results.push(await read(pixels, tile));
     }
     return results;
-  } finally {
-    bitmap.close();
-  }
+  });
 }
 
 /** Keep original pixels while baking the same live translation the user saw. */
@@ -183,22 +267,14 @@ export async function encodeSourceCrop(
   format: ExportFormat, exif: Uint8Array | null, expected: InPlace | undefined,
 ) {
   requireTranslation(item.id, expected);
-  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
-  try {
-    if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
-    const { out, g, first, end } = outputCanvas(bitmap, item, format === "jpeg");
+  return withSource(renderer, compositor, item, source, async draw => {
+    const out = await draw(format === "jpeg");
     try {
-      if (item.strokes.length) await drawStrips(renderer, compositor, item, bitmap, g, first, end);
-      else g.drawImage(bitmap, 0, 0);
       requireTranslation(item.id, expected);
       bakeInPlace(out, item.id);
       return await encodeCanvas(out, format, exif);
-    } finally {
-      out.width = 0;
-    }
-  } finally {
-    bitmap.close();
-  }
+    } finally { out.width = 0; }
+  });
 }
 
 function outputCanvas(full: OffscreenCanvas | ImageBitmap, item: ImageItem, white: boolean, tile?: Region) {
@@ -219,18 +295,6 @@ function outputCanvas(full: OffscreenCanvas | ImageBitmap, item: ImageItem, whit
   const [a, b, c, d, tx, ty] = transforms[item.rotation];
   g.setTransform(a, b, c, d, tx - x, ty - y);
   return { out, g, first, end };
-}
-
-function cropCanvas(full: OffscreenCanvas, item: ImageItem, white: boolean, inPlace: boolean) {
-  const { x, y, width, height } = pixelCrop(full.width, full.height, item.rotation, item.crop);
-  if (!white && !item.rotation && !x && !y && width === full.width && height === full.height) {
-    if (inPlace) bakeInPlace(full, item.id);
-    return full;
-  }
-  const { out, g } = outputCanvas(full, item, white);
-  g.drawImage(full, 0, 0);
-  if (inPlace) bakeInPlace(out, item.id);
-  return out;
 }
 
 export async function writeFile(path: string, bytes: Uint8Array) {

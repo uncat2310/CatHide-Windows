@@ -10,11 +10,13 @@ import { useSnipHotkey } from "../lib/snipHotkey";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import { Combo } from "./Combo";
 
-const REC_QUALITY = ["小文件 · 每分钟约 8 MB", "标准 · 每分钟约 19 MB", "清晰 · 60 帧 · 每分钟约 38 MB", "2K · 60 帧 · 每分钟约 60 MB", "2K · 120 帧 · 每分钟约 90 MB"];
+function profileLabel(value: string) {
+  return <span className="rec-profile">{value.split(" · ").map(text => <span key={text}>{text}</span>)}</span>;
+}
 /** Index: 1 = system sound, 2 = microphone. */
-const REC_SOUND = ["不录声音", "只录系统声音", "只录麦克风", "系统声音和麦克风"];
-const REC_COUNTDOWN: [number, string][] = [[0, "不倒计时"], [3, "3 秒"], [5, "5 秒"], [10, "10 秒"]];
-const REC_CURSOR = ["显示鼠标指针", "显示指针和点击效果", "不显示鼠标指针"];
+const REC_SOUND = ["静音", "系统声音", "麦克风", "系统声音与麦克风"];
+const REC_COUNTDOWN: [number, string][] = [[0, "关闭"], [3, "3 秒"], [5, "5 秒"], [10, "10 秒"]];
+const REC_CURSOR = ["显示", "显示指针与点击效果", "隐藏"];
 /** A long folder path as its drive and last two folders ("C:\…\Videos\猫猫藏藏"): the end is what tells folders apart. */
 /** What the 保存位置 drop-down offers (it shows the folder itself). */
 const REC_DIR_OPEN = "在资源管理器里打开";
@@ -60,6 +62,8 @@ const toolKeys = [
 ] as const;
 
 export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, newVersion, onUpdateStarted, onWelcome, onClose }: Props) {
+  const profiles = prefs.recProfiles.map(([height, fps, mb]) =>
+    `${height === 1440 ? "2K" : height + "p"} · ${fps} fps · 约 ${mb} MB/分钟`);
   const [page, setPage] = useState<Page>("general");
   const [translationOpened, setTranslationOpened] = useState(false);
   const dialog = useDialogFocus<HTMLDivElement>('[aria-selected="true"]');
@@ -315,11 +319,12 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
               <div className="sc-card">
                 <div className="switch-row">
                   <span>
-                    画质
-                    <Help>帧率不超过屏幕刷新率。</Help>
+                    录屏画质
+                    <Help>2K 为 2560 × 1440。较小选区保留原尺寸，实际帧率和体积取决于屏幕与编码器。</Help>
                   </span>
                   <span className="rec-pick">
-                    <Combo ariaLabel="录屏画质" value={REC_QUALITY[prefs.recQuality] ?? REC_QUALITY[1]} options={REC_QUALITY} onChange={(v) => prefs.setRecord({ recQuality: Math.max(0, REC_QUALITY.indexOf(v)) })} />
+                    <Combo ariaLabel="录屏画质" value={profiles[prefs.recQuality] ?? profiles[1] ?? ""} options={profiles}
+                      format={profileLabel} onChange={(v) => prefs.setRecord({ recQuality: profiles.indexOf(v) })} />
                   </span>
                 </div>
                 <div className="switch-row">
@@ -338,7 +343,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                 </div>
                 <div className="switch-row">
                   <span>
-                    鼠标
+                    鼠标指针
                     <Help>单独录制窗口时不显示点击效果。</Help>
                   </span>
                   <span className="rec-pick">

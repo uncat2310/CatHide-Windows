@@ -53,17 +53,19 @@ export function LongShot() {
       // The full size first (positions are in its pixels), then a quick preview to show.
       const bytes = await invoke<ArrayBuffer>("long_image");
       if (token !== request.current) return;
-      const head = new DataView(bytes, 0, 16);
+      const head = new DataView(bytes, 0, 24);
       const length = head.getUint32(12, true);
-      const message = new TextDecoder().decode(new Uint8Array(bytes, 16, length));
+      const message = new TextDecoder().decode(new Uint8Array(bytes, head.byteLength, length));
       const w = head.getUint32(0, true), h = head.getUint32(4, true);
-      const blob = new Blob([new Uint8Array(bytes, 16 + length)], { type: "image/png" });
+      const blob = new Blob([new Uint8Array(bytes, head.byteLength + length)], { type: "image/png" });
       drag.current = null;
       clearPreview();
       setFuture([]);
       setSize({ w, h, id: head.getUint32(8, true) });
-      setEdit({ left: 0, right: w, top: 0, bottom: h, cuts: [] });
-      setHistory([]);
+      const original: Edit = { left: 0, right: w, top: 0, bottom: h, cuts: [] };
+      const left = head.getUint32(16, true), right = head.getUint32(20, true);
+      setEdit({ ...original, left, right });
+      setHistory(left || right < w ? [original] : []);
       setUrl(URL.createObjectURL(blob));
       setCutting(false);
       scroller.current?.scrollTo(0, 0);
@@ -264,7 +266,11 @@ export function LongShot() {
         const step = e.shiftKey ? 260 : 80;
         const by: Record<string, number> = { ArrowDown: step, ArrowUp: -step, PageDown: s.clientHeight * 0.9, PageUp: -s.clientHeight * 0.9 };
         if (e.key in by) (e.preventDefault(), s.scrollBy({ top: by[e.key], behavior }));
-        else if (e.key === "Home" || e.key === "End") (e.preventDefault(), s.scrollTo({ top: e.key === "Home" ? 0 : s.scrollHeight, behavior }));
+        else if (e.key === "Home" || e.key === "End") {
+          // A boundary jump should leave the trim handle ready for the next drag.
+          e.preventDefault();
+          s.scrollTop = e.key === "Home" ? 0 : s.scrollHeight;
+        }
       }
     };
     window.addEventListener("keydown", key);

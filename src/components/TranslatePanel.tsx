@@ -8,8 +8,6 @@ import type { Translated } from "../lib/translate";
 /** `ocr`: 识别文字 only (no translation). */
 export type TranslateView = (
   | { kind: "busy"; title: string }
-  /** The translation so far, while it streams in. */
-  | { kind: "partial"; original: string; text: string }
   | { kind: "done"; result: Translated }
   | { kind: "error"; message: string }
 ) & { ocr?: boolean };
@@ -34,32 +32,14 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
               : `翻译为${view.result.target}`
             : view.kind === "busy"
               ? view.title
-              : view.kind === "partial"
-                ? view.text
-                  ? "正在翻译…"
-                  : "正在识别文字…"
-                : view.ocr
-                  ? "识别没有完成"
-                  : "翻译没有完成"}
+              : view.ocr ? "识别没有完成" : "翻译没有完成"}
         </span>
         {view.kind === "done" && <small title={view.result.provider}>{view.result.provider}</small>}
         <button className="icon-btn" onClick={onClose} aria-label="关闭" data-tip="关闭 (Esc)">
           <X size={14} strokeWidth={2} />
         </button>
       </header>
-      {(view.kind === "busy" || view.kind === "partial") && <div className="tp-busy" aria-busy="true" />}
-      {view.kind === "partial" && (
-        <div className="tp-scroll soft-scroll">
-          <p className="tp-original">{view.original}</p>
-          {/* Read and translated in one request: the text shows while it is still being read. */}
-          {view.text && (
-            <>
-              <hr />
-              <p className="tp-text">{view.text}</p>
-            </>
-          )}
-        </div>
-      )}
+      {view.kind === "busy" && <div className="tp-busy" aria-busy="true" />}
       {view.kind === "error" && <p className="tp-error tp-scroll soft-scroll" role="alert">{view.message}</p>}
       {view.kind === "done" && view.ocr && (
         <TableResult table={view.result.table} review={view.result.review}>

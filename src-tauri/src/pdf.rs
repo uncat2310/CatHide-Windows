@@ -26,54 +26,75 @@ pub struct OutPage<'a> {
     pub pt_h: f32,
 }
 
-/// A PDF whose pages each show one full-page JPEG.
-pub fn write_image_pdf(pages: &[OutPage]) -> Vec<u8> {
-    let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
-    let mut offsets: Vec<usize> = Vec::new();
-    // Objects: 1 catalog, 2 page tree, then per page: page, content, image.
+/// Stream the JPEGs directly from the IPC payload. Only object offsets grow with page count.
+pub fn write_image_pdf(dst: impl std::io::Write, pages: &[OutPage]) -> std::io::Result<()> {
+    use std::io::{BufWriter, Error, ErrorKind, Write};
     let n = pages.len();
-    let obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", offsets.len()).as_bytes());
-        out.extend_from_slice(body);
-        out.extend_from_slice(b"\nendobj\n");
+    let invalid = || Error::new(ErrorKind::InvalidData, "页面数据不完整");
+    if n == 0 { return Err(invalid()); }
+    let mut out = BufWriter::new(dst);
+    let header = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+    out.write_all(header)?;
+    let mut pos = header.len() as u64;
+    let mut offsets = Vec::with_capacity(2 + 3 * n);
+    let mut obj = |body: &str, jpeg: Option<&[u8]>| -> std::io::Result<()> {
+        offsets.push(pos);
+        let start = format!("{} 0 obj\n", offsets.len());
+        let end = if jpeg.is_some() { "\nendstream\nendobj\n" } else { "\nendobj\n" };
+        for bytes in [start.as_bytes(), body.as_bytes(), jpeg.unwrap_or_default(), end.as_bytes()] {
+            out.write_all(bytes)?;
+            pos += bytes.len() as u64;
+        }
+        Ok(())
     };
-    obj(&mut out, &mut offsets, b"<< /Type /Catalog /Pages 2 0 R >>");
-    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
-    obj(&mut out, &mut offsets, format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).as_bytes());
+    obj("<< /Type /Catalog /Pages 2 0 R >>", None)?;
+    let kids: Vec<_> = (0..n).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
+    obj(&format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")), None)?;
     for (i, p) in pages.iter().enumerate() {
-        let (page, content, image) = (3 + i * 3, 4 + i * 3, 5 + i * 3);
-        debug_assert_eq!(offsets.len() + 1, page);
-        obj(
-            &mut out,
-            &mut offsets,
-            format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2} {h:.2}] /Resources << /XObject << /Im0 {image} 0 R >> >> /Contents {content} 0 R >>",
-                w = p.pt_w,
-                h = p.pt_h
-            )
-            .as_bytes(),
-        );
-        let draw = format!("q {w:.2} 0 0 {h:.2} 0 0 cm /Im0 Do Q", w = p.pt_w, h = p.pt_h);
-        obj(&mut out, &mut offsets, format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()).as_bytes());
-        let mut img = format!(
+        let (w, h) = (p.pt_w, p.pt_h);
+        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && p.px_w > 0 && p.px_h > 0)
+            || !p.jpeg.starts_with(&[0xff, 0xd8]) || !p.jpeg.ends_with(&[0xff, 0xd9]) {
+            return Err(invalid());
+        }
+        let (content, image) = (4 + i * 3, 5 + i * 3);
+        obj(&format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2} {h:.2}] /Resources << /XObject << /Im0 {image} 0 R >> >> /Contents {content} 0 R >>"
+        ), None)?;
+        let draw = format!("q {w:.2} 0 0 {h:.2} 0 0 cm /Im0 Do Q");
+        obj(&format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()), None)?;
+        obj(&format!(
             "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
-            p.px_w,
-            p.px_h,
-            p.jpeg.len()
-        )
-        .into_bytes();
-        img.extend_from_slice(p.jpeg);
-        img.extend_from_slice(b"\nendstream");
-        obj(&mut out, &mut offsets, &img);
+            p.px_w, p.px_h, p.jpeg.len()
+        ), Some(p.jpeg))?;
     }
-    let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    let size = offsets.len() + 1;
+    writeln!(out, "xref\n0 {size}\n0000000000 65535 f ")?;
+    for o in offsets { writeln!(out, "{o:010} 00000 n ")?; }
+    writeln!(out, "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{pos}\n%%EOF")?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_objects_have_exact_cross_references_and_reject_truncated_images() {
+        let page = |jpeg| OutPage { jpeg, pt_w: 595., pt_h: 842., px_w: 2, px_h: 3 };
+        let jpeg = &[0xff, 0xd8, 10, 0x20, 0xff, 0xd9][..];
+        let mut data = Vec::new();
+        write_image_pdf(&mut data, &[page(jpeg), page(jpeg)]).unwrap();
+        let trailer = String::from_utf8_lossy(&data);
+        let xref: usize = trailer.split("startxref\n").nth(1).unwrap().lines().next().unwrap().parse().unwrap();
+        let table = std::str::from_utf8(&data[xref..]).unwrap();
+        assert!(table.starts_with("xref\n0 9\n"));
+        for (i, row) in table.lines().skip(3).take(8).enumerate() {
+            let offset = row[..10].parse::<usize>().unwrap();
+            assert!(data[offset..].starts_with(format!("{} 0 obj\n", i + 1).as_bytes()));
+        }
+        assert!(write_image_pdf(Vec::new(), &[]).is_err());
+        assert!(write_image_pdf(Vec::new(), &[page(jpeg), page(&jpeg[..4])]).is_err());
     }
-    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).as_bytes());
-    out
 }
 
 #[cfg(windows)]

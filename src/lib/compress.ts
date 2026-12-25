@@ -2,6 +2,7 @@
 // Screenshots of apps and text stay PNG (lossless; a palette PNG when there are few colours),
 // photos become JPEG at the lowest quality that keeps them visually unchanged.
 
+import { imageBlob } from "./imageEncoder";
 import { crc32 } from "./exif";
 
 export type CompressFormat = { kind: "png" } | { kind: "palette"; colors: number } | { kind: "jpeg"; quality: number };
@@ -29,7 +30,7 @@ const JPEG_QUALITIES = [0.92, 0.86, 0.8, 0.74, 0.68, 0.6];
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 async function encode(c: OffscreenCanvas, type: "image/png" | "image/jpeg", quality?: number) {
-  return new Uint8Array(await (await c.convertToBlob({ type, quality })).arrayBuffer());
+  return new Uint8Array(await (await imageBlob(c, { type, quality })).arrayBuffer());
 }
 
 function pixels(c: OffscreenCanvas) {

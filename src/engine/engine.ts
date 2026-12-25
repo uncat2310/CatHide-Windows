@@ -11,7 +11,8 @@ export interface CanvasTool {
   /** Return true to take the gesture (the pointer is then captured until up). */
   down(e: PointerEvent): boolean;
   move(e: PointerEvent): void;
-  up(e: PointerEvent): void;
+  /** null cancels the live stroke without committing it. */
+  up(e: PointerEvent | null): void;
   /** Pointer position for the brush cursor, or null when it leaves the canvas. */
   hover(e: PointerEvent | null): void;
 }
@@ -55,6 +56,7 @@ export class GlassEngine {
   private glide: { from: View; p: number } | null = null;
   private cleanup: (() => void)[] = [];
   private tool: CanvasTool | null = null;
+  private cancelPointer?: () => void;
   private spaceDown = false;
 
   constructor(private canvas: HTMLCanvasElement) {
@@ -65,11 +67,8 @@ export class GlassEngine {
     const ro = new ResizeObserver(() => this.resize());
     ro.observe(canvas);
     const mo = new MutationObserver(() => this.refreshTheme());
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    const mq = matchMedia("(prefers-color-scheme: dark)");
-    const onScheme = () => this.refreshTheme();
-    mq.addEventListener("change", onScheme);
-    this.cleanup.push(() => ro.disconnect(), () => mo.disconnect(), () => mq.removeEventListener("change", onScheme));
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-system-dark"] });
+    this.cleanup.push(() => ro.disconnect(), () => mo.disconnect());
     this.attachPanZoom();
 
     // Inputs and scene changes request a single frame, coalescing multiple events.
@@ -115,6 +114,7 @@ export class GlassEngine {
   }
 
   setTool(tool: CanvasTool | null) {
+    this.cancelPointer?.();
     this.tool = tool;
   }
 
@@ -394,12 +394,13 @@ export class GlassEngine {
   private attachPanZoom() {
     const c = this.canvas;
     let pan: { x: number; y: number } | null = null;
-    let drawing = false;
+    let pointer: number | null = null;
     const panCursor = () => c.classList.toggle("pan-ready", this.spaceDown && this.view.mode === "custom");
     const down = (e: PointerEvent) => {
+      if (pointer !== null) return;
       if (e.button === 0 && !this.spaceDown && this.tool?.down(e)) {
         c.setPointerCapture(e.pointerId);
-        drawing = true;
+        pointer = e.pointerId;
         this.wake();
         return;
       }
@@ -408,11 +409,13 @@ export class GlassEngine {
       if ((this.view.mode === "fit" && !this.isLong()) || !(e.button === 1 || e.button === 2 || (e.button === 0 && this.spaceDown))) return;
       e.preventDefault();
       c.setPointerCapture(e.pointerId);
+      pointer = e.pointerId;
       pan = { x: e.clientX, y: e.clientY };
       c.classList.add("panning");
     };
     const move = (e: PointerEvent) => {
-      if (drawing) {
+      if (pointer !== null && pointer !== e.pointerId) return;
+      if (pointer !== null && !pan) {
         this.tool?.move(e);
         this.wake();
       } else if (pan) {
@@ -421,19 +424,35 @@ export class GlassEngine {
       }
       this.tool?.hover(this.spaceDown || pan ? null : e);
     };
-    const up = (e: PointerEvent) => {
-      if (drawing) {
-        drawing = false;
-        this.tool?.up(e);
-      }
+    const leave = () => this.tool?.hover(null);
+    const up = (e?: PointerEvent) => {
+      if (pointer === null || (e && e.pointerId !== pointer)) return;
+      const id = pointer;
+      pointer = null;
+      if (c.hasPointerCapture(id)) c.releasePointerCapture(id);
+      const commit = e?.type === "pointerup";
+      if (!pan) this.tool?.up(commit ? e : null);
       pan = null;
       c.classList.remove("panning");
+      if (!commit) leave();
     };
-    const leave = () => this.tool?.hover(null);
+    this.cancelPointer = up;
+    const blur = () => {
+      this.spaceDown = false;
+      this.setKeyPan(0, 0, false);
+      panCursor();
+      up();
+      leave();
+    };
     const wheel = (e: WheelEvent) => this.handleWheel(e);
     const menu = (e: MouseEvent) => e.preventDefault();
     const key = (e: KeyboardEvent) => {
-      if (e.key !== " " || (e.target as HTMLElement)?.closest?.("input, textarea, button")) return;
+      if (e.key === "Escape" && e.type === "keydown" && pointer !== null) {
+        e.preventDefault();
+        up();
+        return;
+      }
+      if (e.key !== " " || (!this.spaceDown && (e.target as HTMLElement)?.closest?.("input, textarea, button"))) return;
       e.preventDefault();
       this.spaceDown = e.type === "keydown";
       panCursor();
@@ -442,16 +461,22 @@ export class GlassEngine {
     c.addEventListener("pointermove", move);
     c.addEventListener("pointerup", up);
     c.addEventListener("pointercancel", up);
+    c.addEventListener("lostpointercapture", up);
+    window.addEventListener("blur", blur);
     c.addEventListener("pointerleave", leave);
     c.addEventListener("wheel", wheel, { passive: false });
     c.addEventListener("contextmenu", menu);
     window.addEventListener("keydown", key);
     window.addEventListener("keyup", key);
     this.cleanup.push(() => {
+      up();
+      this.cancelPointer = undefined;
       c.removeEventListener("pointerdown", down);
       c.removeEventListener("pointermove", move);
       c.removeEventListener("pointerup", up);
       c.removeEventListener("pointercancel", up);
+      c.removeEventListener("lostpointercapture", up);
+      window.removeEventListener("blur", blur);
       c.removeEventListener("pointerleave", leave);
       c.removeEventListener("wheel", wheel);
       c.removeEventListener("contextmenu", menu);
