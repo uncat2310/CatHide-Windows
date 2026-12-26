@@ -25,7 +25,7 @@ const GLIDE_S = 0.34;
 const MAX_ZOOM = 8;
 const MAX_FIT = 2;
 const ZOOM_STEP = 1.25;
-const TOP_INSET = 54;
+const TOP_INSET = 64; // Keep the crop handles below the editor title bar.
 /** Height over width above which a picture may be shown as a long screenshot (phones are ~2.2). */
 const LONG_ASPECT = 2.5;
 

@@ -1,4 +1,5 @@
-import { ArrowDownUp, CircleDot, Keyboard, Languages, Pin, Pipette, ScanText, Settings2, Shield, SlidersHorizontal, Video, X } from "lucide-react";
+import { ArrowDownUp, CircleDot, Keyboard, Languages, Pin, Pipette, ScanText, Settings2, SlidersHorizontal, Video, X } from "lucide-react";
+import { AutoRedactIcon } from "./AutoRedactIcon";
 import { useEffect, useRef, useState } from "react";
 import { assignSnipKey, SNIP_KEY_DEFAULTS, SNIP_KEY_TITLES } from "../lib/shortcuts";
 import type { AppPrefs } from "../lib/appPrefs";
@@ -39,7 +40,7 @@ type Page = typeof pages[number]["id"];
 // Keep the native command indices stable for existing shortcuts.
 const toolKeys = [
   [0, ScanText], [1, Languages],
-  [6, Shield], [7, Pipette],
+  [6, AutoRedactIcon], [7, Pipette],
   [2, Pin], [3, ArrowDownUp],
   [4, CircleDot], [5, SlidersHorizontal],
 ] as const;

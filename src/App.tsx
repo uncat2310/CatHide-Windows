@@ -227,19 +227,23 @@ export default function App() {
   /** The Dock shows once there is more than one image or page. */
   const showDock = images.length > 1;
   // The Dock shows every image and every PDF page; a PDF's pages are set off by dividers.
-  const tiles = useMemo<DockTile[]>(
-    () =>
-      images.map((p, i) => ({
+  const tiles = useMemo<DockTile[]>(() => {
+    // Display output page numbers after removal. The original document index is for decoding only.
+    let page = 0;
+    return images.map((p, i) => {
+      const groupStart = i > 0 && images[i - 1].doc?.id !== p.doc?.id;
+      if (groupStart) page = 0;
+      return {
         key: p.id,
         thumb: p.thumb,
         label: `${p.name}${p.ext ? "." + p.ext : ""}`,
-        page: p.doc ? p.doc.page + 1 : undefined,
-        groupStart: i > 0 && (p.doc?.id ?? null) !== (images[i - 1].doc?.id ?? null),
+        page: p.doc ? ++page : undefined,
+        groupStart,
         edited: hasEdits(p),
         exported: p.exported,
-      })),
-    [images],
-  );
+      };
+    });
+  }, [images]);
   const thumbing = useRef(new Set<string>());
   const needThumbs = useCallback(
     (indices: number[]) => {
@@ -1294,7 +1298,6 @@ export default function App() {
         ext: item.ext,
         dims: dimensions ? `${dimensions.width} × ${dimensions.height}` : null,
         position: multi ? `${entryIndex + 1}/${entries.length}` : null,
-        page: item.doc && entry ? { index: curIndex - entry.start, count: entry.end - entry.start } : undefined,
       }
     : null;
 
@@ -1353,7 +1356,6 @@ export default function App() {
                 const doc = item?.doc?.id;
                 setImages((prev) => prev.map((p, i) => (i === curIndex || (doc && p.doc?.id === doc) ? { ...p, name: stem, customName: true } : p)));
               }}
-              onPage={goToPage}
             />
 
             <MaskTools
@@ -1473,6 +1475,8 @@ export default function App() {
               {showDock && !cropping && (
                 <Filmstrip
                   tiles={tiles}
+                  pageCount={item?.doc && entry ? entry.end - entry.start : 0}
+                  onPage={goToPage}
                   current={curIndex}
                   collapsed={zoomedIn && dockCollapsed}
                   collapsible={zoomedIn}

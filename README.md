@@ -8,13 +8,13 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.27/CatHide-v3.4.27-Windows-x64.zip)　·　[3.4.27 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.28/CatHide-v3.4.28-Windows-x64.zip)　·　[3.4.28 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
-<img src="docs/screenshots/editor.png" alt="浅色精修窗口里，一张电子船票的乘客姓名、手机号和订单号已用纯色盖住，红色箭头指向出发时间">
+<img src="docs/screenshots/editor.png" alt="精修窗口，聊天记录中的地址、订单号和二维码已遮挡，右上角的星光方格是自动打码">
 
 </div>
 
-**3.4.27**　录屏分辨率和帧率可以分别调整。支持硬件 HEVC 的设备可选更小的文件，切换设置时能看到每分钟的预计体积。
+**3.4.28**　截图和精修统一用星光方格表示自动打码。精修标题居中，PDF 翻页收到底部缩略图栏。录屏设置的选中项更清晰。
 
 ## 从一次截图开始
 
@@ -32,6 +32,8 @@
 <img src="docs/screenshots/welcome.png" width="720" alt="欢迎页显示截图功能键和常用设置">
 
 </details>
+
+<img src="docs/screenshots/capture-toolbar.png" width="740" alt="截图工具栏，撤销右侧的星光方格是自动打码">
 
 | 想做什么 | 默认按键 | 接下来 |
 | --- | --- | --- |
@@ -207,7 +209,8 @@
 <summary>批量导出和 PDF 打码</summary>
 
 - **批量导出**　可一次导出所有修改过的图片，同名文件自动改名。图片导出支持 PNG 和 JPEG，默认移除 EXIF、GPS 等照片信息。
-- **PDF**　可打开有密码的文件，逐页打码或在自动识别时勾选全部页面。导出的新 PDF 由处理后的页面图片组成，原有文字层不会保留，文字也不能再直接选中。高分屏下导出保留各页原尺寸。带 ICC 色彩配置的 PDF 在 Windows 和 macOS 上可能显示不同。分享前请逐页检查遮挡范围。
+- **PDF 翻页**　点击底部缩略图，或在左侧输入页码按 `Enter` 跳转。`Page Up` 和 `Page Down` 在当前 PDF 内翻页。移除页面后，页码按导出顺序重排。
+- **PDF 导出**　可打开有密码的文件，逐页打码或在自动识别时勾选全部页面。导出的新 PDF 由处理后的页面图片组成，原有文字层不会保留，文字也不能再直接选中。高分屏下导出保留各页原尺寸。带 ICC 色彩配置的 PDF 在 Windows 和 macOS 上可能显示不同。分享前请逐页检查遮挡范围。
 
 </details>
 
