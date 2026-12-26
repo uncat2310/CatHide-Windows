@@ -1,8 +1,8 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Palette, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, TextSelect, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
+import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Pipette, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, Shield, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
-import type { Action } from "../lib/shortcuts";
+import type { editorShortcuts } from "../lib/shortcuts";
 import appIcon from "../assets/app-icon.png";
 import { customCaption, inTauri, isMac, MOD } from "../lib/platform";
 import { Menu, Toolbar, type MenuEntry, type ToolbarItem } from "glisse";
@@ -30,7 +30,7 @@ interface Props {
   /** Cropping now, or the image has a crop / rotation applied. */
   cropActive: boolean;
   /** Current shortcut for an action, for tooltips. */
-  sc: (a: Action) => string;
+  shortcuts: ReturnType<typeof editorShortcuts>;
   onSettings: () => void;
   onBack: () => void;
   onOpen: () => void;
@@ -146,7 +146,7 @@ function WinTitleBar(p: Props) {
 function fileGroup(p: Props): ToolbarItem[] {
   return [
     { label: "关闭全部文件并返回主界面", icon: <ChevronLeft strokeWidth={2} />, onSelect: p.onBack },
-    { label: `打开文件 (${p.sc("openImage")})`, icon: <Folder {...ICON} />, onSelect: p.onOpen },
+    { label: p.shortcuts.hint("openImage", "打开文件"), icon: <Folder {...ICON} />, onSelect: p.onOpen },
   ];
 }
 
@@ -171,7 +171,7 @@ function Item({ title, kbd }: { title: string; kbd?: string }) {
 function ExportMenu(p: Props) {
   const items: MenuEntry[] = [
     {
-      label: <Item title={p.isPdf ? "导出当前 PDF…" : "导出当前图片…"} kbd={p.sc("exportCurrent")} />,
+      label: <Item title={p.isPdf ? "导出当前 PDF…" : "导出当前图片…"} kbd={p.shortcuts.label("exportCurrent")} />,
       icon: p.isPdf ? <FileText /> : <ImageIcon />,
       disabled: !p.canShare,
       onSelect: () => p.onExport(false),
@@ -193,18 +193,28 @@ function EditTools(p: Props) {
   const busy = (active: boolean) => !p.canDetect && !active;
   const tools: ToolbarItem[] = [
     { label: "裁剪与旋转", icon: <Crop {...ICON} />, onSelect: p.onCrop, pressed: p.cropActive, disabled: !p.canShare && !p.cropActive },
-    { label: `自动识别敏感信息 (${p.sc("autoDetect")})`, icon: <ScanText {...ICON} />, onSelect: p.onDetect, pressed: p.detectActive, disabled: busy(p.detectActive) },
+    { label: p.shortcuts.hint("autoDetect", "自动打码"), icon: <Shield {...ICON} />, onSelect: p.onDetect, pressed: p.detectActive, disabled: busy(p.detectActive) },
   ];
-  if (p.onOcr) tools.push({ label: `识别图中文字 (${p.sc("ocrText")})`, icon: <TextSelect {...ICON} />, onSelect: p.onOcr, pressed: p.ocrActive, disabled: busy(p.ocrActive) });
+  if (p.onOcr) tools.push({ label: p.shortcuts.hint("ocrText", "识别文字"), icon: <ScanText {...ICON} />, onSelect: p.onOcr, pressed: p.ocrActive, disabled: busy(p.ocrActive) });
   if (p.onTranslate)
-    tools.push({ label: `翻译图中文字 (${p.sc("translate")})`, icon: <Languages {...ICON} />, onSelect: p.onTranslate, pressed: p.translateActive, disabled: busy(p.translateActive) });
-  if (p.onPalette) tools.push({ label: `取色与主色提取 (${p.sc("palette")})`, icon: <Palette {...ICON} />, onSelect: p.onPalette, pressed: p.paletteActive, disabled: busy(p.paletteActive) });
-  if (p.onPin) tools.push({ label: "贴到屏幕", icon: <Pin {...ICON} />, onSelect: p.onPin, disabled: !p.canShare });
+    tools.push({ label: p.shortcuts.hint("translate", "原位翻译"), icon: <Languages {...ICON} />, onSelect: p.onTranslate, pressed: p.translateActive, disabled: busy(p.translateActive) });
+  if (p.onPalette) tools.push({ label: p.shortcuts.hint("palette", "取色"), icon: <Pipette data-palette-toggle="" {...ICON} />, onSelect: p.onPalette, pressed: p.paletteActive, disabled: busy(p.paletteActive) });
+  if (p.onPin) tools.push({ label: "贴图", icon: <Pin {...ICON} />, onSelect: p.onPin, disabled: !p.canShare });
   tools.push({ label: COMPARE, icon: <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />, pressed: p.comparing });
-  const held = (e: React.PointerEvent) => (e.target as Element).closest<HTMLElement>(`.lg-toolbar-item[aria-label="${CSS.escape(COMPARE)}"]`);
+  const held = (e: React.SyntheticEvent) => (e.target as Element).closest<HTMLElement>(`.lg-toolbar-item[aria-label="${CSS.escape(COMPARE)}"]`);
   return (
     <Toolbar
       aria-label="编辑"
+      onKeyDown={(e) => {
+        if (!held(e) || (e.key !== " " && e.key !== "Enter")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) p.onCompare(true);
+      }}
+      onKeyUp={(e) => {
+        if (held(e) && (e.key === " " || e.key === "Enter")) p.onCompare(false);
+      }}
+      onBlur={(e) => { if (held(e)) p.onCompare(false); }}
       onPointerDown={(e) => {
         const b = held(e);
         if (!b || e.button > 0) return;
@@ -216,8 +226,8 @@ function EditTools(p: Props) {
       onLostPointerCapture={(e) => held(e) && p.onCompare(false)}
       items={[
         [
-          { label: `撤销 (${p.sc("undo")})`, icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
-          { label: `重做 (${p.sc("redo")})`, icon: <Redo2 {...ICON} />, onSelect: p.onRedo, disabled: !p.canRedo },
+          { label: p.shortcuts.hint("undo", "撤销"), icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
+          { label: p.shortcuts.hint("redo", "重做"), icon: <Redo2 {...ICON} />, onSelect: p.onRedo, disabled: !p.canRedo },
           { label: "清空打码和标注", icon: <RotateCcw {...ICON} />, onSelect: p.onClear, disabled: !p.canClear },
         ],
         tools,

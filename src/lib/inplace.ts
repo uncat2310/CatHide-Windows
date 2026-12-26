@@ -428,15 +428,24 @@ function decodePng(base64: string) {
   return bytes;
 }
 
-export async function decodePatches(blocks: Block[], active: () => boolean = () => true) {
-  const sources = blocks.flatMap(b => b.backgrounds ?? [b]).filter(b => b.patch && !b.bitmap);
+export async function decodePatches(blocks: Block[], active: () => boolean, translated: (string | null)[]) {
+  // Untranslated rows retain the original pixels in both preview and export.
+  const sources: Block[] = [];
+  for (const [i, block] of blocks.entries()) {
+    if (!translated[i]) continue;
+    for (const b of block.backgrounds ?? [block]) {
+      if (b.patch && !b.bitmap) sources.push(b);
+    }
+  }
   let next = 0;
   const decode = async () => {
     while (next < sources.length && active()) {
       const b = sources[next++];
       try {
         const bytes = decodePng(b.patch!.png);
-        b.bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        if (!active()) return bitmap.close();
+        b.bitmap = bitmap;
       } catch {
         /* drawn with a card instead */
       }

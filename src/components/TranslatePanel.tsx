@@ -1,5 +1,5 @@
 import { TableResult } from "./TableResult";
-import { Copy, Languages, TextSelect, X } from "lucide-react";
+import { Copy, Languages, ScanText, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { codeOfTarget, type TargetLang } from "../lib/translate";
 import { LangPicker } from "./LangPicker";
@@ -24,11 +24,11 @@ export function TranslatePanel({ view, onCopy, onClose }: Props) {
   return (
     <div className="translate-panel acrylic" role="dialog" aria-label={view.ocr ? "识别文字" : "翻译"}>
       <header>
-        {view.ocr ? <TextSelect size={15} strokeWidth={2} /> : <Languages size={15} strokeWidth={2} />}
+        {view.ocr ? <ScanText size={15} strokeWidth={2} /> : <Languages size={15} strokeWidth={2} />}
         <span>
           {view.kind === "done"
             ? view.ocr
-              ? view.result.table ? "识别结果" : "识别出的文字"
+              ? "识别结果"
               : `翻译为${view.result.target}`
             : view.kind === "busy"
               ? view.title
@@ -106,7 +106,7 @@ function EditableText({ text, onCopy }: { text: string; onCopy: (text: string) =
         job.current = 0;
         setValue(e.target.value);
         setTr(null);
-      }} spellCheck={false} aria-label="识别出的文字（可以修改）" />
+      }} spellCheck={false} aria-label="识别文字（可编辑）" />
       {tr?.busy && !tr.text && <div className="tp-busy" aria-busy="true" />}
       {tr?.text && <p className="tp-text tp-scroll soft-scroll">{tr.text}</p>}
       {tr?.error && <p className="tp-error tp-scroll soft-scroll" role="alert">{tr.error}</p>}

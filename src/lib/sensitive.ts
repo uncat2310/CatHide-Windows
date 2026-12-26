@@ -5,13 +5,14 @@ import type { Stroke } from "./strokes";
 // 自动识别: OCR words and QR codes / barcodes come from Windows (detect.rs, all on this computer);
 // the rules below decide which of them are sensitive. Results are suggestions the user confirms.
 
-export type Kind = "phone" | "email" | "id" | "card" | "address" | "org" | "name" | "birth" | "plate" | "social" | "number" | "code";
+export type Kind = "phone" | "email" | "id" | "card" | "otp" | "address" | "org" | "name" | "birth" | "plate" | "social" | "number" | "code";
 
 export const KIND_TITLE: Record<Kind, string> = {
   phone: "电话",
   email: "邮箱",
   id: "证件号",
   card: "银行卡",
+  otp: "验证码",
   address: "地址",
   name: "姓名",
   org: "单位",
@@ -21,7 +22,7 @@ export const KIND_TITLE: Record<Kind, string> = {
   number: "编号",
   code: "二维码",
 };
-export const KIND_ORDER: Kind[] = ["phone", "address", "org", "name", "email", "id", "birth", "card", "plate", "social", "number", "code"];
+export const KIND_ORDER: Kind[] = ["phone", "address", "org", "name", "email", "id", "birth", "card", "otp", "plate", "social", "number", "code"];
 
 interface Rect {
   x: number;
@@ -177,6 +178,8 @@ const RULES: Rule[] = [
   },
   { kind: "card", re: /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g, check: (t) => (luhn(digits(t)) ? t : null) },
   // Card security code and expiry after their labels.
+  { kind: "otp", re: /(?:(?:短信|登录|动态)?验证码|动态口令|校验码|(?<![A-Za-z])(?:OTP|verification\s+code|one[- ]time\s+(?:code|passcode))(?:\s+is)?)\s*[:：]?\s*(\d{4,8})(?!\d)/gi, group: 1 },
+  { kind: "otp", re: /^\s*Code\s*[:：]?\s*(\d{6})\s*$/gi, group: 1 },
   { kind: "card", re: /(?:CVV2?|CVC|安全码|验证码)\s*[:：]?\s*(\d{3,4})(?!\d)/gi, group: 1 },
   { kind: "card", re: /(?:Exp(?:iry|\.)?(?: Date)?|Valid (?:Thru|Until)|有效期(?:至)?)\s*[:：]?\s*(\d{2}\s*\/\s*\d{2,4})/gi, group: 1 },
   // Date of birth after its label.
@@ -252,7 +255,7 @@ const RULES: Rule[] = [
   // Schools, employers and other places tied to a person: 浙江省示例县示例镇中学, 示例大学.
   {
     kind: "org",
-    re: new RegExp(`[${CJK}]{2,}?(?:省|市|县|区|镇|乡)[${CJK}]*?(?:中心小学|小学|中学|学校|大学|学院|幼儿园|医院|卫生院|公司|集团|工厂|银行|政府|委员会|派出所|事务所)`, "g"),
+    re: new RegExp(`[${CJK}]{2,24}?(?:省|市|县|区|镇|乡)[${CJK}]{0,32}?(?:中心小学|小学|中学|学校|大学|学院|幼儿园|医院|卫生院|公司|集团|工厂|银行|政府|委员会|派出所|事务所)`, "g"),
     check: (t) => t.replace(ADDRESS_LEAD, "").replace(/^(?:中共党员|共青团员|党员|团员|群众)/, "") || null,
   },
   { kind: "org", re: new RegExp(`(?<![${CJK}])[${CJK}]{2,6}(?:大学|学院|中学|小学)(?![${CJK}]{0,2}(?:毕业|考试|招生|教育|课程))`, "g"), check: (t) => (/^(?:这所|那所|一所|本|该|我们|你们|他们)/.test(t) ? null : t) },

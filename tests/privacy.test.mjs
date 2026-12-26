@@ -87,3 +87,15 @@ test("multi-page masking excludes the active page and never claims a failed or c
     if (mode === "cancel") assert.match(message, /已停止/);
   }
 });
+
+test("protect labelled one-time codes without masking status and postal codes", () => {
+  const detect = text => suggestions({ lines: [line(text)], codes: [] });
+  for (const s of ["验证码：527198", "OTP 527198", "Your verification code is 527198.", "Code 527198"]) {
+    assert.deepEqual(detect(s).map(h => [h.kind, h.text]), [["otp", "527198"]]);
+  }
+  for (const s of ["Status code 404", "ZIP code 527198", "Code 12", "527198", "验证码 123456789"]) {
+    assert.ok(!detect(s).some(h => h.kind === "otp"));
+  }
+  assert.equal(detect("CVV: 125")[0].kind, "card");
+  assert.equal(detect("杭州市示例小学")[0].kind, "org");
+});

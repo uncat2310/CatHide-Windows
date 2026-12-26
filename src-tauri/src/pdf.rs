@@ -74,9 +74,82 @@ pub fn write_image_pdf(dst: impl std::io::Write, pages: &[OutPage]) -> std::io::
     out.flush()
 }
 
+// Windows.Data.Pdf accepts DIPs. Its output scale can even differ from the
+// monitor DPI (e.g. 180% on a 200% desktop). Measure a small square once,
+// then round up so that the final resize never has to invent detail.
+#[cfg(any(windows, test))]
+fn scaled_page<E>(
+    scale: &std::sync::atomic::AtomicU32,
+    w: u32,
+    h: u32,
+    mut render: impl FnMut(u32, u32) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, E> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn size(png: &[u8]) -> Option<(u32, u32)> {
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") { return None; }
+        Some((u32::from_be_bytes(png.get(16..20)?.try_into().ok()?),
+              u32::from_be_bytes(png.get(20..24)?.try_into().ok()?)))
+    }
+    let mut percent = scale.load(Relaxed);
+    if percent == 0 {
+        let probe = render(100, 100)?;
+        percent = match size(&probe) {
+            Some((x, y)) if x == y && (100..=500).contains(&x) => x,
+            _ => 100,
+        };
+        scale.store(percent, Relaxed);
+    }
+    let dips = |px: u32| (u64::from(px) * 100).div_ceil(u64::from(percent)) as u32;
+    let png = render(dips(w), dips(h))?;
+    if let Some((x, y)) = size(&png) {
+        // A monitor or display setting changed while a document was open.
+        if x.abs_diff(w) > 5 || y.abs_diff(h) > 5 { scale.store(0, Relaxed); }
+        if percent > 100 && (x < w || y < h) {
+            scale.store(0, Relaxed);
+            drop(png);
+            return render(w, h);
+        }
+    }
+    Ok(png)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_raster_keeps_resolution_without_rendering_a_second_full_frame() {
+        use std::sync::atomic::AtomicU32;
+        let cached = AtomicU32::new(0);
+        let mut draws = Vec::new();
+        let mut run = |percent: u32, width: u32, height: u32| {
+            scaled_page(&cached, width, height, |w, h| {
+                draws.push((w, h));
+                let px = |value: u32| (value * percent + 50) / 100;
+                let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+                data.extend_from_slice(&px(w).to_be_bytes());
+                data.extend_from_slice(&px(h).to_be_bytes());
+                Ok::<_, ()>(data)
+            }).unwrap()
+        };
+        let raw = run(180, 1653, 2339);
+        assert_eq!(u32::from_be_bytes(raw[16..20].try_into().unwrap()), 1654);
+        assert_eq!(u32::from_be_bytes(raw[20..24].try_into().unwrap()), 2340);
+        run(180, 2339, 1653);
+        run(100, 900, 1200);
+        run(100, 800, 1000);
+        assert_eq!(draws, [(100, 100), (919, 1300), (1300, 919), (500, 667),
+                           (900, 1200), (100, 100), (800, 1000)]);
+    }
+
+    #[test]
+    fn pdf_raster_falls_back_for_unknown_encodings_and_propagates_failures() {
+        let scale = std::sync::atomic::AtomicU32::new(0);
+        let fallback = scaled_page(&scale, 27, 14, |w, h| Ok::<_, ()>(vec![w as u8, h as u8]));
+        assert_eq!(fallback, Ok(vec![27, 14]));
+        assert_eq!(scaled_page(&scale, 200, 240, |_, _| Err(42)), Err(42));
+    }
 
     #[test]
     fn streamed_objects_have_exact_cross_references_and_reject_truncated_images() {
@@ -159,13 +232,15 @@ mod imp {
         Ok(Opened { id, pages })
     }
 
-    /// The page as a PNG of exactly w×h px (PNG beats BMP here: smaller and, measured, faster).
+    /// Return a PNG at full resolution. WebView2 handles the last sub-DIP of rounding.
     pub fn render(id: u32, index: u32, w: u32, h: u32) -> Result<Vec<u8>, String> {
         init();
         let doc = DOCS.lock().unwrap().as_ref().and_then(|m| m.get(&id).cloned()).ok_or("PDF 已关闭")?;
-        let run = || -> windows::core::Result<Vec<u8>> {
-            let page = doc.GetPage(index)?;
+        static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let page = doc.GetPage(index).map_err(|e| e.message())?;
+        let result = super::scaled_page(&SCALE, w, h, |w, h| -> windows::core::Result<Vec<u8>> {
             let opts = PdfPageRenderOptions::new()?;
+            opts.SetIsIgnoringHighContrast(true)?;
             opts.SetDestinationWidth(w)?;
             opts.SetDestinationHeight(h)?;
             opts.SetBackgroundColor(windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })?;
@@ -177,11 +252,11 @@ mod imp {
             let got = input.ReadAsync(&buf, size, InputStreamOptions::None)?.join()?;
             let mut bytes = vec![0u8; got.Length()? as usize];
             DataReader::FromBuffer(&got)?.ReadBytes(&mut bytes)?;
-            let _ = page.Close();
             let _ = stream.Close();
             Ok(bytes)
-        };
-        run().map_err(|e| format!("渲染第 {} 页失败：{}", index + 1, e.message()))
+        });
+        let _ = page.Close();
+        result.map_err(|e| format!("渲染第 {} 页失败：{}", index + 1, e.message()))
     }
 
     pub fn close(id: u32) {

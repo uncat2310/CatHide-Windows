@@ -473,7 +473,25 @@ pub(crate) fn paragraphs_from_rows<T>(texts: &[(crate::detect::Rect, String)], m
         }
     }
 
-    // Columns already follow the sorted order of their first row.
+    // A few pixels of OCR jitter must not move the entire right column ahead
+    // of the left one. Group starts against a fixed row (never a fuzzy sort
+    // comparator), then read each band from left to right.
+    let first = |col: &Vec<usize>| texts[col[0]].0;
+    let mut start = 0;
+    while start < columns.len() {
+        let anchor = first(&columns[start]);
+        let mut end = start + 1;
+        while end < columns.len() {
+            let next = first(&columns[end]);
+            if next.y - anchor.y > 0.5 * anchor.h.min(next.h) {
+                break;
+            }
+            end += 1;
+        }
+        columns[start..end].sort_by(|a, b| first(a).x.total_cmp(&first(b).x));
+        start = end;
+    }
+
     let mut out = Vec::new();
     for column in &columns {
         let widest = column.iter().map(|&i| texts[i].0.w).fold(0.0f32, f32::max);
@@ -850,21 +868,21 @@ fn recalled(key: [u8; 32]) -> Option<Vec<Option<String>>> {
     replies.iter().find(|r| r.key == key && r.expires > Instant::now()).map(|r| r.lines.clone())
 }
 
-pub(crate) fn expire_replies() {
-    if let Ok(mut replies) = RECENT.lock() {
-        let now = Instant::now();
-        replies.retain(|r| r.expires > now);
-    }
+pub(crate) fn expire_replies() -> Option<Instant> {
+    let mut replies = RECENT.lock().ok()?;
+    let now = Instant::now();
+    replies.retain(|r| r.expires > now);
+    replies.iter().map(|r| r.expires).min()
 }
 
 fn remember(key: [u8; 32], lines: &[Option<String>]) {
     if lines.iter().flatten().any(|s| s.trim().is_empty())
         || lines.iter().flatten().map(String::len).sum::<usize>() > 16_384 { return; }
     if let Ok(mut replies) = RECENT.lock() {
-        crate::watch_idle_caches();
         replies.retain(|r| r.key != key);
         if replies.len() == 4 { replies.remove(0); }
-        replies.push(RecentReply { key, expires: Instant::now() + Duration::from_secs(45), lines: lines.to_vec() });
+        replies.push(RecentReply { key, expires: Instant::now() + crate::CACHE_LIFETIME, lines: lines.to_vec() });
+        crate::watch_idle_caches();
     }
 }
 
@@ -1433,6 +1451,34 @@ pub fn colours_of(rgba: &[u8], width: u32, height: u32, r: &crate::detect::Rect,
 }
 
 #[cfg(test)]
+mod reading_order_tests {
+    use super::paragraphs_from_rows;
+    use crate::detect::Rect;
+
+    fn indices(points: &[(f32, f32, f32)]) -> Vec<usize> {
+        let rows: Vec<_> = points.iter().map(|&(x, y, h)| {
+            (Rect { x, y, w: 72.0, h }, "word.".to_owned())
+        }).collect();
+        paragraphs_from_rows(&rows, |_, ids| ids.to_vec()).into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn slightly_higher_right_heading_does_not_reverse_columns() {
+        assert_eq!(indices(&[
+            (300.0, 14.0, 40.0), (20.0, 17.0, 39.0),
+            (300.0, 77.0, 24.0), (20.0, 79.0, 24.0),
+        ]), vec![1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn distinct_bands_do_not_chain_through_the_middle_column() {
+        assert_eq!(indices(&[(300.0, 10.0, 20.0), (150.0, 17.0, 20.0),
+                            (20.0, 24.0, 20.0)]), vec![1, 0, 2]);
+        assert_eq!(indices(&[(20.0, 90.0, 20.0), (300.0, 10.0, 20.0)]), vec![1, 0]);
+    }
+}
+
+#[cfg(test)]
 mod endpoint_tests {
     #[test]
     fn draft_probe_rejects_missing_images_and_remote_urls_without_switching_service() {
@@ -1541,9 +1587,16 @@ mod endpoint_tests {
             let mut entries = RECENT.lock().unwrap();
             assert_eq!(entries.len(), 4);
             assert!(entries.iter().all(|e| e.key != [0; 32]));
-            for e in entries.iter_mut() { e.expires = Instant::now(); }
+            for e in entries.iter_mut().take(3) { e.expires = Instant::now(); }
         }
-        expire_replies();
+        let latest = RECENT.lock().unwrap()[3].expires;
+        assert_eq!(expire_replies(), Some(latest));
+        {
+            let mut entries = RECENT.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            entries[0].expires = Instant::now();
+        }
+        assert_eq!(expire_replies(), None);
         assert!(RECENT.lock().unwrap().is_empty());
     }
 

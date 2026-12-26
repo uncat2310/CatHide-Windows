@@ -463,16 +463,38 @@ fn watch_main(w: &tauri::WebviewWindow) {
     });
 }
 
-/// One low-frequency sweep for both OCR and completed in-place translations.
+#[cfg(windows)]
+const CACHE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Sleep until the first real expiry. Once both caches are empty the worker
+/// exits, including in a tray process that stays up for days.
 #[cfg(windows)]
 fn watch_idle_caches() {
-    static WATCH: std::sync::Once = std::sync::Once::new();
-    WATCH.call_once(|| {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(15));
-            translate::expire_replies();
-            paddle::unload_idle();
-        });
+    use std::time::Instant;
+    static LAST_USE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let start = Instant::now();
+    if LAST_USE.lock().unwrap().replace(start).is_some() { return; }
+    std::thread::spawn(move || {
+        let mut deadline = start + CACHE_LIFETIME;
+        loop {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let scan = Instant::now();
+            // The cache locks are taken by clients before they call us.
+            // Do not hold LAST_USE while inspecting either cache.
+            let next = [translate::expire_replies(), paddle::unload_idle()].into_iter().flatten().min();
+            if let Some(next) = next {
+                deadline = next;
+                continue;
+            }
+            let mut last = LAST_USE.lock().unwrap();
+            // A client may have filled a cache between its check and shutdown.
+            if let Some(used) = last.filter(|&t| t >= scan) {
+                deadline = used + CACHE_LIFETIME;
+            } else {
+                *last = None;
+                return;
+            }
+        }
     });
 }
 
@@ -1502,6 +1524,15 @@ struct LongShot {
 static LONG: std::sync::Mutex<Option<Arc<LongShot>>> = std::sync::Mutex::new(None);
 
 impl LongShot {
+    #[cfg(windows)]
+    fn output_png(&self, rgba: &Arc<Vec<u8>>, w: u32, h: u32) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        if self.full_preview && Arc::ptr_eq(rgba, &self.rgba) && (w, h) == (self.w, self.h) {
+            Ok(std::borrow::Cow::Borrowed(&self.preview))
+        } else {
+            encode_png(w, h, rgba).map(std::borrow::Cow::Owned)
+        }
+    }
+
     fn crop(&self, ranges: &[(u32, u32)], (left, right): (u32, u32)) -> Result<(Arc<Vec<u8>>, u32), String> {
         if left >= right || right > self.w {
             return Err("长截图裁剪宽度无效".into());
@@ -1674,15 +1705,13 @@ async fn long_action(app: AppHandle, window: tauri::WebviewWindow, id: u32, acti
     let w = columns.1 - columns.0;
     #[cfg(windows)]
     match action.as_str() {
-        "copy" => clipboard_image(w, h, &rgba)?,
+        "copy" => copy_png(w, h, &rgba, &shot.output_png(&rgba, w, h)?)?,
         "save" => {
-            tauri::async_runtime::spawn_blocking(move || save_shot(&app, &rgba, w, h)).await.map_err(|e| e.to_string())?;
+            tauri::async_runtime::spawn_blocking(move || save_png(&app, || shot.output_png(&rgba, w, h)))
+                .await.map_err(|e| e.to_string())?;
             return Ok(());
         }
-        "edit" => {
-            let png = if Arc::ptr_eq(&rgba, &shot.rgba) && shot.full_preview { shot.preview.clone() } else { encode_png(w, h, &rgba)? };
-            send_capture(&app, png, &[], true)?;
-        }
+        "edit" => send_capture(&app, shot.output_png(&rgba, w, h)?.into_owned(), &[], true)?,
         _ => return Err("不支持的长截图操作".into()),
     }
     #[cfg(not(windows))]
@@ -1704,6 +1733,11 @@ fn report_shot_error(app: &AppHandle, title: &str, result: Result<(), String>) {
 /// 保存 (and the pin's 另存为): a PNG where the user picks, starting in the folder used last.
 #[cfg(windows)]
 fn save_shot(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
+    save_png(app, || encode_png(width, height, rgba));
+}
+
+#[cfg(windows)]
+fn save_png<T: AsRef<[u8]>>(app: &AppHandle, encode: impl FnOnce() -> Result<T, String>) {
     use tauri_plugin_dialog::DialogExt;
     let mut dialog = app.dialog().file().set_title("保存截图").set_file_name(shot_name()).add_filter("PNG 图片", &["png"]);
     let last = shot_dir_file(app).and_then(|f| std::fs::read_to_string(f).ok()).map(PathBuf::from).filter(|d| d.is_dir());
@@ -1711,7 +1745,7 @@ fn save_shot(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
         dialog = dialog.set_directory(dir);
     }
     if let Some(path) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) {
-        let result = encode_png(width, height, rgba).and_then(|png| save_bytes(&path, &png));
+        let result = encode().and_then(|png| save_bytes(&path, png.as_ref()));
         if result.is_ok() {
             if let Some(dir) = path.parent() {
                 save_data(shot_dir_file(app), dir.to_string_lossy().as_bytes());
@@ -1750,100 +1784,130 @@ fn copy_compressed(request: Request<'_>) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn file_drop_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // DROPFILES is five 32-bit fields. pFiles = 20 bytes, fWide = TRUE.
+    let mut bytes = Vec::from([0u8; 20]);
+    bytes[0] = 20;
+    bytes[16] = 1;
+    bytes.extend(path.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes));
+    bytes
+}
+
+#[cfg(windows)]
 fn clipboard_file(path: &Path, png: Option<&[u8]>) -> Result<(), String> {
     const CF_HDROP: u32 = 15;
-    /// DROPFILES followed by the path list (wide, double-NUL terminated).
-    #[repr(C)]
-    struct DropFiles {
-        p_files: u32,
-        pt: [i32; 2],
-        f_nc: i32,
-        f_wide: i32,
+    let drop = file_drop_bytes(path);
+    let file = Clip::Id(CF_HDROP, &drop);
+    match png {
+        Some(png) => set_clipboard(&[file, Clip::Named("PNG", png)]),
+        None => set_clipboard(&[file]),
     }
-    let mut list: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
-    list.extend([0, 0]);
-    let header = DropFiles { p_files: std::mem::size_of::<DropFiles>() as u32, pt: [0, 0], f_nc: 0, f_wide: 1 };
-    let mut drop = unsafe { std::slice::from_raw_parts(&header as *const DropFiles as *const u8, std::mem::size_of::<DropFiles>()) }.to_vec();
-    drop.extend(list.iter().flat_map(|c| c.to_le_bytes()));
-    let mut items = vec![(Clip::Id(CF_HDROP), drop)];
-    if let Some(png) = png {
-        items.push((Clip::Named("PNG"), png.to_vec()));
-    }
-    set_clipboard(items)
 }
 
 /// A screenshot on the clipboard: "PNG" (browsers, Office, chat apps) plus a plain bitmap for
 /// older programs such as Paint.
 #[cfg(windows)]
 fn clipboard_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    const CF_DIB: u32 = 8;
-    let png = encode_png(width, height, rgba)?;
-    let dib = clipboard_dib(width, height, rgba);
-    set_clipboard(vec![(Clip::Named("PNG"), png), (Clip::Id(CF_DIB), dib)])
+    copy_png(width, height, rgba, &encode_png(width, height, rgba)?)
 }
 
 #[cfg(windows)]
-fn clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let (w, h) = (width as usize, height as usize);
-    let mut dib = Vec::with_capacity(40 + w * h * 4);
-    for v in [40u32, width, height] {
-        dib.extend(v.to_le_bytes());
+fn copy_png(width: u32, height: u32, rgba: &[u8], png: &[u8]) -> Result<(), String> {
+    set_clipboard(&[Clip::Named("PNG", png), Clip::Bitmap(width, height, rgba)])
+}
+
+#[cfg(windows)]
+fn dib_size(width: u32, height: u32, bytes: usize) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32
+        || u64::from(width) * u64::from(height) * 4 != bytes as u64 || bytes > isize::MAX as usize - 40 {
+        return Err("图片尺寸和数据不符".into());
     }
-    dib.extend(1u16.to_le_bytes());
-    dib.extend(32u16.to_le_bytes());
-    dib.extend([0u8; 24]);
-    // Bottom-up rows, BGRA.
-    for y in (0..h).rev() {
-        for px in rgba[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0 {
-            dib.extend([px[2], px[1], px[0], 255]);
+    Ok(40 + bytes)
+}
+
+/// Write bottom-up BGRA directly into the destination allocation.
+#[cfg(windows)]
+fn clipboard_dib(width: u32, height: u32, rgba: &[u8], dib: &mut [u8]) {
+    let (header, pixels) = dib.split_at_mut(40);
+    header[..4].copy_from_slice(&40u32.to_le_bytes());
+    header[4..8].copy_from_slice(&width.to_le_bytes());
+    header[8..12].copy_from_slice(&height.to_le_bytes());
+    header[12..16].copy_from_slice(&[1, 0, 32, 0]);
+    header[16..].fill(0);
+    let stride = width as usize * 4;
+    for (src, dst) in rgba.chunks_exact(stride).rev().zip(pixels.chunks_exact_mut(stride)) {
+        for (px, out) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+            *out = [px[2], px[1], px[0], 255];
         }
     }
-    dib
 }
 
 #[cfg(windows)]
-enum Clip {
-    Id(u32),
-    Named(&'static str),
+#[derive(Clone, Copy)]
+enum Clip<'a> {
+    Id(u32, &'a [u8]),
+    Named(&'static str, &'a [u8]),
+    Bitmap(u32, u32, &'a [u8]),
+}
+
+#[cfg(windows)]
+struct ClipboardBlock(windows::Win32::Foundation::HGLOBAL);
+
+#[cfg(windows)]
+impl Drop for ClipboardBlock {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::Foundation::GlobalFree(Some(self.0)); }
+    }
+}
+
+#[cfg(windows)]
+impl Clip<'_> {
+    fn prepare(self) -> Result<(u32, ClipboardBlock), String> {
+        use windows::core::HSTRING;
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+
+        const CF_DIB: u32 = 8;
+        unsafe {
+            let (id, size) = match self {
+                Clip::Id(id, bytes) => (id, bytes.len()),
+                Clip::Named(name, bytes) => (RegisterClipboardFormatW(&HSTRING::from(name)), bytes.len()),
+                Clip::Bitmap(w, h, rgba) => (CF_DIB, dib_size(w, h, rgba.len())?),
+            };
+            if id == 0 { return Err("无法注册剪贴板格式".into()); }
+            let block = ClipboardBlock(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size).map_err(|e| e.to_string())?);
+            let p = GlobalLock(block.0) as *mut u8;
+            if p.is_null() { return Err("剪贴板内存不足".into()); }
+            // The initialized block stays locked until the entire format is ready.
+            let dest = std::slice::from_raw_parts_mut(p, size);
+            match self {
+                Clip::Id(_, bytes) | Clip::Named(_, bytes) => dest.copy_from_slice(bytes),
+                Clip::Bitmap(w, h, rgba) => clipboard_dib(w, h, rgba, dest),
+            }
+            let _ = GlobalUnlock(block.0);
+            Ok((id, block))
+        }
+    }
 }
 
 /// Replaces the clipboard with these formats.
 #[cfg(windows)]
-fn set_clipboard(items: Vec<(Clip, Vec<u8>)>) -> Result<(), String> {
+fn set_clipboard(items: &[Clip<'_>]) -> Result<(), String> {
     write_clipboard(items, None)
 }
 
 /// A temporary selection copy must not overwrite anything copied since.
 /// The sequence check and the write share the same exclusive clipboard lock.
 #[cfg(windows)]
-fn write_clipboard(items: Vec<(Clip, Vec<u8>)>, expected: Option<u32>) -> Result<(), String> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+fn write_clipboard(items: &[Clip<'_>], expected: Option<u32>) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData};
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
-    struct Block(HGLOBAL);
-    impl Drop for Block {
-        fn drop(&mut self) {
-            unsafe { let _ = GlobalFree(Some(self.0)); }
-        }
-    }
+    // Prepare every format before emptying the clipboard or blocking other applications.
+    let prepared = items.iter().copied().map(Clip::prepare).collect::<Result<Vec<_>, _>>()?;
     unsafe {
-        // Prepare the data before emptying the clipboard or blocking other applications.
-        let mut prepared = Vec::with_capacity(items.len());
-        for (format, bytes) in items {
-            let id = match format {
-                Clip::Id(id) => id,
-                Clip::Named(name) => RegisterClipboardFormatW(&HSTRING::from(name)),
-            };
-            if id == 0 { return Err("无法注册剪贴板格式".into()); }
-            let block = Block(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?);
-            let p = GlobalLock(block.0) as *mut u8;
-            if p.is_null() { return Err("剪贴板内存不足".into()); }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-            let _ = GlobalUnlock(block.0);
-            prepared.push((id, block));
-        }
         // The selection window has closed. Use a thread-local owner for EmptyClipboard.
         let owner = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WINDOW_STYLE(0),
             0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).map_err(|e| e.to_string())?;
@@ -3016,7 +3080,10 @@ mod screenshot_tests {
         let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
         assert_eq!(decoded.dimensions(), (w, h));
         assert_eq!(*decoded.as_raw(), rgba);
-        let dib = clipboard_dib(w, h, &rgba);
+        let mut dib = vec![0x5a; dib_size(w, h, rgba.len()).unwrap()];
+        clipboard_dib(w, h, &rgba, &mut dib);
+        assert_eq!(dib.len(), 40 + rgba.len());
+        assert_eq!(&dib[16..40], &[0; 24]);
         for (saved, source) in dib[40..].chunks_exact(w as usize * 4).rev().zip(rgba.chunks_exact(w as usize * 4)) {
             let mut row = saved.to_vec();
             swap_rb(&mut row);
@@ -3025,11 +3092,75 @@ mod screenshot_tests {
     }
 
     #[test]
+    fn native_clipboard_blocks_preserve_text_files_png_html_and_bitmap() {
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        fn read(item: Clip<'_>, len: usize) -> (u32, Vec<u8>) {
+            let (id, block) = item.prepare().unwrap();
+            unsafe {
+                assert!(GlobalSize(block.0) >= len);
+                let p = GlobalLock(block.0).cast::<u8>();
+                assert!(!p.is_null());
+                let data = std::slice::from_raw_parts(p, len).to_vec();
+                let _ = GlobalUnlock(block.0);
+                (id, data)
+            }
+        }
+
+        let path = r"E:\临时\猫🐾.png";
+        let drop = file_drop_bytes(Path::new(path));
+        let mut expected = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        expected.extend(format!("{path}\0\0").encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(read(Clip::Id(15, &drop), drop.len()), (15, expected));
+        let text: Vec<_> = "票价\t0\r\n\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(read(Clip::Id(13, &text), text.len()), (13, text));
+        let html = "<table><tr><td>票价</td></tr></table>\0".as_bytes();
+        let (html_id, copy) = read(Clip::Named("HTML Format", html), html.len());
+        assert_eq!(copy, html);
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 255];
+        let png = encode_png(2, 1, &rgba).unwrap();
+        let (png_id, copy) = read(Clip::Named("PNG", &png), png.len());
+        assert_eq!(copy, png);
+        assert_ne!(html_id, png_id);
+        let (id, dib) = read(Clip::Bitmap(2, 1, &rgba), 48);
+        assert_eq!(id, 8);
+        assert_eq!(&dib[40..], &[3, 2, 1, 255, 6, 5, 4, 255]);
+        assert!(Clip::Bitmap(2, 2, &rgba).prepare().is_err());
+    }
+
+    #[test]
     fn clipboard_bitmap_is_bottom_up_bgra() {
         let rgba = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
-        let dib = clipboard_dib(2, 2, &rgba);
+        let mut dib = vec![0; dib_size(2, 2, rgba.len()).unwrap()];
+        clipboard_dib(2, 2, &rgba, &mut dib);
         assert_eq!(&dib[..16], &[40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32, 0]);
         assert_eq!(&dib[40..], &[9, 8, 7, 255, 12, 11, 10, 255, 3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn bitmap_rejects_incomplete_and_overflowing_buffers() {
+        for (w, h, bytes) in [(0, 40, 0), (10, 0, 0), (10, 12, 479), (2, 3, 28),
+                             (u32::MAX, u32::MAX, 4), (i32::MAX as u32, i32::MAX as u32, usize::MAX)] {
+            assert!(dib_size(w, h, bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn copied_long_png_only_reuses_the_unmodified_full_size_preview() {
+        let rgba = Arc::new((0..60).collect::<Vec<u8>>());
+        let preview = encode_png(3, 5, &rgba).unwrap();
+        let mut shot = LongShot { id: 1, rgba, w: 3, h: 5, preview, pane: (0, 3), full_preview: true, note: "" };
+        let (full, _) = shot.crop(&[(0, 5)], (0, 3)).unwrap();
+        assert!(matches!(shot.output_png(&full, 3, 5).unwrap(), std::borrow::Cow::Borrowed(_)));
+        let (cut, h) = shot.crop(&[(0, 1), (2, 4)], (1, 3)).unwrap();
+        let png = shot.output_png(&cut, 2, h).unwrap();
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (2, 3));
+        assert_eq!(image.as_raw(), cut.as_ref());
+        shot.full_preview = false;
+        shot.preview.clear();
+        let png = shot.output_png(&full, 3, 5).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().into_rgba8().as_raw(), full.as_ref());
     }
 
     #[test]

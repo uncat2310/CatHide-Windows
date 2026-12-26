@@ -80,7 +80,7 @@ export async function loadPdf(renderer: GlassRenderer, path: string, password?: 
       customName: false,
       rotation: 0,
       crop: FULL_CROP,
-      doc: { id: docId, pdf: pdf.id, page, ptPerPx: ((pg.w * 72) / 96) / w },
+      doc: { id: docId, pdf: pdf.id, page, ptPerPx: [pg.w * 0.75 / w, pg.h * 0.75 / h] },
     };
   });
   try {

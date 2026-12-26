@@ -39,30 +39,39 @@ export function sourceRows(h: number, rotation: Rotation, r: Region) {
  * furthest from the artificial edge. Equal text at different positions survives. */
 export function joinTiles(tiles: Tile[], readings: Block[][]): Row[] {
   const kept: Row[] = [];
+  let boundary: number[] = [], previousEnd = 0;
   for (const [tile, blocks] of readings.entries()) {
     const { horizontal, x, y, width, height } = tiles[tile];
-    const at = horizontal ? x : y, extent = horizontal ? width : height;
+    const next = tiles[tile + 1];
+    const nextStart = next ? (horizontal ? next.x : next.y) : Infinity;
     const score = (r: Block, t: number) => {
       const s = horizontal ? r.x : r.y, d = horizontal ? r.w : r.h;
       const a = horizontal ? tiles[t].x : tiles[t].y;
-      return d + Math.min(100, s - a, a + (horizontal ? tiles[t].width : tiles[t].height) - s - d);
+      return d + Math.min(100, t ? s - a : Infinity,
+        tiles[t + 1] ? a + (horizontal ? tiles[t].width : tiles[t].height) - s - d : Infinity);
     };
-    const prev = kept.length;
+    // A single reading at a cut is still useful. Only reconcile it when
+    // another tile actually contains the same line.
+    const prev = boundary.length;
     for (const b of blocks) {
       const start = horizontal ? b.x : b.y;
       const stop = start + (horizontal ? b.w : b.h);
-      if ((tile > 0 && start <= at + 3) || (tile + 1 < tiles.length && stop >= at + extent - 3)) continue;
       const row = { ...b, tile };
       let match = -1;
-      for (let i = prev - 1; i >= 0 && kept[i].tile >= tile - 1; i--) {
-        const p = kept[i];
+      for (let j = start < previousEnd ? prev - 1 : -1; j >= 0; j--) {
+        const i = boundary[j], p = kept[i];
+        if (p.tile === tile) continue;
         const ox = Math.min(b.x + b.w, p.x + p.w) - Math.max(b.x, p.x);
         const oy = Math.min(b.y + b.h, p.y + p.h) - Math.max(b.y, p.y);
         if (ox > 0.68 * Math.min(b.w, p.w) && oy > 0.68 * Math.min(b.h, p.h)) { match = i; break; }
       }
-      if (match < 0) kept.push(row);
-      else if (score(row, tile) > score(kept[match], kept[match].tile)) kept[match] = row;
+      if (match < 0) {
+        if (stop > nextStart) boundary.push(kept.length);
+        kept.push(row);
+      } else if (score(row, tile) > score(kept[match], kept[match].tile)) kept[match] = row;
     }
+    previousEnd = horizontal ? x + width : y + height;
+    boundary = boundary.filter(i => (horizontal ? kept[i].x + kept[i].w : kept[i].y + kept[i].h) > nextStart);
   }
   return kept;
 }

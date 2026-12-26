@@ -43,6 +43,28 @@ test("reconcile OCR jitter at a seam without swallowing a repeated label or a se
   assert.equal(merged[0].lines.length, 2);
 });
 
+test("lone lines near either artificial edge survive in both orientations", () => {
+  for (const horizontal of [false, true]) {
+    const tiles = horizontal ? overlayTiles(4000, 700) : overlayTiles(700, 4000);
+    const box = (at, column, text) => horizontal
+      ? { x: at, y: column, w: 36, h: 22, text }
+      : { x: column, y: at, w: 22, h: 36, text };
+    const a = box(2075, 10, "North");
+    const b = box(1890, 10, "South");
+    const partial = box(2076, 84, "Stat");
+    const full = box(2074, 84, "Station");
+    assert.deepEqual(joinTiles(tiles, [[a, partial], [b, full]]),
+      [{ ...a, tile: 0 }, { ...full, tile: 1 }, { ...b, tile: 1 }]);
+  }
+});
+
+test("two labels in one tile survive even if the previous tile read them as a single fragment", () => {
+  const tiles = overlayTiles(700, 4000);
+  const fragment = { x: 10, y: 2068, w: 205, h: 32, text: "HomeNews" };
+  const a = { ...fragment, w: 88, text: "Home" }, b = { ...fragment, x: 126, w: 89, text: "News" };
+  assert.deepEqual(joinTiles(tiles, [[fragment], [a, b]]), [{ ...a, tile: 1 }, { ...b, tile: 1 }]);
+});
+
 test("batches preserve partial outputs, share no more than two tiles, and never truncate paragraphs", () => {
   const rows = Array.from({length: 220}, (_, tile) => ({ tile }));
   const groups = rows.map(({ tile }) => ({ text: "Item #" + tile, indices: [tile] }));

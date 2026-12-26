@@ -74,7 +74,7 @@ export function TableResult({ table, review, children }: { table?: string[][] | 
         <button aria-pressed={plain} onClick={() => setPlain(true)}><Text size={14} />文字</button>
         <span>{table.length + " 行 × " + columns + " 列"}</span>
       </div>
-      <div className="ocr-grid" hidden={plain}>
+      <div className="ocr-grid" hidden={plain} style={{ containIntrinsicInlineSize: total + "px" }}>
         <table ref={grid} aria-label="识别出的表格" style={{ minWidth: total }}>
           <colgroup>{widths.map((width, i) => <col key={i} style={{ width: (100 * width / total) + "%" }} />)}</colgroup>
           <tbody>
