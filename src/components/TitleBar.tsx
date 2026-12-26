@@ -1,5 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, Contrast, Copy, Crop, Pipette, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, Shield, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
+import { ChevronLeft, Contrast, Copy, Crop, Pipette, Eye, FileText, Folder, Image as ImageIcon, Languages, Layers, Minimize2, Minus, MoonStar, Pencil, Redo2, RotateCcw, ScanText, Settings, Share, Square, Sun, Undo2, X, Pin } from "lucide-react";
+import { AutoRedactIcon } from "./AutoRedactIcon";
 import { useEffect, useRef, useState } from "react";
 import { THEME_NEXT, THEME_TITLE, type ThemeMode } from "../lib/model";
 import type { editorShortcuts } from "../lib/shortcuts";
@@ -13,8 +14,6 @@ export interface TitleInfo {
   ext: string;
   dims: string | null;
   position: string | null;
-  /** A PDF page: its position in the document. */
-  page?: { index: number; count: number };
 }
 
 interface Props {
@@ -61,8 +60,6 @@ interface Props {
   onCompare: (on: boolean) => void;
   onTheme: (t: ThemeMode) => void;
   onRename: (stem: string) => void;
-  /** Go to a page of the current PDF (0-based). */
-  onPage: (index: number) => void;
 }
 
 const ICON = { strokeWidth: 1.75 };
@@ -87,7 +84,7 @@ function MacTitleBar(p: Props) {
       {p.hasImage && p.title && (
         <div className="tb-center" data-tauri-drag-region>
           <Glass className="capsule tb-title">
-            <TitleContent info={p.title} onRename={p.onRename} onPage={p.onPage} />
+            <TitleContent info={p.title} onRename={p.onRename} />
           </Glass>
         </div>
       )}
@@ -99,13 +96,7 @@ function MacTitleBar(p: Props) {
   );
 }
 
-/**
- * Windows: the toolbars hug the centred file name — [back · open · theme · settings] [导出]
- * [name] [edit] — so the middle reads as one balanced group, while the corners hold the app icon
- * (left) and the caption buttons (right), as in other Windows apps. 导出, the one action that
- * opens a menu, stands on its own after the left group. The theme toggle lives in the left
- * toolbar, or next to the caption buttons on the home screen.
- */
+/** Windows keeps file commands and history left of the document, tools and caption buttons right. */
 function WinTitleBar(p: Props) {
   return (
     <header className={p.hasImage ? "titlebar win has-image" : "titlebar win"} data-tauri-drag-region>
@@ -114,12 +105,12 @@ function WinTitleBar(p: Props) {
           <img src={appIcon} alt="" width={20} height={20} draggable={false} data-tauri-drag-region />
           <span data-tauri-drag-region>猫猫藏藏</span>
         </div>
-        {p.hasImage && <Toolbar aria-label="文件" items={[[...fileGroup(p), themeItem(p), settingsItem(p)], <ExportMenu key="export" {...p} />]} />}
+        {p.hasImage && <Toolbar aria-label="文件" items={[[...fileGroup(p), themeItem(p), settingsItem(p)], <ExportMenu key="export" {...p} />, historyGroup(p)]} />}
       </div>
       <div className="tb-center" data-tauri-drag-region>
         {p.hasImage && p.title && (
           <Glass className="capsule tb-title">
-            <TitleContent info={p.title} onRename={p.onRename} onPage={p.onPage} />
+            <TitleContent info={p.title} onRename={p.onRename} />
           </Glass>
         )}
       </div>
@@ -188,19 +179,26 @@ function ExportMenu(p: Props) {
   return <Menu className="export-menu" aria-label="导出" icon={<Share {...ICON} />} align="start" items={items} />;
 }
 
-/** 撤销 重做 清空 · 裁剪 识别 文字 翻译 对比. */
+function historyGroup(p: Props): ToolbarItem[] {
+  return [
+    { label: p.shortcuts.hint("undo", "撤销"), icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
+    { label: p.shortcuts.hint("redo", "重做"), icon: <Redo2 {...ICON} />, onSelect: p.onRedo, disabled: !p.canRedo },
+    { label: "清空打码和标注", icon: <RotateCcw {...ICON} />, onSelect: p.onClear, disabled: !p.canClear },
+  ];
+}
+
 function EditTools(p: Props) {
   const busy = (active: boolean) => !p.canDetect && !active;
+  const crop: ToolbarItem = { label: "裁剪与旋转", icon: <Crop {...ICON} />, onSelect: p.onCrop, pressed: p.cropActive, disabled: !p.canShare && !p.cropActive };
   const tools: ToolbarItem[] = [
-    { label: "裁剪与旋转", icon: <Crop {...ICON} />, onSelect: p.onCrop, pressed: p.cropActive, disabled: !p.canShare && !p.cropActive },
-    { label: p.shortcuts.hint("autoDetect", "自动打码"), icon: <Shield {...ICON} />, onSelect: p.onDetect, pressed: p.detectActive, disabled: busy(p.detectActive) },
+    { label: p.shortcuts.hint("autoDetect", "自动打码"), icon: <AutoRedactIcon />, onSelect: p.onDetect, pressed: p.detectActive, disabled: busy(p.detectActive) },
   ];
   if (p.onOcr) tools.push({ label: p.shortcuts.hint("ocrText", "识别文字"), icon: <ScanText {...ICON} />, onSelect: p.onOcr, pressed: p.ocrActive, disabled: busy(p.ocrActive) });
   if (p.onTranslate)
     tools.push({ label: p.shortcuts.hint("translate", "原位翻译"), icon: <Languages {...ICON} />, onSelect: p.onTranslate, pressed: p.translateActive, disabled: busy(p.translateActive) });
   if (p.onPalette) tools.push({ label: p.shortcuts.hint("palette", "取色"), icon: <Pipette data-palette-toggle="" {...ICON} />, onSelect: p.onPalette, pressed: p.paletteActive, disabled: busy(p.paletteActive) });
   if (p.onPin) tools.push({ label: "贴图", icon: <Pin {...ICON} />, onSelect: p.onPin, disabled: !p.canShare });
-  tools.push({ label: COMPARE, icon: <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />, pressed: p.comparing });
+  const compare: ToolbarItem = { label: COMPARE, icon: <Eye {...ICON} fill={p.comparing ? "currentColor" : "none"} />, pressed: p.comparing };
   const held = (e: React.SyntheticEvent) => (e.target as Element).closest<HTMLElement>(`.lg-toolbar-item[aria-label="${CSS.escape(COMPARE)}"]`);
   return (
     <Toolbar
@@ -224,14 +222,7 @@ function EditTools(p: Props) {
       onPointerUp={(e) => held(e) && p.onCompare(false)}
       onPointerCancel={(e) => held(e) && p.onCompare(false)}
       onLostPointerCapture={(e) => held(e) && p.onCompare(false)}
-      items={[
-        [
-          { label: p.shortcuts.hint("undo", "撤销"), icon: <Undo2 {...ICON} />, onSelect: p.onUndo, disabled: !p.canUndo },
-          { label: p.shortcuts.hint("redo", "重做"), icon: <Redo2 {...ICON} />, onSelect: p.onRedo, disabled: !p.canRedo },
-          { label: "清空打码和标注", icon: <RotateCcw {...ICON} />, onSelect: p.onClear, disabled: !p.canClear },
-        ],
-        tools,
-      ]}
+      items={isMac ? [historyGroup(p), [crop, ...tools, compare]] : [tools, [crop, compare]]}
     />
   );
 }
@@ -246,7 +237,7 @@ function themeTitle(theme: ThemeMode) {
 }
 
 /** File name (click to rename), position badge and pixel size. */
-function TitleContent({ info, onRename, onPage }: { info: TitleInfo; onRename: (stem: string) => void; onPage: (index: number) => void }) {
+function TitleContent({ info, onRename }: { info: TitleInfo; onRename: (stem: string) => void }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -282,7 +273,7 @@ function TitleContent({ info, onRename, onPage }: { info: TitleInfo; onRename: (
             setDraft(info.name);
             setEditing(true);
           }}
-          data-tip="点击重命名文件"
+          data-tip={[info.name + (info.ext ? "." + info.ext : ""), info.dims, "点击重命名"].filter(Boolean).join(" · ")}
         >
           {info.position && <span className="badge">{info.position}</span>}
           <span className="fname">
@@ -295,56 +286,10 @@ function TitleContent({ info, onRename, onPage }: { info: TitleInfo; onRename: (
               <span className="dims">{info.dims}</span>
             </>
           )}
-          <Pencil size={11} strokeWidth={2.2} className="pencil" />
+          {isMac && <Pencil size={11} strokeWidth={2.2} className="pencil" />}
         </button>
       )}
-      {info.page && <Pager page={info.page} onPage={onPage} />}
     </>
-  );
-}
-
-/** ‹ 3 / 120 › for PDF pages; type a number and press Enter to jump. */
-function Pager({ page, onPage }: { page: { index: number; count: number }; onPage: (index: number) => void }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const cancelled = useRef(false);
-  const go = () => {
-    if (cancelled.current) {
-      cancelled.current = false;
-      setDraft(null);
-      return;
-    }
-    const n = parseInt(draft ?? "", 10);
-    if (n >= 1 && n <= page.count) onPage(n - 1);
-    setDraft(null);
-  };
-  return (
-    <div className="pager" role="group" aria-label="PDF 页码">
-      <button onClick={() => onPage(page.index - 1)} disabled={page.index === 0} data-tip="上一页 (PageUp)" aria-label="上一页">
-        <ChevronLeft size={15} strokeWidth={2.2} />
-      </button>
-      <span className="pg">
-        <input
-          value={draft ?? String(page.index + 1)}
-          style={{ ["--digits" as string]: String(page.count).length }}
-          onFocus={(e) => (setDraft(String(page.index + 1)), e.currentTarget.select())}
-          onChange={(e) => setDraft(e.target.value.replace(/\D/g, ""))}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") e.currentTarget.blur();
-            if (e.key === "Escape") {
-              cancelled.current = true;
-              e.currentTarget.blur();
-            }
-          }}
-          onBlur={go}
-          aria-label={`页码，共 ${page.count} 页`}
-          data-tip="输入页码后按 Enter 跳转"
-        />
-        <span className="total">/ {page.count} 页</span>
-      </span>
-      <button onClick={() => onPage(page.index + 1)} disabled={page.index >= page.count - 1} data-tip="下一页 (PageDown)" aria-label="下一页">
-        <ChevronRight size={15} strokeWidth={2.2} />
-      </button>
-    </div>
   );
 }
 

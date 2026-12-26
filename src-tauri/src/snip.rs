@@ -849,7 +849,7 @@ const SLOTS: [Option<(Item, u16, &str)>; 19] = [
     None,
     Some((Item::Undo, 0xE7A7, "撤销 (Ctrl+Z)")),
     None,
-    Some((Item::Mask, 0xE72E, "自动打码 (A) · Enter 复制")),
+    Some((Item::Mask, 0, "自动打码 (A) · Enter 复制")), // Custom vector, see paint_redact_icon.
     Some((Item::Ocr, 0xE8C1, "识别文字 (O)")),
     Some((Item::Translate, 0xF2B7, "原位翻译 (T)")),
     Some((Item::Palette, 0xE790, "取色 (C)")),
@@ -1807,6 +1807,28 @@ impl Overlay {
         clip(RECT { left:r.left-pad, top:r.top-pad, right:r.right+pad, bottom:r.bottom+pad }, self.w, self.h)
     }
 
+    // Match AutoRedactIcon in the editor on both Direct2D and GDI+.
+    unsafe fn paint_redact_icon<G: ToolShapes>(&self, g: &G, r: RECT) {
+        let color = self.icon_color(Item::Mask, false);
+        let unit = self.scale * 0.75;
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let at = |x: f32, y: f32| P { x: cx + (x - 12.0) * unit, y: cy + (y - 12.0) * unit };
+        for row in 0..3 {
+            for column in 0..=row {
+                let pos = at(2.0 + 7.0 * column as f32, 3.0 + 7.0 * row as f32);
+                let left = pos.x.round() as i32;
+                let top = pos.y.round() as i32;
+                let side = (4.0 * unit).round() as i32;
+                g.round_rect(RECT { left, top, right: left + side, bottom: top + side }, unit, color, None);
+            }
+        }
+        g.polygon(&[
+            at(18.0, 1.0), at(19.6, 5.4), at(24.0, 7.0), at(19.6, 8.6),
+            at(18.0, 13.0), at(16.4, 8.6), at(12.0, 7.0), at(16.4, 5.4),
+        ], color);
+    }
+
     unsafe fn paint_buttons<G: ToolShapes>(&self, g: &G) {
         for (r, item, i) in &self.toolbar {
             match item {
@@ -1825,26 +1847,33 @@ impl Overlay {
                     } else if !G::LAYERED_HOVER && !disabled && self.hovered == Some(*i) {
                         g.round_rect(inset, 7.0 * self.scale, if self.dark { 0x21FFFFFF } else { 0x14000000 }, None);
                     }
+                    if *item == Item::Mask {
+                        self.paint_redact_icon(g, *r);
+                    }
                 }
             }
         }
+    }
+
+    fn icon_color(&self, item: Item, stop: bool) -> u32 {
+        if !self.enabled(item) {
+            if self.dark { 0xFF626262 } else { 0xFFAAAAAE }
+        } else if self.selected(item) {
+            0xFFFFFFFF
+        } else if item == Item::Copy {
+            if self.dark { 0xFF45D678 } else { 0xFF169648 }
+        } else if stop {
+            if self.dark { 0xFFFF6C64 } else { 0xFFDE3C34 }
+        } else if self.dark { 0xFFE8E8E8 } else { 0xFF242428 }
     }
 
     fn for_icons(&self, mut draw: impl FnMut(RECT, u16, u32)) {
         let recording = crate::record::active();
         for &(r, item, i) in &self.toolbar {
             let (Some(item), Some(slot)) = (item, SLOTS[i]) else { continue };
+            if slot.1 == 0 { continue; }
             let stop = item == Item::Record && recording;
-            let color = if !self.enabled(item) {
-                if self.dark { 0xFF626262 } else { 0xFFAAAAAE }
-            } else if self.selected(item) {
-                0xFFFFFFFF
-            } else if item == Item::Copy {
-                if self.dark { 0xFF45D678 } else { 0xFF169648 }
-            } else if stop {
-                if self.dark { 0xFFFF6C64 } else { 0xFFDE3C34 }
-            } else if self.dark { 0xFFE8E8E8 } else { 0xFF242428 };
-            draw(r, if stop { 0xE71A } else { slot.1 }, color);
+            draw(r, if stop { 0xE71A } else { slot.1 }, self.icon_color(item, stop));
         }
     }
 

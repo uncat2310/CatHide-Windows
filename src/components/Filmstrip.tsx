@@ -22,6 +22,8 @@ export interface DockTile {
 interface Props {
   tiles: DockTile[];
   current: number;
+  pageCount: number;
+  onPage: (index: number) => void;
   /** Zoomed in past fit and not expanded: show only a "1/5" capsule. */
   collapsed: boolean;
   /** Zoomed in: the expanded Dock gets a button to fold it back. */
@@ -69,6 +71,31 @@ function useWidth() {
   return w;
 }
 
+/** Go directly to a page of this PDF. A focus change alone should never switch files. */
+function PageNumber({ page, count, onPage }: { page: number; count: number; onPage: Props["onPage"] }) {
+  return (
+    <label className="dock-page" data-tip="输入页码后按 Enter 跳转">
+      <input
+        key={page}
+        inputMode="numeric"
+        defaultValue={page}
+        aria-label={`页码，共 ${count} 页`}
+        style={{ width: Math.max(28, 14 + 8 * String(count).length) }}
+        onFocus={e => e.currentTarget.select()}
+        onKeyDown={e => {
+          if ((e.key !== "Enter" && e.key !== "Escape") || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          const value = /^\d+$/.test(e.currentTarget.value) ? Number(e.currentTarget.value) : 0;
+          e.currentTarget.blur();
+          if (e.key === "Enter" && value >= 1 && value <= count) onPage(value - 1);
+        }}
+        onBlur={e => { e.currentTarget.value = String(page); }}
+      />
+      <span>/ {count}</span>
+    </label>
+  );
+}
+
 function Dock(p: Props) {
   const engine = useEngine();
   const strip = useRef<HTMLDivElement>(null);
@@ -88,11 +115,16 @@ function Dock(p: Props) {
 
   // Tiles shrink a little when there are many; past that the Dock pages through them.
   const n = p.tiles.length;
-  const avail = Math.min(useWidth() - 32, 1100) - 20 - 52 - (p.collapsible ? 36 : 0);
+  const page = p.pageCount > 1 ? p.tiles[p.current]?.page : undefined;
+  const jump = page ? 52 + 16 * String(p.pageCount).length : 0;
+  // Reserve room for file separators as well as the page field, add and collapse buttons.
+  const dividers = useMemo(() => p.tiles.reduce((n, tile) => n + Number(tile.groupStart), 0), [p.tiles]);
+  const avail = Math.min(useWidth() - 32, 1100) - 24 - 52 - (p.collapsible ? 36 : 0) - jump;
   const tw = Math.max(50, Math.min(64, Math.floor(avail / Math.max(1, n)) - GAP));
-  const fits = Math.max(1, Math.floor((avail + GAP) / (tw + GAP)));
+  const fits = Math.max(1, Math.floor((avail + GAP - 14 * dividers) / (tw + GAP)));
   const paged = n > fits;
-  const size = paged ? Math.max(1, Math.floor((avail - 2 * (ARROW + GAP) + GAP) / (tw + GAP + 2))) : n;
+  const room = avail - 2 * (ARROW + GAP) + GAP;
+  const size = paged ? Math.max(1, Math.floor(Math.max(room / (tw + GAP + 14), (room - 14 * dividers) / (tw + GAP)))) : n;
   const [start, setStart] = useState(0);
   const first = Math.max(0, Math.min(start, n - size));
   // Keep the current tile in view when it changes (arrows may then move away from it freely).
@@ -116,6 +148,7 @@ function Dock(p: Props) {
     <>
       <Glass className="dock pop">
         <div className="dock-row" ref={area}>
+          {page != null && <PageNumber page={page} count={p.pageCount} onPage={p.onPage} />}
           {paged && (
             <button className="dock-arrow" onClick={() => setStart(Math.max(0, first - size + 1))} disabled={first === 0} aria-label="向前翻" data-tip="向前翻">
               <ChevronLeft size={17} strokeWidth={2.2} />
@@ -134,6 +167,7 @@ function Dock(p: Props) {
                   style={t.thumb ? { backgroundImage: `url(${t.thumb})` } : undefined}
                   role="option"
                   aria-selected={i === p.current}
+                  onClick={e => { if (e.detail === 0) p.onSelect(i); }}
                   aria-label={t.page ? `${t.label} 第 ${t.page} 页` : t.label}
                   onContextMenu={(e) => {
                     e.preventDefault();
