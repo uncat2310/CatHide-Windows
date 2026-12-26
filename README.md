@@ -8,13 +8,13 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.28/CatHide-v3.4.28-Windows-x64.zip)　·　[稳定版 3.4.28](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.30/CatHide-v3.4.30-Windows-x64.zip)　·　[稳定版 3.4.30](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="精修窗口，聊天记录中的地址、订单号和二维码已遮挡，右上角的星光方格是自动打码">
 
 </div>
 
-[**3.4.29 预发布**](https://github.com/uncat2310/CatHide-Windows/releases/tag/v3.4.29)　优化高刷新率录屏，减少重复帧和短时卡顿。编码繁忙时继续采集，减少计时条干扰。窗口缩小和还原时复用缓冲，保持视频尺寸不变。部分设备仍有偶发重复帧，窗口缩放兼容性待进一步验证。
+[**3.4.30**](https://github.com/uncat2310/CatHide-Windows/releases/tag/v3.4.30)　改进高帧率录屏和暂停续录，减少编码繁忙时的跳帧。窗口缩小、还原时保持视频尺寸不变。
 
 ## 从一次截图开始
 
@@ -230,6 +230,7 @@ PNG 使用无损编码，JPEG 有损。勾选「尺寸缩小一半」会减少�
 - **录屏**　按 `F1` 后直接按 `R` 录鼠标所在的屏幕，拖出选区再按 `R` 录局部，单击窗口再按 `R` 只录这个窗口。移动或调整选框后，录制范围改为选区。录制中仍可按 `F1` 截图。录屏条可暂停、继续，点「完成」保存 MP4 并复制文件。默认保存到「视频」下的「猫猫藏藏」文件夹。
 - **画质**　在「设置 → 录屏」中分别选择分辨率（720p、1080p、2K）和帧率（30、60、120 fps）。小选区不放大。实际帧率受屏幕刷新率、画面变化和编码能力限制。
 - **编码**　默认使用 H.264。检测到硬件支持时可选 HEVC，编码器启动失败时自动改用 H.264。仅能软件编码时，最高录制 1080p 30 fps，不可用的选项会变灰。
+- **窗口兼容模式**　Intel Arc B370（8086:B081）录单个窗口时自动使用软件缩放和 H.264 编码，最高 1080p 30 fps，避开窗口缩放时的显卡视频处理路径。全屏和选区沿用原设置。
 - **录制选项**　可选系统声音、麦克风、两者或静音，也能设置指针效果、倒计时和保存位置。画质旁的全屏体积估算会随编码和声音变化，实际大小取决于画面内容。
 - **贴图**　框选后按 `P`，或单击精修工具栏的图钉。拖动贴图可以移动，右键可以复制、另存或恢复原始大小，双击或按 `Esc` 关闭。
 

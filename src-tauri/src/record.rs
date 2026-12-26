@@ -2,13 +2,16 @@
 //! Windows are used, so nothing is added to the download:
 //! - Windows.Graphics.Capture hands over the screen as GPU textures (our own bar and frame are
 //!   left out with WDA_EXCLUDEFROMCAPTURE);
-//! - the D3D11 video processor crops, scales and converts each frame to NV12 on the GPU;
+//! - D3D11 normally crops, scales and converts to NV12. On affected adapters, window
+//!   recording uses a CPU path without a video processor or hardware encoder;
 //! - Media Foundation's sink writer encodes H.264 or hardware HEVC
 //!   and AAC into the MP4;
 //! - WASAPI records what the speakers play (loopback) and / or the microphone; both are mixed.
 //!
 //! Frames are written at a fixed rate (the last picture again when nothing changed: almost free
 //! for the encoder), so every player handles the file; a still screen costs next to nothing.
+
+mod compat;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -70,7 +73,7 @@ pub struct Finished {
     /// Sound that was asked for but could not be recorded ("麦克风" when Windows' privacy
     /// settings keep desktop apps from it, for instance).
     pub missing: Option<&'static str>,
-    /// No graphics-card H.264 encoder: the picture was capped at 1080p 30 (the processor encodes).
+    /// The requested quality exceeded the software encoder limit.
     pub lowered: bool,
     /// Actual video codec, including fallback if the hardware rejects the format.
     pub hevc: bool,
@@ -310,7 +313,7 @@ fn fail(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 
 /// A D3D11 device that can run the video processor, on the graphics card showing `monitor`
 /// when it can (the picture then never crosses cards).
-unsafe fn device_for(monitor: Option<HMONITOR>) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+unsafe fn device_for(monitor: Option<HMONITOR>, window: bool) -> Option<(ID3D11Device, ID3D11DeviceContext, bool)> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
     let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
     while let Ok(a) = factory.EnumAdapters1(adapters.len() as u32) {
@@ -329,11 +332,13 @@ unsafe fn device_for(monitor: Option<HMONITOR>) -> Option<(ID3D11Device, ID3D11D
     adapters.sort_by_key(|a| !shows(a));
     for a in adapters {
         let (mut device, mut context) = (None, None);
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        let compat = a.GetDesc1().is_ok_and(|d| compat::required(window, d.VendorId, d.DeviceId));
+        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if !compat { flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT; }
         if D3D11CreateDevice(&a, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).is_ok() {
             if let (Some(d), Some(c)) = (device, context) {
-                if d.cast::<ID3D11VideoDevice>().is_ok() {
-                    return Some((d, c));
+                if compat || d.cast::<ID3D11VideoDevice>().is_ok() {
+                    return Some((d, c, compat));
                 }
             }
         }
@@ -418,10 +423,6 @@ fn minor_update(previous: Option<(i64, u64)>, next: Option<(i64, u64)>, fps: u32
 }
 
 unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
-    let soft = software_only();
-    let quality = effective_quality(opts.quality, soft);
-    let lowered = quality != quality_index(opts.quality);
-    let preset = &PRESETS[quality as usize];
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|_| "这个版本的 Windows 不支持录屏（需要 Windows 10 1903 或更新）。".to_string())?;
     // What to record and which part of it.
     let window = match source {
@@ -442,6 +443,13 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         }
         Source::Window(hwnd) => (interop.CreateForWindow(hwnd).map_err(fail("窗口"))?, Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), None),
     };
+    let Some((device, context, compat)) = device_for(monitor, window.is_some()) else {
+        return Err("录屏失败：没有找到能用的显卡。".into());
+    };
+    let soft = compat || software_only();
+    let quality = effective_quality(opts.quality, soft);
+    let lowered = quality != quality_index(opts.quality);
+    let preset = &PRESETS[quality as usize];
     // 120 frames a second only on a screen that shows that many.
     // (59 or 119 Hz screens count as 60 and 120.)
     let (fps, in_order) = capture_rate(monitor.and_then(|m| refresh_rate(m)), preset.fps);
@@ -452,7 +460,6 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     // Fewer frames than the preset (a slower screen): fewer bits, though not in proportion.
     let bps = (bitrate(ow, oh, preset) as f64 * (fps as f64 / preset.fps as f64).sqrt()) as u32;
 
-    let Some((device, context)) = device_for(monitor) else { return Err("录屏失败：没有找到能用的显卡。".into()) };
     if let Ok(mt) = context.cast::<ID3D11Multithread>().or_else(|_| device.cast()) {
         let _ = mt.SetMultithreadProtected(true);
     }
@@ -467,8 +474,11 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         let _ = op.join();
     }
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    let buffers = capture_buffers(size.Width, size.Height, fps);
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, format, buffers, size)
+    // Leave room for restoring a normal window or maximising it, without
+    // repeatedly replacing live WGC surfaces during a drag.
+    let mut pool_size = if compat { compat::reserve(size, monitor) } else { size };
+    let buffers = capture_buffers(pool_size.Width, pool_size.Height, fps);
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, format, buffers, pool_size)
         .map_err(fail("屏幕"))?;
     let session = pool.CreateCaptureSession(&item).map_err(fail("屏幕"))?;
     let _ = session.SetIsBorderRequired(false);
@@ -477,11 +487,15 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     // window on a 120 Hz display. Sample at the requested rate in one place.
     let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
-    // Crop → scale → NV12 on the GPU, into a ring of pictures for the encoder.
-    let vdev: ID3D11VideoDevice = device.cast().map_err(fail("显卡"))?;
-    let vctx: ID3D11VideoContext = context.cast().map_err(fail("显卡"))?;
-    let encoding_device = device.clone();
-    let mut st = Stage::new(&device, &vdev, &vctx, crop, (ow, oh), fps)?;
+    let encoding_device = (!compat).then(|| device.clone());
+    let mut pipeline = if compat {
+        Pipeline::Cpu(compat::Readback::new(&device, pool_size)?)
+    } else {
+        let vdev = device.cast().map_err(fail("显卡"))?;
+        let vctx = context.cast().map_err(fail("显卡"))?;
+        let stage = Stage::new(&device, &vdev, &vctx, crop, (ow, oh), fps)?;
+        Pipeline::Gpu { vdev, vctx, stage }
+    };
 
     // The sound, opened before the file so the file knows whether it has any.
     let mut sound: Vec<AudioIn> = Vec::new();
@@ -495,8 +509,8 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         }
     }
 
+    let mut previous_crop = crop;
     let mut last_change = None;
-    let mut pool_size = size;
     let mut next = None;
     let convert = move |pool: &Direct3D11CaptureFramePool, paused: bool| -> Result<Option<Captured>, String> {
         let Ok(frame) = pool.TryGetNextFrame() else { return Ok(None) };
@@ -524,17 +538,24 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
             let rt = wrap(&device).map_err(fail("显卡"))?;
             context.Flush();
             pool.Recreate(&rt, format, buffers, cap).map_err(fail("调整录屏尺寸"))?;
-            if larger.right > st.capacity.right || larger.bottom > st.capacity.bottom {
-                st = Stage::new(&device, &vdev, &vctx, larger, (ow, oh), fps)?;
+            match &mut pipeline {
+                Pipeline::Cpu(reader) => *reader = compat::Readback::new(&device, cap)?,
+                Pipeline::Gpu { vdev, vctx, stage } => {
+                    if larger.right > stage.capacity.right || larger.bottom > stage.capacity.bottom {
+                        *stage = Stage::new(&device, vdev, vctx, larger, (ow, oh), fps)?;
+                    }
+                }
             }
             next = None;
             last_change = None;
             pool_size = cap;
             return Ok(None);
         }
-        let resizing = crop != st.crop;
-        if resizing {
-            next = None;
+        if crop != previous_crop {
+            previous_crop = crop;
+            // A live drag can change the crop on every 120 Hz refresh.
+            // Keep the software sampler at the selected output rate.
+            if !compat { next = None; }
             last_change = None;
         }
         let changed = if area.is_some() { damage(&frame, crop) } else { None };
@@ -553,20 +574,29 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         if right > desc.Width || bottom > desc.Height {
             return Ok(None);
         }
-        if resizing {
-            st.resize(&context, &vctx, crop, ow, oh);
-        }
+        let (vdev, vctx, st) = match &mut pipeline {
+            Pipeline::Gpu { vdev, vctx, stage } => (vdev, vctx, stage),
+            Pipeline::Cpu(reader) => {
+                // Map only our private staging texture, after returning the WGC frame.
+                reader.copy(&context, &tex, crop);
+                let _ = frame.Close();
+                drop(tex);
+                let picture = reader.read(&context, crop, (ow, oh))?;
+                return Ok(Some(Captured { picture: Picture::Cpu(picture), time, revision: false }));
+            }
+        };
+        if crop != st.crop { st.resize(&context, vctx, crop, ow, oh); }
         let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right, bottom, back: 1 };
         context.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, &tex, 0, Some(&bx));
         let _ = frame.Close();
-        let Some((picture, view)) = st.output(&device, &vdev, ow, oh, fps)? else { return Ok(None) };
+        let Some((picture, view)) = st.output(&device, vdev, ow, oh, fps)? else { return Ok(None) };
         let streams = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(Some(st.input.clone())), ..Default::default() }];
         let result = vctx.VideoProcessorBlt(&st.vp, &view, 0, &streams);
         let [mut s] = streams;
         std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
         result.map_err(fail("转换录屏画面"))?;
         if !revision { last_change = change; }
-        Ok(Some(Captured { picture, time, revision }))
+        Ok(Some(Captured { picture: Picture::Gpu(picture), time, revision }))
     };
     let mut frames = subscribe(pool, session, fps, convert)?;
     let with_audio = !sound.is_empty();
@@ -608,7 +638,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     }, |rx, ready| {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(fail("编码线程"))?;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        let encoded = encode_frames(&encoding_device, path, (ow, oh), fps, bps, soft, with_audio, prefer_hevc, rx, ready);
+        let encoded = encode_frames(encoding_device.as_ref(), path, (ow, oh), fps, bps, soft, with_audio, prefer_hevc, rx, ready);
         CoUninitialize();
         encoded
     });
@@ -620,7 +650,18 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing, lowered, hevc, dropped })
 }
 
-type Picture = Arc<ID3D11Texture2D>;
+type Surface = Arc<ID3D11Texture2D>;
+
+enum Pipeline {
+    Gpu { vdev: ID3D11VideoDevice, vctx: ID3D11VideoContext, stage: Stage },
+    Cpu(compat::Readback),
+}
+
+#[derive(Clone)]
+enum Picture {
+    Gpu(Surface),
+    Cpu(Arc<Vec<u8>>),
+}
 
 struct Captured {
     picture: Picture,
@@ -793,7 +834,7 @@ fn held_slots(elapsed: Duration, fps: u32, index: u64) -> u64 {
 // owner to each DXGI buffer so the GPU cannot paint over queued encoder input.
 #[windows_core::implement(windows::Win32::System::Com::IAgileObject)]
 struct PictureLease {
-    _picture: Picture,
+    _picture: Surface,
 }
 
 impl windows::Win32::System::Com::IAgileObject_Impl for PictureLease_Impl {}
@@ -827,20 +868,21 @@ fn frame_pipe<T: Send, R, W: Send>(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn encode_frames(
-    device: &ID3D11Device, path: &Path, (ow, oh): (u32, u32), fps: u32, bps: u32, soft: bool,
+    device: Option<&ID3D11Device>, path: &Path, (ow, oh): (u32, u32), fps: u32, bps: u32, soft: bool,
     with_audio: bool, prefer_hevc: bool, rx: mpsc::Receiver<Frame>, ready: mpsc::Sender<()>,
 ) -> Result<bool, String> {
-    // Share the capture device with the encoder and the MP4 sink.
-    let mut token = 0u32;
-    let mut manager = None;
-    MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(fail("编码器"))?;
-    let manager = manager.ok_or("录屏失败：编码器")?;
-    manager.ResetDevice(device, token).map_err(fail("编码器"))?;
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 3).map_err(fail("编码器"))?;
     let attrs = attrs.ok_or("录屏失败：编码器")?;
     attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, (!soft) as u32).map_err(fail("编码器"))?;
-    attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager).map_err(fail("编码器"))?;
+    if let Some(device) = device {
+        let mut token = 0u32;
+        let mut manager = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(fail("编码器"))?;
+        let manager = manager.ok_or("录屏失败：编码器")?;
+        manager.ResetDevice(device, token).map_err(fail("编码器"))?;
+        attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager).map_err(fail("编码器"))?;
+    }
     attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(fail("编码器"))?;
     // Some drivers advertise HEVC but reject the requested size or frame rate.
     // Retry only before capture starts, with a fresh writer and the H.264 bitrate.
@@ -853,11 +895,15 @@ unsafe fn encode_frames(
     ready.send(()).map_err(|_| "录屏已停止。")?;
     // Besides queued pictures, keep the encoder's recent surfaces alive.
     let mut submitted = VecDeque::with_capacity(RING);
+    let mut wrote_video = false;
     let encoded = rx.into_iter().try_for_each(|frame| -> Result<(), String> {
         if let Some((index, picture)) = frame.video {
             write_video(&writer, video, fps, index, &picture).map_err(fail("视频编码"))?;
-            submitted.push_back(picture);
-            if submitted.len() == RING { submitted.pop_front(); }
+            wrote_video = true;
+            if let Picture::Gpu(surface) = picture {
+                submitted.push_back(surface);
+                if submitted.len() == RING { submitted.pop_front(); }
+            }
         }
         if let (Some(stream), Some(packet)) = (audio, frame.audio) {
             write_sound(&writer, stream, packet).map_err(fail("声音编码"))?;
@@ -866,7 +912,7 @@ unsafe fn encode_frames(
     });
     let saved = writer.Finalize();
     encoded?;
-    if !submitted.is_empty() { saved.map_err(fail("保存文件"))?; }
+    if wrote_video { saved.map_err(fail("保存文件"))?; }
     Ok(hevc)
 }
 
@@ -884,12 +930,18 @@ fn frame_grace(fps: u32, late: Duration) -> Duration {
 }
 
 unsafe fn write_video(writer: &IMFSinkWriter, video: u32, fps: u32, index: u64, picture: &Picture) -> windows::core::Result<()> {
-    const LEASE: windows_core::GUID = windows_core::GUID::from_u128(0x68ea0ec0_2320_48c1_8831_a76f73cb54bf);
-    let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, picture.as_ref(), 0, false)?;
-    let lease: windows::Win32::System::Com::IAgileObject = PictureLease { _picture: picture.clone() }.into();
-    buffer.cast::<IMFDXGIBuffer>()?.SetUnknown(&LEASE, &lease)?;
-    let len = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
-    buffer.SetCurrentLength(len)?;
+    let buffer = match picture {
+        Picture::Gpu(picture) => {
+            const LEASE: windows_core::GUID = windows_core::GUID::from_u128(0x68ea0ec0_2320_48c1_8831_a76f73cb54bf);
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, picture.as_ref(), 0, false)?;
+            let lease: windows::Win32::System::Com::IAgileObject = PictureLease { _picture: picture.clone() }.into();
+            buffer.cast::<IMFDXGIBuffer>()?.SetUnknown(&LEASE, &lease)?;
+            let len = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+            buffer.SetCurrentLength(len)?;
+            buffer
+        }
+        Picture::Cpu(pixels) => compat::memory_buffer(pixels)?,
+    };
     let s = MFCreateSample()?;
     s.AddBuffer(&buffer)?;
     let pts = frame_ticks(index, fps);
@@ -1131,7 +1183,7 @@ struct Stage {
     input: ID3D11VideoProcessorInputView,
     vp: ID3D11VideoProcessor,
     venum: ID3D11VideoProcessorEnumerator,
-    outs: Vec<(Picture, ID3D11VideoProcessorOutputView)>,
+    outs: Vec<(Surface, ID3D11VideoProcessorOutputView)>,
     trim_wait: u32,
 }
 
@@ -1207,7 +1259,7 @@ impl Stage {
     }
 
     unsafe fn output(&mut self, device: &ID3D11Device, vdev: &ID3D11VideoDevice, ow: u32, oh: u32, fps: u32)
-        -> Result<Option<(Picture, ID3D11VideoProcessorOutputView)>, String>
+        -> Result<Option<(Surface, ID3D11VideoProcessorOutputView)>, String>
     {
         if let Some(slot) = reusable_slot(&mut self.outs, self.trim_wait == 0) {
             self.trim_wait = self.trim_wait.saturating_sub(1);
