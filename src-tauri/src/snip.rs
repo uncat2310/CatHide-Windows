@@ -1170,10 +1170,10 @@ struct Overlay {
     /// Backgrounds of translated text on complex areas.
     blur: Option<Surface>,
     /// Window frames (top first) then monitors, in overlay coordinates: click-to-pick targets.
-    targets: Vec<RECT>,
+    targets: Vec<(RECT, Option<isize>)>,
     monitors: Vec<Screen>,
-    /// The windows among the targets (overlay coordinates, top first), for 录屏 of one window.
-    windows: Vec<(RECT, isize)>,
+    /// Only a click records a window. A monitor or a dragged area may have identical bounds.
+    clicked_window: Option<isize>,
     scale: f32,
     ink_scale: f32,
     font: HFONT,
@@ -1294,14 +1294,15 @@ impl Overlay {
         let (w, h) = (src.w, src.h);
         let shift = |r: RECT| clip(RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y }, w, h);
         for m in &mut monitors { m.rect = shift(m.rect); }
-        let windows: Vec<(RECT, isize)> = targets.into_iter().map(|(r, h)| (shift(r), h)).filter(|(r, _)| r.right - r.left > 8 && r.bottom - r.top > 8).collect();
-        let mut all: Vec<RECT> = windows.iter().map(|(r, _)| *r).collect();
-        all.extend(monitors.iter().map(|m| m.rect));
-        // The desktop (Program Manager) is a "window" too, but recording it means the whole screen.
-        let windows: Vec<(RECT, isize)> = windows.into_iter().filter(|(_, h)| !is_desktop(HWND(*h as *mut _))).collect();
+        let mut targets: Vec<_> = targets.into_iter()
+            .map(|(r, h)| (shift(r), h))
+            .filter(|(r, _)| r.right - r.left > 8 && r.bottom - r.top > 8)
+            .map(|(r, h)| (r, (!is_desktop(HWND(h as *mut _))).then_some(h)))
+            .collect();
+        targets.extend(monitors.iter().map(|m| (m.rect, None)));
 
         let mouse = POINT { x: cursor.x - origin.x, y: cursor.y - origin.y };
-        let hover = all.iter().find(|r| contains(r, mouse)).copied();
+        let hover = targets.iter().find(|(r, _)| contains(r, mouse)).map(|t| t.0);
 
         let mut overlay = Self {
             w,
@@ -1313,9 +1314,9 @@ impl Overlay {
             back,
             blur: None,
             masks: MaskSources::default(),
-            targets: all,
+            targets,
             monitors,
-            windows,
+            clicked_window: None,
             scale: 0.0,
             ink_scale: 0.0,
             font: HFONT::default(),
@@ -1409,7 +1410,7 @@ unsafe fn run_overlay() -> Option<(Action, Shot)> {
                 let (cx, cy) = ((m.left + m.right) / 2, (m.top + m.bottom) / 2);
                 let (hw, hh) = (o.px(360.0), o.px(180.0));
                 let sel = RECT { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh };
-                o.sel = Some(sel);
+                o.set_area(Some(sel));
                 if TEST_PICKER.load(Ordering::Relaxed) == 1 {
                     o.inplace = Some(InPlaceShot { inbox: None, sel, status: InPlaceStatus::Done { target: "简体中文" }, blocks: Vec::new(), translated: Vec::new(), fits: Vec::new() });
                 } else {
@@ -1511,8 +1512,15 @@ impl Overlay {
     }
 
     /// The topmost window under the point, or the whole screen.
-    fn snap(&self, p: POINT) -> Option<RECT> {
-        self.targets.iter().find(|r| contains(r, p)).copied()
+    fn snap(&self, p: POINT) -> Option<(RECT, Option<isize>)> {
+        self.targets.iter().find(|(r, _)| contains(r, p)).copied()
+    }
+
+    fn set_area(&mut self, area: Option<RECT>) {
+        if self.sel != area {
+            self.clicked_window = None;
+            self.sel = area;
+        }
     }
 
     /// Which edges of the selection the point is on (within 5 pt), for resizing.
@@ -1655,7 +1663,7 @@ impl Overlay {
     fn perform(&mut self, action: Action) {
         if !self.permits(action) { return; }
         if self.sel.is_none() {
-            self.sel = self.hover;
+            self.set_area(self.hover);
         }
         self.commit_pending_arrow();
         if self.sel.is_some() {
@@ -1708,7 +1716,7 @@ impl Overlay {
         } else {
             Vec::new()
         };
-        let window = if action == Action::Record { self.windows.iter().find(|(wr, _)| *wr == r).map(|(_, h)| *h) } else { None };
+        let window = if action == Action::Record { self.clicked_window } else { None };
         Some(Shot { width: w as u32, height: h as u32, rgba, marks, origin: (self.origin.x + r.left, self.origin.y + r.top), window })
     }
 
@@ -2486,7 +2494,7 @@ impl Overlay {
         match self.drag {
             Drag::None => {
                 if self.sel.is_none() {
-                    self.hover = self.snap(p);
+                    self.hover = self.snap(p).map(|t| t.0);
                 }
                 let width = self.line_bar.width();
                 self.line_bar.moved(p, self.scale);
@@ -2520,15 +2528,15 @@ impl Overlay {
                 if (p.x - start.x).abs().max((p.y - start.y).abs()) > 3 {
                     self.drag = Drag::Selecting(start);
                     self.reset_marks();
-                    self.sel = Some(self.drag_rect(start, p));
+                    self.set_area(Some(self.drag_rect(start, p)));
                 }
             }
-            Drag::Selecting(start) => self.sel = Some(self.drag_rect(start, p)),
+            Drag::Selecting(start) => self.set_area(Some(self.drag_rect(start, p))),
             Drag::Move { grab, orig } => {
                 let (rw, rh) = (orig.right - orig.left, orig.bottom - orig.top);
                 let x = (orig.left + p.x - grab.x).clamp(0, self.w - rw);
                 let y = (orig.top + p.y - grab.y).clamp(0, self.h - rh);
-                self.sel = Some(RECT { left: x, top: y, right: x + rw, bottom: y + rh });
+                self.set_area(Some(RECT { left: x, top: y, right: x + rw, bottom: y + rh }));
             }
             Drag::Resize { edges, orig } => {
                 let mut r = orig;
@@ -2547,7 +2555,7 @@ impl Overlay {
                 let mut next = self.drag_rect(POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom });
                 if edges & (LEFT | RIGHT) == 0 { next.right = orig.right; }
                 if edges & (TOP | BOTTOM) == 0 { next.bottom = orig.bottom; }
-                self.sel = Some(next);
+                self.set_area(Some(next));
             }
         }
     }
@@ -2607,7 +2615,10 @@ impl Overlay {
             Drag::Pending(_) => {
                 // A click without dragging takes the window (or screen) under the pointer.
                 if self.sel.is_none() {
-                    self.sel = self.snap(p);
+                    if let Some((rect, window)) = self.snap(p) {
+                        self.sel = Some(rect);
+                        self.clicked_window = window;
+                    }
                 }
             }
             _ => {}
@@ -2615,8 +2626,8 @@ impl Overlay {
         self.drag = Drag::None;
         if let Some(s) = self.sel {
             if s.right - s.left < 2 || s.bottom - s.top < 2 {
-                self.sel = None;
-                self.hover = self.snap(p);
+                self.set_area(None);
+                self.hover = self.snap(p).map(|t| t.0);
                 self.reset_marks();
             }
         }
@@ -2634,8 +2645,8 @@ impl Overlay {
         } else if self.tool.is_some() {
             self.set_tool(None);
         } else if self.sel.is_some() {
-            self.sel = None;
-            self.hover = self.snap(self.mouse);
+            self.set_area(None);
+            self.hover = self.snap(self.mouse).map(|t| t.0);
             self.drag = Drag::None;
             self.reset_marks();
         } else {
@@ -2709,7 +2720,7 @@ impl Overlay {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                 let x = (r.left + dx).clamp(0, self.w - rw);
                 let y = (r.top + dy).clamp(0, self.h - rh);
-                self.sel = Some(RECT { left: x, top: y, right: x + rw, bottom: y + rh });
+                self.set_area(Some(RECT { left: x, top: y, right: x + rw, bottom: y + rh }));
                 return;
             }
             _ => {}
@@ -2725,7 +2736,7 @@ impl Overlay {
         }
         // 录屏 with nothing selected: the whole screen under the mouse.
         if record && self.sel.is_none() {
-            self.sel = Some(self.monitor_of(self.mouse));
+            self.set_area(Some(self.monitor_of(self.mouse)));
             self.finish(Some(Action::Record));
             return;
         }
