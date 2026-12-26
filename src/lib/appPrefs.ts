@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { inTauri } from "./platform";
 import { migrateMaskKey, SNIP_KEY_DEFAULTS } from "./shortcuts";
 
@@ -20,7 +20,8 @@ export interface AppPrefs {
   /** Why turning it on did not work. */
   adminMessage: string | null;
   setAdminHotkeys: (on: boolean) => void;
-  recProfiles: [height: number, fps: number, mbPerMinute: number][];
+  recProfiles: [height: number, fps: number, h264MB: number, hevcMB: number][];
+  recHevc: boolean;
   recQuality: number;
   /** 录屏声音: what the speakers play, the microphone (either, both or none). */
   recSystem: boolean;
@@ -50,7 +51,7 @@ export interface AppPrefs {
 
 export type PrefName = "tray" | "autostart" | "autoUpdate" | "backgroundInstall";
 
-export type RecordPrefs = Pick<AppPrefs, "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
+export type RecordPrefs = Pick<AppPrefs, "recHevc" | "recQuality" | "recSystem" | "recMic" | "recCountdown" | "recCursor">;
 
 type State = Omit<AppPrefs, "available" | "message" | "set" | "adminBusy" | "adminMessage" | "setAdminHotkeys" | "setRecord" | "setSnipKeys" | "pickRecordDir" | "resetRecordDir" | "openRecordDir" | "recMessage">;
 
@@ -104,23 +105,41 @@ export function useAppPrefs(migrateEditorKey = false): AppPrefs {
         .finally(() => setAdminBusy(false)),
     );
   }, []);
+  const [recMessage, setRecMessage] = useState<string | null>(null);
+  // Keep rapid arrow-key changes responsive. Only the last queued choice needs a disk write.
+  const pending = useRef<RecordPrefs | null>(null);
+  const saving = useRef(Promise.resolve());
   const setRecord = useCallback((change: Partial<RecordPrefs>) => {
-    setState((s) => {
-      if (!s) return s;
-      const n = { ...s, ...change };
-      void import("@tauri-apps/api/core").then(({ invoke }) =>
-        invoke<State>("set_record_prefs", { quality: n.recQuality, system: n.recSystem, mic: n.recMic, countdown: n.recCountdown, cursor: n.recCursor }).then(setState, () => undefined),
-      );
-      return n;
+    if (!state) return;
+    const next = { ...(pending.current ?? state), ...change };
+    pending.current = next;
+    setState(s => s && { ...s, ...change });
+    setRecMessage(null);
+    saving.current = saving.current.then(async () => {
+      if (pending.current !== next) return;
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const { recProfiles } = await invoke<State>("set_record_prefs", {
+          quality: next.recQuality, hevc: next.recHevc, system: next.recSystem,
+          mic: next.recMic, countdown: next.recCountdown, cursor: next.recCursor,
+        });
+        if (pending.current === next) setState(s => s && { ...s, recProfiles });
+      } catch (error) {
+        if (pending.current !== next) return;
+        setRecMessage(typeof error === "string" ? error : "录屏设置未保存，请重试。");
+        const saved = await import("@tauri-apps/api/core").then(m => m.invoke<State>("app_prefs")).catch(() => null);
+        if (saved && pending.current === next) setState(saved);
+      } finally {
+        if (pending.current === next) pending.current = null;
+      }
     });
-  }, []);
+  }, [state]);
   const setSnipKeys = useCallback((keys: number[]) => {
     setMessage(null);
     void import("@tauri-apps/api/core").then(({ invoke }) =>
       invoke<State>("set_snip_keys", { keys }).then(setState, (error) => setMessage(String(error))),
     );
   }, []);
-  const [recMessage, setRecMessage] = useState<string | null>(null);
   const recDirCall = useCallback((cmd: string) => {
     setRecMessage(null);
     void import("@tauri-apps/api/core").then(({ invoke }) =>
@@ -139,6 +158,7 @@ export function useAppPrefs(migrateEditorKey = false): AppPrefs {
     resetRecordDir: () => recDirCall("reset_record_dir"),
     openRecordDir: () => recDirCall("open_record_dir"),
     recProfiles: state?.recProfiles ?? [],
+    recHevc: state?.recHevc ?? false,
     recQuality: state?.recQuality ?? 1,
     recSystem: state?.recSystem ?? true,
     recMic: state?.recMic ?? false,

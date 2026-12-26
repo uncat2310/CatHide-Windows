@@ -8,24 +8,7 @@ import { SnipKey } from "./SnipKey";
 import { openPage, sizeMB, useUpdate } from "../lib/update";
 import { useSnipHotkey } from "../lib/snipHotkey";
 import { useDialogFocus } from "../lib/useDialogFocus";
-import { Combo } from "./Combo";
-
-function profileLabel(value: string) {
-  return <span className="rec-profile">{value.split(" · ").map(text => <span key={text}>{text}</span>)}</span>;
-}
-/** Index: 1 = system sound, 2 = microphone. */
-const REC_SOUND = ["静音", "系统声音", "麦克风", "系统声音与麦克风"];
-const REC_COUNTDOWN: [number, string][] = [[0, "关闭"], [3, "3 秒"], [5, "5 秒"], [10, "10 秒"]];
-const REC_CURSOR = ["显示", "显示指针与点击效果", "隐藏"];
-/** A long folder path as its drive and last two folders ("C:\…\Videos\猫猫藏藏"): the end is what tells folders apart. */
-/** What the 保存位置 drop-down offers (it shows the folder itself). */
-const REC_DIR_OPEN = "在资源管理器里打开";
-const REC_DIR_CHANGE = "更改位置…";
-const REC_DIR_RESET = "恢复默认（视频\\猫猫藏藏）";
-function shortPath(p: string) {
-  const parts = p.split("\\").filter(Boolean);
-  return p.length <= 26 || parts.length <= 3 ? p : `${parts[0]}\\…\\${parts.slice(-2).join("\\")}`;
-}
+import { RecordingSettings } from "./RecordingSettings";
 
 interface Props {
   prefs: AppPrefs;
@@ -62,8 +45,6 @@ const toolKeys = [
 ] as const;
 
 export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, newVersion, onUpdateStarted, onWelcome, onClose }: Props) {
-  const profiles = prefs.recProfiles.map(([height, fps, mb]) =>
-    `${height === 1440 ? "2K" : height + "p"} · ${fps} fps · 约 ${mb} MB/分钟`);
   const [page, setPage] = useState<Page>("general");
   const [translationOpened, setTranslationOpened] = useState(false);
   const dialog = useDialogFocus<HTMLDivElement>('[aria-selected="true"]');
@@ -313,69 +294,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
           )}
         </div>
         <div {...panel("record")}>
-          {snip.available && prefs.available && (
-            <section className="settings-sec">
-              <h3>录制选项</h3>
-              <div className="sc-card">
-                <div className="switch-row">
-                  <span>
-                    画质
-                    <Help>2K 为 2560 × 1440。较小选区保留原尺寸，实际帧率和体积取决于屏幕与编码器。</Help>
-                  </span>
-                  <span className="rec-pick">
-                    <Combo ariaLabel="录屏画质" value={profiles[prefs.recQuality] ?? profiles[1] ?? ""} options={profiles}
-                      format={profileLabel} onChange={(v) => prefs.setRecord({ recQuality: profiles.indexOf(v) })} />
-                  </span>
-                </div>
-                <div className="switch-row">
-                  <span>声音</span>
-                  <span className="rec-pick">
-                    <Combo
-                      ariaLabel="录屏声音"
-                      value={REC_SOUND[(prefs.recSystem ? 1 : 0) + (prefs.recMic ? 2 : 0)]}
-                      options={REC_SOUND}
-                      onChange={(v) => {
-                        const i = Math.max(0, REC_SOUND.indexOf(v));
-                        prefs.setRecord({ recSystem: (i & 1) !== 0, recMic: (i & 2) !== 0 });
-                      }}
-                    />
-                  </span>
-                </div>
-                <div className="switch-row">
-                  <span>
-                    鼠标指针
-                    <Help>单独录制窗口时不显示点击效果。</Help>
-                  </span>
-                  <span className="rec-pick">
-                    <Combo ariaLabel="录屏鼠标" value={REC_CURSOR[prefs.recCursor] ?? REC_CURSOR[0]} options={REC_CURSOR} onChange={(v) => prefs.setRecord({ recCursor: Math.max(0, REC_CURSOR.indexOf(v)) })} />
-                  </span>
-                </div>
-                <div className="switch-row">
-                  <span>倒计时</span>
-                  <span className="rec-pick">
-                    <Combo
-                      ariaLabel="录屏倒计时"
-                      value={(REC_COUNTDOWN.find(([n]) => n === prefs.recCountdown) ?? REC_COUNTDOWN[0])[1]}
-                      options={REC_COUNTDOWN.map(([, t]) => t)}
-                      onChange={(v) => prefs.setRecord({ recCountdown: (REC_COUNTDOWN.find(([, t]) => t === v) ?? REC_COUNTDOWN[0])[0] })}
-                    />
-                  </span>
-                </div>
-                <div className="switch-row">
-                  <span>保存到</span>
-                  <span className="rec-pick">
-                    <Combo
-                      ariaLabel={`录屏保存位置：${prefs.recDir}`}
-                      value={shortPath(prefs.recDir)}
-                      options={prefs.recDirCustom ? [REC_DIR_OPEN, REC_DIR_CHANGE, REC_DIR_RESET] : [REC_DIR_OPEN, REC_DIR_CHANGE]}
-                      onChange={(v) => (v === REC_DIR_OPEN ? prefs.openRecordDir() : v === REC_DIR_CHANGE ? prefs.pickRecordDir() : v === REC_DIR_RESET && prefs.resetRecordDir())}
-                    />
-                  </span>
-                </div>
-                {prefs.recMessage && <small className="warn">{prefs.recMessage}</small>}
-              </div>
-            </section>
-          )}
+          {page === "record" && snip.available && prefs.available && <RecordingSettings prefs={prefs} />}
         </div>
         <div {...panel("translate")}>
           {translationOpened && <TranslateSettings />}

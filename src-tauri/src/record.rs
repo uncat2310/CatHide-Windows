@@ -3,7 +3,7 @@
 //! - Windows.Graphics.Capture hands over the screen as GPU textures (our own bar and frame are
 //!   left out with WDA_EXCLUDEFROMCAPTURE);
 //! - the D3D11 video processor crops, scales and converts each frame to NV12 on the GPU;
-//! - Media Foundation's sink writer encodes H.264 (the graphics card's encoder when it has one)
+//! - Media Foundation's sink writer encodes H.264 or hardware HEVC
 //!   and AAC into the MP4;
 //! - WASAPI records what the speakers play (loopback) and / or the microphone; both are mixed.
 //!
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{CreateSolidBrush, EnumDisplaySettingsW, GetM
 use windows::Win32::Graphics::GdiPlus as gp;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy)]
 pub struct Options {
     pub quality: u8,
+    pub hevc: bool,
     pub system_audio: bool,
     pub mic: bool,
     /// 倒计时: seconds before the recording starts (0 = at once).
@@ -69,6 +70,8 @@ pub struct Finished {
     pub missing: Option<&'static str>,
     /// No graphics-card H.264 encoder: the picture was capped at 1080p 30 (the processor encodes).
     pub lowered: bool,
+    /// Actual video codec, including fallback if the hardware rejects the format.
+    pub hevc: bool,
     /// Frames left out because the computer fell behind.
     pub dropped: u64,
 }
@@ -82,21 +85,44 @@ struct Preset {
     bps: u32,
 }
 
-/// Persisted by index. The monitor and encoder may lower the requested frame rate.
-const PRESETS: [Preset; 5] = [
+/// The first five indices are stored by older versions. Append new combinations only.
+const PRESETS: [Preset; 9] = [
     Preset { long: 1280, short: 720, fps: 30, bps: 1_000_000 },
     Preset { long: 1920, short: 1080, fps: 30, bps: 2_500_000 },
     Preset { long: 1920, short: 1080, fps: 60, bps: 5_000_000 },
     Preset { long: 2560, short: 1440, fps: 60, bps: 8_000_000 },
     Preset { long: 2560, short: 1440, fps: 120, bps: 12_000_000 },
+    Preset { long: 1280, short: 720, fps: 60, bps: 2_000_000 },
+    Preset { long: 1280, short: 720, fps: 120, bps: 3_000_000 },
+    Preset { long: 1920, short: 1080, fps: 120, bps: 7_500_000 },
+    Preset { long: 2560, short: 1440, fps: 30, bps: 4_000_000 },
 ];
 
 const AAC_BYTES_PER_SEC: u32 = 16_000;
+pub type Profiles = [(u32, u32, u32, u32); PRESETS.len()];
 
-/// The menu and encoder share a single preset table. Both audio sources mix to one track.
-pub fn profiles(with_audio: bool) -> [(u32, u32, u32); PRESETS.len()] {
+pub fn quality_index(id: u8) -> u8 {
+    if (id as usize) < PRESETS.len() { id } else { 1 }
+}
+
+fn effective_quality(id: u8, software: bool) -> u8 {
+    let id = quality_index(id);
+    let p = &PRESETS[id as usize];
+    // Software encoding is capped at 1080p / 30. Do not upscale 720p for the fallback.
+    if software && (p.short > 1080 || p.fps > 30) { u8::from(p.short >= 1080) } else { id }
+}
+
+fn codec_bitrate(bps: u32, hevc: bool) -> u32 {
+    if hevc { bps * 68 / 100 } else { bps }
+}
+
+/// Short side, fps, MB/min with H.264, MB/min with HEVC. Both audio sources mix to one track.
+pub fn profiles(with_audio: bool) -> Profiles {
     let audio = if with_audio { AAC_BYTES_PER_SEC } else { 0 };
-    PRESETS.each_ref().map(|p| (p.short, p.fps, ((p.bps / 8 + audio) * 60 + 500_000) / 1_000_000))
+    PRESETS.each_ref().map(|p| {
+        let mb = |hevc| ((codec_bitrate(p.bps, hevc) / 8 + audio) * 60 + 500_000) / 1_000_000;
+        (p.short, p.fps, mb(false), mb(true))
+    })
 }
 
 /// The monitor's refresh rate in Hz (None when Windows doesn't say).
@@ -156,6 +182,24 @@ fn bitrate(w: u32, h: u32, p: &Preset) -> u32 {
     (p.bps as f64 * share.clamp(0.3, 1.0)) as u32
 }
 
+// Timestamp names have one-second precision. Never overwrite a previous recording
+// or delete it when a new capture fails to start.
+fn reserve_recording(path: &Path) -> Result<PathBuf, String> {
+    let mut candidate = path.to_owned();
+    let mut n = 1;
+    loop {
+        match std::fs::File::create_new(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                candidate = path.with_file_name(format!("{stem}-{n}.mp4"));
+            }
+            Err(e) => return Err(format!("无法创建录屏文件，请检查保存位置（{e}）")),
+        }
+    }
+}
+
 /// Records until `stop` (blocking) and finishes the file. On failure the file is removed.
 pub fn record(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
     if ACTIVE.swap(true, Ordering::Relaxed) {
@@ -177,27 +221,46 @@ pub fn record(source: Source, path: &Path, opts: Options) -> Result<Finished, St
         }
     }
     COUNTDOWN.store(0, Ordering::Relaxed);
-    let result = unsafe {
+    let result = reserve_recording(path).and_then(|path| unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Frames on time even when the computer is busy (the work itself is small).
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let r = match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
-            Ok(()) => {
-                let r = capture(source, path, opts);
-                let _ = MFShutdown();
-                r
-            }
-            Err(_) => Err("这台电脑缺少 Windows 的媒体功能，没法录屏（N 版 Windows 需要先安装「媒体功能包」）。".into()),
-        };
+        let r = media_session(|| capture(source, &path, opts));
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        if r.is_err() { let _ = std::fs::remove_file(&path); }
         r
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_file(path);
-    }
+    });
     ACTIVE.store(false, Ordering::Relaxed);
     result
+}
+
+fn media_session<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let result = match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+            Ok(()) => {
+                let result = run();
+                let _ = MFShutdown();
+                result
+            }
+            Err(_) => Err("Windows 缺少媒体功能，请先安装媒体功能包。".into()),
+        };
+        if initialized { CoUninitialize(); }
+        result
+    }
+}
+
+/// The display uses exactly the same fallback map as capture, without changing saved choices.
+pub fn encoder_support() -> Result<(bool, Vec<u8>), String> {
+    media_session(|| unsafe {
+        let soft = software_only();
+        let effective = (0..PRESETS.len()).map(|i| effective_quality(i as u8, soft)).collect();
+        Ok((!soft && hardware_encoder(MFVideoFormat_HEVC), effective))
+    })
+}
+
+unsafe fn software_only() -> bool {
+    std::env::var_os("CATHIDE_TEST_SOFT_ENCODER").is_some() || !hardware_encoder(MFVideoFormat_H264)
 }
 
 fn fail(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -274,14 +337,10 @@ fn source_rect(area: Option<RECT>, width: i32, height: i32) -> Option<RECT> {
 }
 
 unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
-    let mut preset = &PRESETS[(opts.quality as usize).min(PRESETS.len() - 1)];
-    // Without a graphics-card encoder the processor does it all: 1080p 30 at most, which most
-    // processors keep up with (60 frames or 2K would drop frames on a slower one).
-    let soft = !hardware_h264() || std::env::var_os("CATHIDE_TEST_SOFT_ENCODER").is_some();
-    let lowered = soft && opts.quality > 1;
-    if lowered {
-        preset = &PRESETS[1];
-    }
+    let soft = software_only();
+    let quality = effective_quality(opts.quality, soft);
+    let lowered = quality != quality_index(opts.quality);
+    let preset = &PRESETS[quality as usize];
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|_| "这个版本的 Windows 不支持录屏（需要 Windows 10 1903 或更新）。".to_string())?;
     // What to record and which part of it.
     let window = match source {
@@ -357,7 +416,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         }
     }
 
-    // The MP4: H.264 (hardware when there is one) + AAC.
+    // Share the capture device with the encoder and the MP4 sink.
     let mut token = 0u32;
     let mut manager = None;
     MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(fail("编码器"))?;
@@ -369,55 +428,14 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, (!soft) as u32).map_err(fail("编码器"))?;
     attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager).map_err(fail("编码器"))?;
     attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(fail("编码器"))?;
-    let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFByteStream>, &attrs).map_err(fail("创建文件"))?;
-
-    let out = media_type(&MFMediaType_Video, &MFVideoFormat_H264)?;
-    let input_type = media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
-    for t in [&out, &input_type] {
-        let _ = t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
-        let _ = t.SetUINT64(&MF_MT_FRAME_SIZE, pack(ow, oh));
-        let _ = t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1));
-        let _ = t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1));
-        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-        let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
-    }
-    let _ = out.SetUINT32(&MF_MT_AVG_BITRATE, bps);
-    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
-    let video = writer.AddStream(&out).map_err(fail("视频编码器"))?;
-    // Variable bitrate around the target (a still screen takes far less), a key frame every 2 s.
-    let mut params = None;
-    MFCreateAttributes(&mut params, 3).map_err(fail("编码器"))?;
-    let params = params.ok_or("录屏失败：编码器")?;
-    let _ = params.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
-    let _ = params.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bps);
-    let _ = params.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps * 2);
-    if soft {
-        // Faster over smaller for the processor's encoder (0 fastest … 100 best).
-        let _ = params.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 33);
-    }
-    if writer.SetInputMediaType(video, &input_type, &params).is_err() {
-        writer.SetInputMediaType(video, &input_type, None::<&IMFAttributes>).map_err(fail("视频编码器"))?;
-    }
-    let audio = if sound.is_empty() {
-        None
-    } else {
-        let aac = media_type(&MFMediaType_Audio, &MFAudioFormat_AAC)?;
-        let pcm = media_type(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
-        for t in [&aac, &pcm] {
-            let _ = t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            let _ = t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE);
-            let _ = t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
-        }
-        let _ = aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC);
-        let _ = pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
-        let _ = pcm.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4);
-        let stream = writer.AddStream(&aac).map_err(fail("声音编码器"))?;
-        writer.SetInputMediaType(stream, &pcm, None::<&IMFAttributes>).map_err(fail("声音编码器"))?;
-        Some(stream)
+    // Some drivers advertise HEVC but reject the requested size or frame rate.
+    // Retry only before capture starts, with a fresh writer and the H.264 bitrate.
+    let open = |hevc| open_writer(path, &attrs, (ow, oh), fps, bps, soft, !sound.is_empty(), hevc);
+    let prefer_hevc = opts.hevc && !soft && hardware_encoder(MFVideoFormat_HEVC);
+    let (writer, video, audio, hevc) = match open(prefer_hevc) {
+        Err(_) if prefer_hevc => open(false)?,
+        result => result?,
     };
-    writer.BeginWriting().map_err(fail("编码器"))?;
 
     session.StartCapture().map_err(fail("屏幕"))?;
     // Copies the newest screen (if any came) into the next picture of the ring.
@@ -586,13 +604,74 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         return Err(e);
     }
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing, lowered, dropped })
+    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing, lowered, hevc, dropped })
 }
 
-/// Whether the graphics card has an H.264 encoder Media Foundation can use.
-unsafe fn hardware_h264() -> bool {
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_writer(
+    path: &Path, attrs: &IMFAttributes, (ow, oh): (u32, u32), fps: u32, bps: u32, soft: bool, with_audio: bool, hevc: bool,
+) -> Result<(IMFSinkWriter, u32, Option<u32>, bool), String> {
+    let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFByteStream>, attrs).map_err(fail("创建文件"))?;
+
+    let (format, profile) = if hevc {
+        (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0)
+    } else {
+        (MFVideoFormat_H264, eAVEncH264VProfile_High.0)
+    };
+    let bps = codec_bitrate(bps, hevc);
+    let out = media_type(&MFMediaType_Video, &format)?;
+    let input_type = media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
+    for t in [&out, &input_type] {
+        let _ = t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        let _ = t.SetUINT64(&MF_MT_FRAME_SIZE, pack(ow, oh));
+        let _ = t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1));
+        let _ = t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1));
+        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+    }
+    let _ = out.SetUINT32(&MF_MT_AVG_BITRATE, bps);
+    let _ = out.SetUINT32(&MF_MT_VIDEO_PROFILE, profile as u32);
+    let video = writer.AddStream(&out).map_err(fail("视频编码器"))?;
+    // Variable bitrate around the target (a still screen takes far less), a key frame every 2 s.
+    let mut params = None;
+    MFCreateAttributes(&mut params, 3).map_err(fail("编码器"))?;
+    let params = params.ok_or("录屏失败：编码器")?;
+    let _ = params.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
+    let _ = params.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bps);
+    let _ = params.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps * 2);
+    if soft {
+        // Faster over smaller for the processor's encoder (0 fastest … 100 best).
+        let _ = params.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 33);
+    }
+    if writer.SetInputMediaType(video, &input_type, &params).is_err() {
+        writer.SetInputMediaType(video, &input_type, None::<&IMFAttributes>).map_err(fail("视频编码器"))?;
+    }
+    let audio = if !with_audio {
+        None
+    } else {
+        let aac = media_type(&MFMediaType_Audio, &MFAudioFormat_AAC)?;
+        let pcm = media_type(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
+        for t in [&aac, &pcm] {
+            let _ = t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            let _ = t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE);
+            let _ = t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
+        }
+        let _ = aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC);
+        let _ = pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        let _ = pcm.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4);
+        let stream = writer.AddStream(&aac).map_err(fail("声音编码器"))?;
+        writer.SetInputMediaType(stream, &pcm, None::<&IMFAttributes>).map_err(fail("声音编码器"))?;
+        Some(stream)
+    };
+    writer.BeginWriting().map_err(fail("编码器"))?;
+    Ok((writer, video, audio, hevc))
+}
+
+unsafe fn hardware_encoder(format: windows::core::GUID) -> bool {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: format };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(&input), Some(&output), &mut list, &mut count).is_err() {
@@ -1406,9 +1485,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_second_recordings_do_not_replace_earlier_files() {
+        let dir = std::env::temp_dir().join(format!("cathide-reserve-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let original = dir.join("录屏.mp4");
+        std::fs::write(&original, b"first").unwrap();
+        for n in 2..=3 {
+            let other = reserve_recording(&original).unwrap();
+            assert_eq!(other, dir.join(format!("录屏-{n}.mp4")));
+        }
+        assert_eq!(std::fs::read(&original).unwrap(), b"first");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn menu_profiles_follow_encoder_order_and_include_one_mixed_audio_track() {
-        assert_eq!(profiles(false), [(720, 30, 8), (1080, 30, 19), (1080, 60, 38), (1440, 60, 60), (1440, 120, 90)]);
-        assert_eq!(profiles(true).map(|(_, _, mb)| mb), [8, 20, 38, 61, 91]);
+        assert_eq!(&profiles(false).map(|(h, f, mb, _)| (h, f, mb))[..5],
+            &[(720, 30, 8), (1080, 30, 19), (1080, 60, 38), (1440, 60, 60), (1440, 120, 90)]);
+        assert_eq!(profiles(true).map(|(_, _, mb, _)| mb), [8, 20, 38, 61, 91, 16, 23, 57, 31]);
+        for (off, on) in profiles(false).into_iter().zip(profiles(true)) {
+            assert!(off.3 < off.2 && on.3 < on.2);
+            assert!((off.2..=off.2 + 1).contains(&on.2));
+            assert!((off.3..=off.3 + 1).contains(&on.3));
+        }
+    }
+
+    #[test]
+    fn independent_frame_and_size_choices_always_resolve_to_one_preset() {
+        for h in [720, 1080, 1440] {
+            for rate in [30, 60, 120] {
+                let mut choices = PRESETS.iter().enumerate().filter(|(_, p)| p.short == h && p.fps == rate);
+                let (id, p) = choices.next().unwrap();
+                assert!(choices.next().is_none());
+                assert_eq!(fit(3840, 2160, p), (h * 16 / 9, h));
+                assert_eq!(effective_quality(id as u8, false), id as u8);
+                let soft = &PRESETS[effective_quality(id as u8, true) as usize];
+                assert_eq!((soft.short, soft.fps), (h.min(1080), 30));
+            }
+        }
+        assert_eq!(quality_index(255), 1);
     }
 
     #[test]

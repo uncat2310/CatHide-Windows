@@ -8,13 +8,13 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.26/CatHide-v3.4.26-Windows-x64.zip)　·　[3.4.26 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.27/CatHide-v3.4.27-Windows-x64.zip)　·　[3.4.27 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="浅色精修窗口里，一张电子船票的乘客姓名、手机号和订单号已用纯色盖住，红色箭头指向出发时间">
 
 </div>
 
-**3.4.26**　修复全屏窗口被误判为单窗口录屏的问题。按 `F1` 后直接按 `R` 录整个屏幕，只有单击选中窗口才会单独录它。
+**3.4.27**　录屏分辨率和帧率可以分别调整。支持硬件 HEVC 的设备可选更小的文件，切换设置时能看到每分钟的预计体积。
 
 ## 从一次截图开始
 
@@ -225,10 +225,12 @@ PNG 使用无损编码，JPEG 有损。勾选「尺寸缩小一半」会减少�
 ## 录屏与贴图
 
 - **录屏**　按 `F1` 后直接按 `R` 录鼠标所在的屏幕，拖出选区再按 `R` 录局部，单击窗口再按 `R` 只录这个窗口。移动或调整选框后，录制范围改为选区。录制中仍可按 `F1` 截图。录屏条可暂停、继续，点「完成」保存 MP4 并复制文件。默认保存到「视频」下的「猫猫藏藏」文件夹。
-- **声音与画质**　在「设置 → 录屏」中选择系统声音、麦克风、两者或静音，也可设置倒计时、指针效果和保存位置。可选 720p 30 帧、1080p 30 或 60 帧、2K 60 或 120 帧。每分钟体积随声音设置更新，实际大小取决于画面变化。帧率受屏幕刷新率、画面更新和编码能力限制。
+- **画质**　在「设置 → 录屏」中分别选择分辨率（720p、1080p、2K）和帧率（30、60、120 fps）。小选区不放大。实际帧率受屏幕刷新率、画面变化和编码能力限制。
+- **编码**　默认使用 H.264。检测到硬件支持时可选 HEVC，编码器启动失败时自动改用 H.264。仅能软件编码时，最高录制 1080p 30 fps，不可用的选项会变灰。
+- **录制选项**　可选系统声音、麦克风、两者或静音，也能设置指针效果、倒计时和保存位置。画质旁的全屏体积估算会随编码和声音变化，实际大小取决于画面内容。
 - **贴图**　框选后按 `P`，或单击精修工具栏的图钉。拖动贴图可以移动，右键可以复制、另存或恢复原始大小，双击或按 `Esc` 关闭。
 
-<p align="center"><img src="docs/screenshots/recording.png" width="341" alt="录屏画质菜单，按分辨率、每秒帧数、每分钟估算体积排列五个选项"></p>
+<p align="center"><img src="docs/screenshots/recording.png" width="500" alt="录屏设置中分开选择分辨率、帧率和编码，右上角显示全屏录制预计体积"></p>
 
 ## 安装与后台更新
 

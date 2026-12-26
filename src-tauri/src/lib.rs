@@ -213,15 +213,16 @@ fn test_png(name: &str, png: Vec<u8>) {
 
 /// Writes one of the app's small settings files, only when its content changed (no needless
 /// disk writes at every start or screenshot).
-fn save_data(file: Option<PathBuf>, bytes: &[u8]) {
-    let Some(f) = file else { return };
+fn save_data(file: Option<PathBuf>, bytes: &[u8]) -> bool {
+    let Some(f) = file else { return false };
     if std::fs::read(&f).is_ok_and(|old| old == bytes) {
-        return;
+        return true;
     }
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(f, bytes);
+    // A failed write must leave the previous preferences usable.
+    save_bytes(&f, bytes).is_ok()
 }
 
 /// Text and QR codes / barcodes in an image, for "自动识别". The page sends the pixels as the raw
@@ -1351,7 +1352,7 @@ fn recording_name() -> String {
 #[cfg(windows)]
 fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, window: Option<windows::Win32::Foundation::HWND>) {
     let p = Prefs::load(app);
-    let opts = record::Options { quality: p.rec_quality, system_audio: p.rec_system, mic: p.rec_mic, countdown: p.rec_countdown.min(10), cursor: p.rec_cursor != 2 };
+    let opts = record::Options { quality: p.rec_quality, hevc: p.rec_hevc, system_audio: p.rec_system, mic: p.rec_mic, countdown: p.rec_countdown.min(10), cursor: p.rec_cursor != 2 };
     let window = window.map(|h| h.0 as isize);
     // Click rings are windows of their own, which a window recording does not see.
     let bar = record::BarOptions { follow: window, clicks: p.rec_cursor == 1 && window.is_none() };
@@ -1377,12 +1378,11 @@ fn start_recording(app: &AppHandle, area: windows::Win32::Foundation::RECT, wind
         match record::record(source, &path, opts) {
             Ok(done) => {
                 let copied = clipboard_file(&done.path, None).is_ok();
-                let mb = done.bytes as f64 / 1_048_576.0;
+                let mb = done.bytes as f64 / 1_000_000.0;
                 let what = if copied { "已保存并复制，可直接粘贴发送" } else { "已保存" };
                 let mut note = done.missing.map(|m| format!("，{m}没录上")).unwrap_or_default();
-                if done.lowered {
-                    note.push_str("，这台电脑没有显卡编码，按 1080p 30 帧录的");
-                }
+                if opts.hevc && !done.hevc { note.push_str("，已改用 H.264"); }
+                if done.lowered { note.push_str(&format!("，已降至 {} × {} · {} fps", done.size.0, done.size.1, done.fps)); }
                 record::bar_done(format!("{what}（{mb:.1} MB{note}）· 点这里查看"), Some(done.path));
             }
             Err(e) => record::bar_done(e, None),
@@ -1400,6 +1400,7 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
     test_only()?;
     #[cfg(windows)]
     {
+        let hevc = Prefs::load(&app).rec_hevc;
         let label = window.unwrap_or_else(|| "main".into());
         let hwnd = app.get_webview_window(&label).and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).ok_or("没有这个窗口")?;
         return on_own_thread(move || {
@@ -1487,12 +1488,12 @@ async fn record_test(app: AppHandle, quality: u8, seconds: f64, sound: bool, res
                     let _ = SetWindowPos(h, None, 0, 0, w, hh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             });
-            let opts = record::Options { quality, system_audio: sound, mic: false, countdown: 0, cursor: true };
+            let opts = record::Options { quality, hevc, system_audio: sound, mic: false, countdown: 0, cursor: true };
             let result = record::record(record::Source::Window(windows::Win32::Foundation::HWND(hwnd as *mut _)), &path, opts);
             let used = cpu() - before;
             decoy.store(false, std::sync::atomic::Ordering::SeqCst);
             let done = result?;
-            Ok(serde_json::json!({ "active": active, "steps": steps.join(" "), "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered }))
+            Ok(serde_json::json!({ "active": active, "steps": steps.join(" "), "seconds": done.seconds, "bytes": done.bytes, "width": done.size.0, "height": done.size.1, "fps": done.fps, "cpuMs": used, "path": done.path, "dropped": done.dropped, "lowered": done.lowered, "hevc": done.hevc }))
         })
         .await;
     }
@@ -1955,6 +1956,7 @@ struct Prefs {
     admin_exe: String,
     /// Index into the recording preset table.
     rec_quality: u8,
+    rec_hevc: bool,
     /// 录屏声音: what the speakers play, and / or the microphone.
     rec_system: bool,
     rec_mic: bool,
@@ -1970,7 +1972,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tray: true, auto_update: false, background_install: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0, snip_keys: Vec::new() }
+        Prefs { tray: true, auto_update: false, background_install: false, last_check: 0, admin_hotkeys: false, admin_exe: String::new(), rec_quality: 1, rec_hevc: false, rec_system: true, rec_mic: false, rec_dir: String::new(), rec_countdown: 0, rec_cursor: 0, snip_keys: Vec::new() }
     }
 }
 
@@ -1994,8 +1996,8 @@ impl Prefs {
         Self::file(app).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    fn save(&self, app: &AppHandle) {
-        save_data(Self::file(app), &serde_json::to_vec(self).unwrap_or_default());
+    fn save(&self, app: &AppHandle) -> bool {
+        save_data(Self::file(app), &serde_json::to_vec(self).unwrap_or_default())
     }
 
     fn apply(&self, app: &AppHandle) {
@@ -2070,7 +2072,9 @@ struct PrefsState {
     admin_hotkeys: bool,
     #[cfg(windows)]
     #[serde(rename = "recProfiles")]
-    rec_profiles: [(u32, u32, u32); 5],
+    rec_profiles: record::Profiles,
+    #[serde(rename = "recHevc")]
+    rec_hevc: bool,
     #[serde(rename = "recQuality")]
     rec_quality: u8,
     #[serde(rename = "recSystem")]
@@ -2109,6 +2113,7 @@ fn prefs_state(p: &Prefs) -> PrefsState {
     PrefsState {
         #[cfg(windows)]
         rec_profiles: record::profiles(p.rec_system || p.rec_mic),
+        rec_hevc: p.rec_hevc,
         tray: p.tray, autostart, auto_update: p.auto_update, background_install: p.auto_update && p.background_install, admin_hotkeys, rec_quality: p.rec_quality, rec_system: p.rec_system, rec_mic: p.rec_mic, rec_dir, rec_dir_custom: !p.rec_dir.is_empty(), rec_countdown: p.rec_countdown, rec_cursor: p.rec_cursor, snip_keys: snip_keys_of(p), version }
 }
 
@@ -2190,18 +2195,34 @@ fn set_app_pref(app: AppHandle, name: String, on: bool) -> Result<PrefsState, St
     Ok(prefs_state(&p))
 }
 
-/// 录屏 settings: 画质 (0–4), the sound (system / microphone, either, both or none), the
+/// Check encoders off the UI thread and only when the recording pane opens.
+#[tauri::command]
+async fn recording_support() -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let (hevc, effective) = on_own_thread(record::encoder_support).await?;
+        Ok(serde_json::json!({ "hevc": hevc, "effective": effective }))
+    }
+    #[cfg(not(windows))]
+    { Err("当前系统不支持录屏。".into()) }
+}
+
+/// 录屏 settings: 画质, the sound (system / microphone, either, both or none), the
 /// 倒计时 (seconds) and the mouse (0 pointer, 1 pointer and clicks, 2 none).
 #[tauri::command]
-fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countdown: u32, cursor: u8) -> PrefsState {
+fn set_record_prefs(app: AppHandle, quality: u8, system: bool, mic: bool, countdown: u32, cursor: u8, hevc: Option<bool>) -> Result<PrefsState, String> {
     let mut p = Prefs::load(&app);
-    p.rec_quality = quality.min(4);
+    #[cfg(windows)]
+    { p.rec_quality = record::quality_index(quality); }
+    #[cfg(not(windows))]
+    { p.rec_quality = quality; }
+    if let Some(enabled) = hevc { p.rec_hevc = enabled; }
     p.rec_system = system;
     p.rec_mic = mic;
     p.rec_countdown = countdown.min(10);
     p.rec_cursor = cursor.min(2);
-    p.save(&app);
-    prefs_state(&p)
+    if !p.save(&app) { return Err("录屏设置未保存，请检查磁盘空间和写入权限。".into()); }
+    Ok(prefs_state(&p))
 }
 
 const SHARED_KEYS: [usize; 4] = [0, 1, 6, 7];
@@ -2932,7 +2953,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![ink::get_ink, ink::set_ink, palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, start_capture, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, read_overlay_strip, plan_overlay, translate_overlay_batch, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
+        .invoke_handler(tauri::generate_handler![ink::get_ink, ink::set_ink, palette::extract_colors, table::copy_table, table::save_table, read_image, expand_image_paths, launch_paths, write_file, unique_path, detect_image, pdf_open, pdf_render, pdf_close, write_pdf, start_capture, take_capture, copy_compressed, report_work, quit_app, snip_hotkey, set_snip_hotkey, app_prefs, set_app_pref, set_admin_hotkeys, set_record_prefs, recording_support, set_snip_keys, take_open_settings, pick_record_dir, reset_record_dir, open_record_dir, record_test, update_check, update_pending, update_install, open_release_page, translate_config, set_translate_config, translate_models, translate_test, translate_image, translate_overlay, read_overlay_strip, plan_overlay, translate_overlay_batch, select_hotkey, set_select_hotkey, popup_text, popup_resize, popup_hide, translate_text, open_link, pin_image, long_image, long_action, long_test_show, set_ui_theme, set_window_theme, native_glass_test, popup_test_show, inplace_preview_test])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             #[cfg(windows)]
@@ -3012,6 +3033,23 @@ pub fn run() {
 
 #[cfg(all(test, windows))]
 mod screenshot_tests {
+    #[test]
+    fn recording_prefs_keep_old_choices_and_round_trip_both_codecs() {
+        for (i, expected) in [(720,30),(1080,30),(1080,60),(1440,60),(1440,120)].into_iter().enumerate() {
+            let old: Prefs = serde_json::from_value(serde_json::json!({"rec_quality": i, "rec_system": false})).unwrap();
+            assert!(!old.rec_hevc && !old.rec_system);
+            let (height, fps, ..) = record::profiles(false)[old.rec_quality as usize];
+            assert_eq!((height, fps), expected);
+        }
+        for i in 0..record::profiles(false).len() {
+            for rec_hevc in [false, true] {
+                let p = Prefs { rec_quality: i as u8, rec_hevc, ..Default::default() };
+                let stored: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+                assert_eq!((stored.rec_quality, stored.rec_hevc), (i as u8, rec_hevc));
+            }
+        }
+    }
+
     #[test]
     fn checking_only_never_grants_background_install() {
         let p: super::Prefs = serde_json::from_str(r#"{"auto_update":true}"#).unwrap();
