@@ -8,13 +8,13 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.28/CatHide-v3.4.28-Windows-x64.zip)　·　[3.4.28 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.28/CatHide-v3.4.28-Windows-x64.zip)　·　[稳定版 3.4.28](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="精修窗口，聊天记录中的地址、订单号和二维码已遮挡，右上角的星光方格是自动打码">
 
 </div>
 
-**3.4.28**　截图和精修统一用星光方格表示自动打码。精修标题居中，PDF 翻页收到底部缩略图栏。录屏设置的选中项更清晰。
+[**3.4.29 预发布**](https://github.com/uncat2310/CatHide-Windows/releases/tag/v3.4.29)　优化高刷新率录屏，减少重复帧和短时卡顿。编码繁忙时继续采集，减少计时条干扰。窗口缩小和还原时复用缓冲，保持视频尺寸不变。部分设备仍有偶发重复帧，窗口缩放兼容性待进一步验证。
 
 ## 从一次截图开始
 
