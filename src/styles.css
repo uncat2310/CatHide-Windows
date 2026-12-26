@@ -1053,7 +1053,13 @@ html.long-page #root { height: 100%; }
 }
 .ocr-grid input:focus { text-overflow: clip; outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface); }
 .ocr-actions span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.translate-panel:has(.ocr-grid:not([hidden])) { width: min(600px, calc(100% - 36px)); }
+/* Size to the measured columns, not the browser's default text-field width. */
+.translate-panel .ocr-grid { contain: inline-size; }
+.translate-panel:has(.ocr-grid:not([hidden])) {
+  width: fit-content;
+  min-width: min(398px, calc(100% - 36px));
+  max-width: min(600px, calc(100% - 36px));
+}
 
 /* Palette uses the editor's existing floating panel material. */
 .picking-color { cursor: crosshair !important; }

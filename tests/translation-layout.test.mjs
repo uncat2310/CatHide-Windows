@@ -52,6 +52,25 @@ test("a translated word wraps without breaking emoji or combining marks", () => 
   assert(layout.lines.every(s => /^(👨‍👧|e\u0301)+$/u.test(s)));
 });
 
+test("only the backgrounds of translated paragraphs are decoded for export", async () => {
+  const patch = () => ({ patch: { png: "AID/" } });
+  const blocks = [patch(), { backgrounds: [patch(), patch()] }, patch(), { backgrounds: [patch()] }];
+  let count = 0, closed = 0;
+  globalThis.createImageBitmap = async () => {
+    count++;
+    return { close: () => closed++ };
+  };
+  try {
+    await decodePatches(blocks, () => true, [null, "车站", "", null]);
+    assert.equal(count, 2);
+    assert(blocks[1].backgrounds.every(b => b.bitmap));
+    releasePatches(blocks);
+    assert.equal(closed, count);
+  } finally {
+    delete globalThis.createImageBitmap;
+  }
+});
+
 test("a cancelled decode stops taking work, including nested row patches", async () => {
   const blocks = [{ backgrounds: Array.from({ length: 40 }, () => ({ patch: { png: "AID/" } })) }];
   let count = 0, closed = 0;
@@ -61,7 +80,8 @@ test("a cancelled decode stops taking work, including nested row patches", async
     return { close: () => closed++ };
   };
   try {
-    await decodePatches(blocks, () => count < 3);
+    await decodePatches(blocks, () => count < 3, ["Station"]);
+    assert.equal(closed, count, "cancelled in-flight bitmaps are never installed");
     releasePatches(blocks);
     assert.equal(count, 3);
     assert.equal(closed, count);

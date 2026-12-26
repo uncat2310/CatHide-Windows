@@ -126,6 +126,10 @@ mod tests {
         };
         let run = |data: &Detection| classify(data, Arc::new(AtomicBool::new(false))).unwrap().boxes;
         assert_eq!(run(&data), [[16, 6, 173, 34], [21, 97, 168, 123]]);
+        data.lines[0].words[0].text = "OTP 527198".into();
+        assert_eq!(run(&data).len(), 2);
+        data.lines[0].words[0].text = "ZIP code 527198".into();
+        assert_eq!(run(&data).len(), 1);
         data.lines[0].words[0].text = r#""); throw Error("bad"); //"#.into();
         assert_eq!(run(&data), [[21, 97, 168, 123]]);
     }

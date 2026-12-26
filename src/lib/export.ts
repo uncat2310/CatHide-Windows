@@ -18,8 +18,8 @@ export function outputSize(item: ImageItem): [number, number] {
 }
 
 /** A PDF of page images (see write_pdf in lib.rs): page sizes keep the original paper size. */
-export async function writePdf(path: string, pages: { jpeg: Uint8Array; w: number; h: number; ptPerPx: number }[]) {
-  const meta = new TextEncoder().encode(JSON.stringify(pages.map((p) => ({ len: p.jpeg.length, w: p.w, h: p.h, pt_w: p.w * p.ptPerPx, pt_h: p.h * p.ptPerPx }))));
+export async function writePdf(path: string, pages: { jpeg: Uint8Array; w: number; h: number; pt_w: number; pt_h: number }[]) {
+  const meta = new TextEncoder().encode(JSON.stringify(pages.map(({ jpeg, ...size }) => ({ len: jpeg.length, ...size }))));
   const body = new Uint8Array(4 + meta.length + pages.reduce((n, p) => n + p.jpeg.length, 0));
   new DataView(body.buffer).setUint32(0, meta.length, true);
   body.set(meta, 4);

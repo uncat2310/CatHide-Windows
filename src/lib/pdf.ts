@@ -16,8 +16,8 @@ export interface DocRef {
   pdf: number;
   /** Page index in the original file. */
   page: number;
-  /** PDF points per rendered pixel, so exported pages keep their paper size. */
-  ptPerPx: number;
+  /** Rendering rounds the two pixel dimensions independently. Preserve both scales. */
+  ptPerPx: [number, number];
 }
 
 export interface OpenedPdf {

@@ -96,7 +96,7 @@ fn with_clipboard<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
 
 // Called with the clipboard locked. Do not displace delayed, private or
 // handle-only formats that we cannot reliably reconstruct.
-type Snapshot = (u32, Vec<(Clip, Vec<u8>)>);
+type Snapshot = (u32, Vec<(u32, Vec<u8>)>);
 fn save_clipboard() -> Option<Snapshot> {
     with_clipboard(|| unsafe {
         let mut saved = Vec::new();
@@ -121,7 +121,7 @@ fn save_clipboard() -> Option<Snapshot> {
                     }
                     let data = std::slice::from_raw_parts(p.cast::<u8>(), size).to_vec();
                     let _ = GlobalUnlock(g);
-                    saved.push((Clip::Id(format), data));
+                    saved.push((format, data));
                 }
             }
             format = EnumClipboardFormats(format);
@@ -216,7 +216,8 @@ fn by_copy(source: HWND) -> Option<String> {
         let text = clipboard_text();
         Some((GetClipboardSequenceNumber(), text))
     })?;
-    crate::write_clipboard(saved, Some(seq)).ok()?;
+    let items: Vec<_> = saved.iter().map(|(id, bytes)| Clip::Id(*id, bytes)).collect();
+    crate::write_clipboard(&items, Some(seq)).ok()?;
     text
 }
 

@@ -72,7 +72,7 @@ export function Palette({ engine, item, compositor, onApply, onClose }: Props) {
           setPicking(false);
           setStatus("无法读取像素");
         }
-      } else if (!(e.target as Element).closest(".palette-panel, [aria-label^='取色与主色提取']") && e.target !== canvas) onClose();
+      } else if (!(e.target as Element).closest(".palette-panel, button:has([data-palette-toggle])") && e.target !== canvas) onClose();
     };
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;

@@ -178,14 +178,15 @@ fn prepare<'a>(dir: &Path, bgra: &'a [u8], width: u32, height: u32) -> Result<(s
     Ok((guard, img))
 }
 
-pub(crate) fn unload_idle() {
-    if let Ok(mut slot) = ENGINE.try_lock() {
-        if slot.as_ref().is_some_and(|e| e.last_use.elapsed().as_secs() >= 45) {
-            let old = slot.take();
-            drop(slot);
-            drop(old);
-        }
-    }
+pub(crate) fn unload_idle() -> Option<std::time::Instant> {
+    // Only the cleanup thread waits for an in-flight inference.
+    let mut slot = ENGINE.lock().ok()?;
+    let deadline = slot.as_ref()?.last_use + crate::CACHE_LIFETIME;
+    if deadline > std::time::Instant::now() { return Some(deadline); }
+    let old = slot.take();
+    drop(slot);
+    drop(old);
+    None
 }
 
 #[derive(PartialEq, Eq)]
@@ -649,6 +650,89 @@ fn reading_frame(b: &TextBox) -> TextBox {
     }
 }
 
+// The recognizer returns one full alphabet of scores for each step of
+// every padded line. Bound the combined input width before allocating.
+const BATCH_WIDTH: usize = 6144;
+const CORE_WIDTH: usize = 3072;
+const CONTEXT: usize = 160;
+
+fn recognition_batch(frames: &[TextBox], order: &[usize]) -> (usize, usize) {
+    let (mut count, mut width) = (0, REC_MIN_W);
+    for &i in order.iter().take(BATCH) {
+        let f = frames[i];
+        let next = width.max((REC_H as f32 * (f.len_x / f.len_y)) as usize);
+        // Keep a lone heading from more than doubling every shorter row.
+        if count > 0 && ((count + 1) * next > BATCH_WIDTH || next > width * 2) { break; }
+        width = next;
+        count += 1;
+    }
+    // For a very wide word line, align the windows to the same feature grid.
+    if width > BATCH_WIDTH { width = width.next_multiple_of(32); }
+    (count, width)
+}
+
+// Test a whole group against the current score before locating a winner.
+// Strict comparisons keep the first index on ties, including CTC blanks.
+fn best_class(row: &[f32]) -> (usize, f32) {
+    let (groups, tail) = row.as_chunks::<16>();
+    let mut best = (0, f32::MIN);
+    for (k, group) in groups.iter().enumerate() {
+        let mut higher = false;
+        for &score in group { higher |= score > best.1; }
+        if higher {
+            for (i, &score) in group.iter().enumerate() {
+                if score > best.1 { best = (k * 16 + i, score); }
+            }
+        }
+    }
+    for (i, &score) in tail.iter().enumerate() {
+        if score > best.1 { best = (groups.len() * 16 + i, score); }
+    }
+    best
+}
+
+// (input start, input width, owned steps in input pixels). Extend a
+// narrow last window into the preceding context to meet the model minimum.
+fn recognition_windows(width: usize) -> impl Iterator<Item = (usize, usize, std::ops::Range<usize>)> {
+    let core = if width > BATCH_WIDTH { CORE_WIDTH } else { width };
+    (0..width).step_by(core).map(move |start| {
+        let end = (start + core).min(width);
+        let offset = start.saturating_sub(CONTEXT).min(width - REC_MIN_W);
+        (offset, (end + CONTEXT).min(width) - offset, start - offset..end - offset)
+    })
+}
+
+/// Each window includes neighboring glyphs, but contributes only its own
+/// steps. Decode once across the whole row, including runs crossing a cut.
+fn classify_rows(rec: &mut ort::session::Session, img: &Image, frames: &[TextBox],
+                 batch: &[usize], width: usize, widths: &[usize]) -> ort::Result<Vec<Vec<(usize, f32)>>> {
+    let mut winners = vec![Vec::new(); batch.len()];
+    for (offset, stride, keep) in recognition_windows(width) {
+        let plane = 3 * REC_H * stride;
+        let mut data = vec![0f32; batch.len() * plane];
+        for (k, &i) in batch.iter().enumerate() {
+            let f = frames[i];
+            let (kx, ky) = (f.len_x / widths[k] as f32, f.len_y / REC_H as f32);
+            let cols = widths[k].saturating_sub(offset).min(stride);
+            fill(&mut data[k * plane..(k + 1) * plane], stride, REC_H, cols, REC_H, |u, v| {
+                let (cx, cy) = ((u + offset as f32 + 0.5) * kx, (v + 0.5) * ky);
+                (f.o.0 + cx * f.ax.0 + cy * f.ay.0 - 0.5, f.o.1 + cx * f.ax.1 + cy * f.ay.1 - 0.5)
+            }, img);
+        }
+        let input = ort::value::Tensor::from_array(([batch.len(), 3, REC_H, stride], data))?;
+        let outputs = rec.run(ort::inputs![input])?;
+        let (shape, probs) = outputs[0].try_extract_tensor::<f32>()?;
+        let (steps, classes) = (shape[1] as usize, shape[2] as usize);
+        let first = keep.start * steps / stride;
+        let last = keep.end * steps / stride;
+        for (k, line) in winners.iter_mut().enumerate() {
+            let scores = &probs[(k * steps + first) * classes..(k * steps + last) * classes];
+            line.extend(scores.chunks_exact(classes).map(best_class));
+        }
+    }
+    Ok(winners)
+}
+
 /// Each box read as one line, in the order given: the line and its confidence, None where
 /// nothing was read.
 fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, boxes: &[TextBox]) -> ort::Result<Vec<Option<(Line, f32)>>> {
@@ -656,42 +740,22 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by(|&a, &b| (frames[a].len_x / frames[a].len_y).total_cmp(&(frames[b].len_x / frames[b].len_y)));
     let mut lines: Vec<Option<(Line, f32)>> = (0..frames.len()).map(|_| None).collect();
-    for batch in order.chunks(BATCH) {
-        let max_ratio = batch.iter().map(|&i| frames[i].len_x / frames[i].len_y).fold(REC_MIN_W as f32 / REC_H as f32, f32::max);
-        let width = (REC_H as f32 * max_ratio) as usize;
-        let mut data = vec![0f32; batch.len() * 3 * REC_H * width];
-        let mut widths = Vec::with_capacity(batch.len());
+    let mut pending = order.as_slice();
+    while !pending.is_empty() {
+        let (count, width) = recognition_batch(&frames, pending);
+        let (batch, rest) = pending.split_at(count);
+        pending = rest;
+        let widths: Vec<_> = batch.iter().map(|&i| {
+            let f = frames[i];
+            ((REC_H as f32 * f.len_x / f.len_y).ceil() as usize).clamp(1, width)
+        }).collect();
+        let predictions = classify_rows(rec, img, &frames, batch, width, &widths)?;
         for (k, &i) in batch.iter().enumerate() {
             let f = frames[i];
-            let rw = ((REC_H as f32 * f.len_x / f.len_y).ceil() as usize).clamp(1, width);
-            widths.push(rw);
-            let (kx, ky) = (f.len_x / rw as f32, f.len_y / REC_H as f32);
-            let slot = &mut data[k * 3 * REC_H * width..(k + 1) * 3 * REC_H * width];
-            fill(
-                slot,
-                width,
-                REC_H,
-                rw,
-                REC_H,
-                |u, v| {
-                    let (cx, cy) = ((u + 0.5) * kx, (v + 0.5) * ky);
-                    (f.o.0 + cx * f.ax.0 + cy * f.ay.0 - 0.5, f.o.1 + cx * f.ax.1 + cy * f.ay.1 - 0.5)
-                },
-                img,
-            );
-        }
-        let input = ort::value::Tensor::from_array(([batch.len(), 3, REC_H, width], data))?;
-        let outputs = rec.run(ort::inputs![input])?;
-        let (shape, probs) = outputs[0].try_extract_tensor::<f32>()?;
-        let (steps, classes) = (shape[1] as usize, shape[2] as usize);
-        for (k, &i) in batch.iter().enumerate() {
-            let f = frames[i];
-            // Greedy CTC: best class per step, repeats collapsed, blanks dropped.
-            let mut picked: Vec<(usize, usize, f32)> = Vec::new(); // (step, class, prob)
-            let mut prev = 0usize;
-            for t in 0..steps {
-                let row = &probs[(k * steps + t) * classes..(k * steps + t + 1) * classes];
-                let (best, p) = row.iter().enumerate().fold((0, f32::MIN), |acc, (c, &v)| if v > acc.1 { (c, v) } else { acc });
+            let steps = predictions[k].len();
+            let mut picked = Vec::new();
+            let mut prev = 0;
+            for (t, &(best, p)) in predictions[k].iter().enumerate() {
                 if best != 0 && best != prev {
                     picked.push((t, best, p));
                 }
@@ -742,6 +806,61 @@ fn read_boxes(rec: &mut ort::session::Session, chars: &[String], img: &Image, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognition_preserves_normal_batches_and_bounds_extreme_aspect_ratios() {
+        let frame = |len_x| TextBox { len_x, len_y: 48.0, o: (0., 0.), ax: (1., 0.), ay: (0., 1.) };
+        let mut boxes = [frame(130.); 6];
+        let order = [0, 1, 2, 3, 4, 5];
+        assert_eq!(recognition_batch(&boxes, &order), (6, REC_MIN_W));
+        boxes[5] = frame(600.);
+        assert_eq!(recognition_batch(&boxes, &order), (6, 600));
+        boxes[5] = frame(960.);
+        assert_eq!(recognition_batch(&boxes, &order), (5, REC_MIN_W));
+        assert_eq!(recognition_batch(&[frame(1360.); 6], &order), (4, 1360));
+        boxes[5] = frame(2720.);
+        assert_eq!(recognition_batch(&boxes, &order), (5, REC_MIN_W));
+        assert_eq!(recognition_batch(&boxes, &order[5..]), (1, 2720));
+        boxes[5] = frame(96_000.);
+        assert_eq!(recognition_batch(&boxes, &order[5..]), (1, 96_000));
+    }
+
+    #[test]
+    fn recognition_windows_cover_every_step_once_including_a_narrow_tail() {
+        for width in [320, 601, 6144, 6176, 9280, 12_096, 96_000] {
+            let mut covered = 0;
+            for (offset, input, keep) in recognition_windows(width) {
+                assert!((REC_MIN_W..=BATCH_WIDTH).contains(&input));
+                assert_eq!(covered, offset + keep.start);
+                assert!(keep.end <= input && offset + input <= width);
+                if width > BATCH_WIDTH {
+                    assert_eq!((input % 32, offset % 32, keep.len() % 32), (0, 0, 0));
+                }
+                covered += keep.len();
+            }
+            assert_eq!(width, covered);
+        }
+    }
+
+    #[test]
+    fn class_selection_matches_serial_indices_scores_and_ties() {
+        for size in [1, 15, 16, 17, 32, 33, 11947, 18710] {
+            let mut scores: Vec<f32> = (0..size).map(|i| ((i * 73 + 5) % 139) as f32).collect();
+            for i in [0, size / 2, size - 1] {
+                scores[i] = 200.;
+                let expected = scores.iter().enumerate().fold((0, f32::MIN), |acc, (j, &v)| if v > acc.1 { (j, v) } else { acc });
+                assert_eq!(best_class(&scores), expected);
+                scores[i] = f32::NAN;
+            }
+            scores.fill(1.);
+            assert_eq!(best_class(&scores), (0, 1.));
+            if size > 16 {
+                scores[15] = 2.;
+                scores[16] = 2.;
+                assert_eq!(best_class(&scores), (15, 2.));
+            }
+        }
+    }
 
     #[test]
     fn detection_identity_includes_shape_and_every_pixel() {

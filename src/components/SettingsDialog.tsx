@@ -55,10 +55,10 @@ type Page = typeof pages[number]["id"];
 // Display order follows the paired screenshot tools on both desktops.
 // Keep the native command indices stable for existing shortcuts.
 const toolKeys = [
-  [0, "识别文字", ScanText], [1, "翻译", Languages],
-  [6, "自动打码", Shield], [7, "取色", Pipette],
-  [2, "贴图", Pin], [3, "长截图", ArrowDownUp],
-  [4, "录屏", CircleDot], [5, "精修", SlidersHorizontal],
+  [0, ScanText], [1, Languages],
+  [6, Shield], [7, Pipette],
+  [2, Pin], [3, ArrowDownUp],
+  [4, CircleDot], [5, SlidersHorizontal],
 ] as const;
 
 export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved, focusUpdate, newVersion, onUpdateStarted, onWelcome, onClose }: Props) {
@@ -315,11 +315,11 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
         <div {...panel("record")}>
           {snip.available && prefs.available && (
             <section className="settings-sec">
-              <h3>视频与声音</h3>
+              <h3>录制选项</h3>
               <div className="sc-card">
                 <div className="switch-row">
                   <span>
-                    录屏画质
+                    画质
                     <Help>2K 为 2560 × 1440。较小选区保留原尺寸，实际帧率和体积取决于屏幕与编码器。</Help>
                   </span>
                   <span className="rec-pick">
@@ -362,7 +362,7 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
                   </span>
                 </div>
                 <div className="switch-row">
-                  <span>保存位置</span>
+                  <span>保存到</span>
                   <span className="rec-pick">
                     <Combo
                       ariaLabel={`录屏保存位置：${prefs.recDir}`}
@@ -414,11 +414,11 @@ export function SettingsDialog({ prefs, stripExif, onStripExif, onQuit, unsaved,
           <section className="settings-sec">
               <h3>截图功能键</h3>
               <div className="sc-card sc-list">
-                {toolKeys.map(([i, label, Icon]) => {
+                {toolKeys.map(([i, Icon]) => {
                   const title = SNIP_KEY_TITLES[i];
                   return (
                     <div key={title} className="sc-row">
-                      <span><Icon size={16} aria-hidden="true" />{label}</span>
+                      <span><Icon size={16} aria-hidden="true" />{title}</span>
                       <button className={snipRec === i ? "kbd recording" : "kbd"}
                         onClick={() => { setSnipNote(null); setSnipRec(snipRec === i ? null : i); }}
                         onBlur={() => { if (snipRec === i) cancelKey(); }}

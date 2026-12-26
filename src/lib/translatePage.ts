@@ -33,6 +33,11 @@ export async function translatePage(
   });
   const blocks = combineRows(rows, groups);
   const batches = pageBatches(groups, rows, todo, strips.some(s => !!s.image));
+  // Retain only image references still needed by pending vision requests.
+  // A boundary paragraph may share a strip with a later batch.
+  const imagesByBatch = batches.map(({ tiles }) =>
+    [...tiles].sort((a, b) => a - b).map(i => strips[i].image?.image_url.url));
+  strips.length = 0;
   const translated = new Array<string | null>(blocks.length).fill(null);
   let batch = 0;
   let language = "", provider = "";
@@ -55,10 +60,10 @@ export async function translatePage(
   try {
     for (; batch < batches.length; batch++) {
       if (!active()) throw new Error("翻译已取消");
-      const { ids, tiles: parts } = batches[batch];
-      const images = [...parts].sort((a, b) => a - b).map(i => strips[i].image?.image_url.url);
+      const { ids } = batches[batch];
       const texts = ids.map(([id]) => blocks[id].text);
-      const r = await invoke<Reply>("translate_overlay_batch", { texts, images, target: dest, job, batch, revision });
+      const r = await invoke<Reply>("translate_overlay_batch", { texts, images: imagesByBatch[batch], target: dest, job, batch, revision });
+      imagesByBatch[batch] = [];
       if (r.translated.length !== ids.length) throw new Error("译文分段不完整");
       apply(r.translated, true);
       language = r.target;

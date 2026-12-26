@@ -741,7 +741,7 @@ export default function App() {
         ? await translatePage(engine!.renderer, c, item, outW, size.height, job, target, active, update)
         : await readPreview();
       if (!active()) return;
-      await decodePatches(r.blocks, active);
+      await decodePatches(r.blocks, active, r.translated);
       if (!active()) return releasePatches(r.blocks);
       const font = fontFor(r.target);
       put((v) => ({ ...v, ...r, status: "done", font, fits: fitAll(r.blocks, r.translated, v, outW, font), lang: codeOfTarget(r.target) }));
@@ -928,7 +928,8 @@ export default function App() {
           ? await encodePlainPage(p)
           : await encodeImage(c, p, "jpeg");
         const [w, h] = outputSize(p);
-        return { jpeg, w, h, ptPerPx: p.doc!.ptPerPx };
+        const [xScale, yScale] = rotatedSize(...p.doc!.ptPerPx, p.rotation);
+        return { jpeg, w, h, pt_w: w * xScale, pt_h: h * yScale };
       };
       // Overlap decoding and encoding while bounding the live set of full-size pages.
       for (let i = 0; i < pages.length;) {
@@ -1241,7 +1242,7 @@ export default function App() {
       };
       for (const a of ACTIONS) {
         const run = handlers[a.id];
-        if (run && matches(e, shortcuts.combo(a.id))) {
+        if (run && shortcuts.matches(a.id, e)) {
           e.preventDefault();
           run();
           return;
@@ -1267,7 +1268,7 @@ export default function App() {
       engine.setKeyPan(Math.sign(dx), Math.sign(dy), fast);
     };
     const keyup = (e: KeyboardEvent) => {
-      if (e.key === "\\") setComparing(false);
+      if (e.key === "\\" || e.code === "Backslash") setComparing(false);
       if (held.delete(e.key) || e.key === "Shift") steer(e.shiftKey);
     };
     const letGo = () => (held.clear(), engine.setKeyPan(0, 0, false), setComparing(false));
@@ -1319,7 +1320,7 @@ export default function App() {
               canClear={!busy && !cropping && !suggest && !!item?.strokes.length}
               canRedo={!busy && !cropping && !suggest && !!item && hasStep(item, true)}
               cropActive={!!cropping || (!!item && (item.rotation !== 0 || !sameCrop(item.crop, FULL_CROP)))}
-              sc={shortcuts.label}
+              shortcuts={shortcuts}
               onSettings={() => setSettingsOpen(true)}
               comparing={comparing}
               onBack={closeToHome}

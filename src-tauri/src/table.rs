@@ -686,9 +686,9 @@ pub async fn copy_table(cells: Cells) -> Result<(), String> {
     check(&cells)?;
     crate::on_own_thread(move || {
         let (html, plain) = clipboard(&cells);
-        crate::set_clipboard(vec![
-            (crate::Clip::Named("HTML Format"), html),
-            (crate::Clip::Id(13), plain),
+        crate::set_clipboard(&[
+            crate::Clip::Named("HTML Format", &html),
+            crate::Clip::Id(13, &plain),
         ])
     })
     .await

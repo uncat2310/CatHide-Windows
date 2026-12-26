@@ -13,17 +13,17 @@ export interface Combo {
 
 // Keys shared with the native selection toolbar use the same saved index in both modes.
 export const SNIP_KEY_DEFAULTS = [..."OTPLREAC"].map((c) => c.charCodeAt(0));
-export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "进入精修", "自动打码", "取色与主色提取"];
+export const SNIP_KEY_TITLES = ["识别文字", "翻译", "贴图", "长截图", "录屏", "精修", "自动打码", "取色"];
 const MASK_KEY = 6;
 
 export const ACTIONS: { id: Action; title: string; def: Combo; shared?: number }[] = [
   { id: "toolMosaic", title: "涂抹打码", def: { key: "b" } },
   { id: "toolRectangle", title: "框选打码", def: { key: "r" } },
   { id: "toolEraser", title: "橡皮擦", def: { key: "e" } },
-  { id: "autoDetect", title: "自动打码", def: { key: "a" }, shared: MASK_KEY },
-  { id: "ocrText", title: "识别文字", def: { key: "o" }, shared: 0 },
-  { id: "translate", title: "翻译", def: { key: "t" }, shared: 1 },
-  { id: "palette", title: "取色与主色提取", def: { key: "c" }, shared: 7 },
+  { id: "autoDetect", title: SNIP_KEY_TITLES[6], def: { key: "a" }, shared: MASK_KEY },
+  { id: "ocrText", title: SNIP_KEY_TITLES[0], def: { key: "o" }, shared: 0 },
+  { id: "translate", title: SNIP_KEY_TITLES[1], def: { key: "t" }, shared: 1 },
+  { id: "palette", title: SNIP_KEY_TITLES[7], def: { key: "c" }, shared: 7 },
   { id: "openImage", title: "打开文件", def: { key: "o", ctrl: true } },
   { id: "exportCurrent", title: "导出当前文件", def: { key: "s", ctrl: true } },
   { id: "undo", title: "撤销", def: { key: "z", ctrl: true } },
@@ -77,7 +77,10 @@ export function editorShortcuts(keys: number[]) {
   )) as Record<Action, Combo>;
   return {
     combo: (id: Action) => combos[id],
+    matches: (id: Action, e: KeyboardEvent) => matches(e, combos[id])
+      || (id === "redo" && matches(e, { key: "z", ctrl: true, shift: true })),
     label: (id: Action) => formatCombo(combos[id]),
+    hint: (id: Action, title: string) => combos[id].key ? title + " (" + formatCombo(combos[id]) + ")" : title,
   };
 }
 

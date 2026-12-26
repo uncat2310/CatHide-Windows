@@ -1,3 +1,4 @@
+import { SNIP_KEY_TITLES } from "../lib/shortcuts";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import appIcon from "../assets/app-icon.png";
 import type { AppPrefs } from "../lib/appPrefs";
@@ -26,8 +27,9 @@ export function WelcomeDialog({ prefs, onClose }: { prefs: AppPrefs; onClose: ()
     }
     onClose();
   };
-  const [ocr, translate, , , , edit, mask] = prefs.snipKeys.map(code => code ? String.fromCharCode(code) : "");
-  const features = [[mask, "打码"], [ocr, "识别"], [translate, "翻译"], [edit, "精修"]];
+  const features = [6, 0, 1, 5].map(i => [
+    prefs.snipKeys[i] ? String.fromCharCode(prefs.snipKeys[i]) : "", SNIP_KEY_TITLES[i],
+  ]);
   return (
       <dialog ref={dialog} className="dialog welcome acrylic soft-scroll" aria-labelledby="welcome-title"
         onCancel={(e) => {

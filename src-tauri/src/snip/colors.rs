@@ -72,12 +72,12 @@ impl Overlay {
     }
 
     fn copy_color(&mut self, text: String) {
-        let bytes = text
+        let bytes: Vec<u8> = text
             .encode_utf16()
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect();
-        self.picker.failed = crate::set_clipboard(vec![(crate::Clip::Id(13), bytes)]).is_err();
+        self.picker.failed = crate::set_clipboard(&[crate::Clip::Id(13, &bytes)]).is_err();
         if !self.picker.failed {
             self.finish(None);
         }
