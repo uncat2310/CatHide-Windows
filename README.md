@@ -8,13 +8,13 @@
 
 截长网页、把图片里的表格粘进 Excel，或直接在原图上看译文。<br>免安装，内置本地 OCR，打码和取色无需联网。
 
-[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.25/CatHide-v3.4.25-Windows-x64.zip)　·　[3.4.25 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
+[**下载 CatHide.exe**](https://github.com/uncat2310/CatHide-Windows/releases/latest/download/CatHide.exe)　·　[下载 ZIP](https://github.com/uncat2310/CatHide-Windows/releases/download/v3.4.26/CatHide-v3.4.26-Windows-x64.zip)　·　[3.4.26 更新说明](https://github.com/uncat2310/CatHide-Windows/releases/latest)　·　[macOS 版](https://github.com/uncat2310/CatHide)
 
 <img src="docs/screenshots/editor.png" alt="浅色精修窗口里，一张电子船票的乘客姓名、手机号和订单号已用纯色盖住，红色箭头指向出发时间">
 
 </div>
 
-**3.4.25**　修复双栏识别顺序和高分屏 PDF 导出尺寸。表格浮窗按内容收窄，自动打码可识别验证码。优化超宽文字识别和长图复制，减少译图内存占用。
+**3.4.26**　修复全屏窗口被误判为单窗口录屏的问题。按 `F1` 后直接按 `R` 录整个屏幕，只有单击选中窗口才会单独录它。
 
 ## 从一次截图开始
 
@@ -224,7 +224,7 @@ PNG 使用无损编码，JPEG 有损。勾选「尺寸缩小一半」会减少�
 
 ## 录屏与贴图
 
-- **录屏**　按 `F1` 后直接按 `R` 录鼠标所在的屏幕，拖出选区再按 `R` 录局部，单击窗口再按 `R` 只录这个窗口。录制中仍可按 `F1` 截图。录屏条可暂停、继续，点「完成」保存 MP4 并复制文件。默认保存到「视频」下的「猫猫藏藏」文件夹。
+- **录屏**　按 `F1` 后直接按 `R` 录鼠标所在的屏幕，拖出选区再按 `R` 录局部，单击窗口再按 `R` 只录这个窗口。移动或调整选框后，录制范围改为选区。录制中仍可按 `F1` 截图。录屏条可暂停、继续，点「完成」保存 MP4 并复制文件。默认保存到「视频」下的「猫猫藏藏」文件夹。
 - **声音与画质**　在「设置 → 录屏」中选择系统声音、麦克风、两者或静音，也可设置倒计时、指针效果和保存位置。可选 720p 30 帧、1080p 30 或 60 帧、2K 60 或 120 帧。每分钟体积随声音设置更新，实际大小取决于画面变化。帧率受屏幕刷新率、画面更新和编码能力限制。
 - **贴图**　框选后按 `P`，或单击精修工具栏的图钉。拖动贴图可以移动，右键可以复制、另存或恢复原始大小，双击或按 `Esc` 关闭。
 

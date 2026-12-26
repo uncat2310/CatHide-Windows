@@ -7,6 +7,9 @@ fn pt(x: i32, y: i32) -> POINT {
     POINT { x, y }
 }
 fn mock(screens: &[RECT]) -> Overlay {
+    mock_with_windows(screens, Vec::new())
+}
+fn mock_with_windows(screens: &[RECT], windows: Vec<(RECT, isize)>) -> Overlay {
     let origin = pt(
         screens.iter().map(|s| s.left).min().unwrap(),
         screens.iter().map(|s| s.top).min().unwrap(),
@@ -27,7 +30,7 @@ fn mock(screens: &[RECT]) -> Overlay {
                     dpi: 96,
                 })
                 .collect(),
-            Vec::new(),
+            windows,
         )
     }
 }
@@ -334,4 +337,78 @@ fn color_shortcut_uses_key_position_even_if_mouse_move_is_pending() {
     for p in [pt(10, -20), pt(right.right, right.bottom)] {
         assert_eq!(o.shortcut_pixel(p), color(previous.x, previous.y));
     }
+}
+
+fn recording(o: &mut Overlay) -> Shot {
+    o.key(keys()[K_RECORD]);
+    assert!(o.done && o.result == Some(Action::Record));
+    unsafe { o.output(Action::Record, o.sel.unwrap()).unwrap() }
+}
+
+#[test]
+fn direct_recording_uses_the_monitor_even_when_a_window_fills_it() {
+    let screen = rect(0, 0, 640, 480);
+    let mut o = mock_with_windows(&[screen], vec![(screen, 101)]);
+    let shot = recording(&mut o);
+    assert_eq!(shot.window, None);
+    assert_eq!((shot.origin, shot.width, shot.height), ((0, 0), 640, 480));
+
+    // Only an explicit click selects the window, even with identical bounds.
+    let mut o = mock_with_windows(&[screen], vec![(screen, 101), (screen, 102)]);
+    let p = pt(130, 120);
+    o.mouse_down(p, false);
+    o.mouse_up(p);
+    assert_eq!(recording(&mut o).window, Some(101));
+}
+
+#[test]
+fn a_drag_matching_a_window_stays_an_area_recording() {
+    let screen = rect(0, 0, 640, 480);
+    let target = rect(40, 60, 400, 240);
+    let mut o = mock_with_windows(&[screen], vec![(target, 102)]);
+    drag(&mut o, pt(40, 60), pt(440, 300));
+    assert_eq!(o.sel, Some(target));
+    assert_eq!(recording(&mut o).window, None);
+}
+
+#[test]
+fn moving_an_explicit_selection_cannot_switch_the_recorded_window() {
+    let screen = rect(0, 0, 640, 480);
+    let first = rect(20, 20, 260, 200);
+    let second = rect(330, 20, 260, 200);
+    let mut o = mock_with_windows(&[screen], vec![(first, 101), (second, 102)]);
+    let p = pt(100, 100);
+    o.mouse_down(p, false);
+    o.mouse_up(p);
+    assert_eq!(o.sel, Some(first));
+    o.mouse_down(p, false);
+    o.mouse_up(pt(410, 100));
+    assert_eq!(o.sel, Some(second));
+    assert_eq!(recording(&mut o).window, None);
+}
+
+#[test]
+fn resizing_back_to_the_original_bounds_does_not_reselect_the_window() {
+    let screen = rect(0, 0, 640, 480);
+    let target = rect(30, 20, 280, 180);
+    let mut o = mock_with_windows(&[screen], vec![(target, 102)]);
+    let p = pt(110, 100);
+    o.mouse_down(p, false);
+    o.mouse_up(p);
+    o.mouse_down(pt(310, 200), false);
+    o.mouse_move(pt(428, 311));
+    assert_ne!(o.sel, Some(target));
+    o.mouse_up(pt(310, 200));
+    assert_eq!(o.sel, Some(target));
+    assert_eq!(recording(&mut o).window, None);
+}
+
+#[test]
+fn recording_on_a_left_monitor_keeps_the_desktop_offset() {
+    let screen = rect(-640, -20, 640, 480);
+    let mut o = mock_with_windows(&[screen, rect(0, 0, 800, 600)], vec![(screen, 103)]);
+    o.mouse_move(pt(300, 160));
+    let shot = recording(&mut o);
+    assert_eq!(shot.window, None);
+    assert_eq!((shot.origin, shot.width, shot.height), ((-640, -20), 640, 480));
 }
