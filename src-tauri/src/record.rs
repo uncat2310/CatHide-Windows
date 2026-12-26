@@ -13,12 +13,14 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -139,12 +141,50 @@ unsafe fn refresh_rate(monitor: HMONITOR) -> Option<u32> {
     Some(mode.dmDisplayFrequency).filter(|&hz| hz >= 24)
 }
 
+/// Use each frame in order when the clocks match. WGC can deliver two
+/// presents together, followed by an empty tick. At lower recording rates
+/// select frames by source timestamp before doing any GPU work.
+fn capture_rate(hz: Option<u32>, target: u32) -> (u32, bool) {
+    let refresh = hz.unwrap_or(120);
+    let fps = if refresh + 2 < target { refresh } else { target };
+    (fps, refresh <= fps + 2)
+}
+
+/// WGC still captures the entire source when an area is selected. Allow a
+/// short scheduling stall before the conversion callback runs. Limit extra
+/// BGRA pixels to 64 MiB, independently of the scaled encoder queue.
+fn capture_buffers(width: i32, height: i32, fps: u32) -> i32 {
+    let bytes = width.max(1) as u64 * height.max(1) as u64 * 4;
+    let extra = (64 * 1024 * 1024 / bytes).min(fps.div_ceil(30) as u64);
+    2 + extra as i32
+}
+
+/// The capture timestamps are in units of 100 ns. Keep the fractional
+/// remainder between frames instead of rounding every new deadline.
+fn sample_due(next: &mut Option<i64>, time: Option<i64>, fps: u32) -> bool {
+    const SECOND: i64 = 10_000_000;
+    let Some(t) = time else { *next = None; return true };
+    let tick = t.saturating_mul(fps as i64);
+    let due = next.unwrap_or(tick);
+    // Allow 2 ms of source jitter, less than one refresh even at 360 Hz.
+    // A fraction of the *output* period would accept the third refresh
+    // instead of the fourth when recording 120 Hz at 30 fps.
+    if tick.saturating_add(20_000 * fps as i64) < due { return false; }
+    let base = if tick.saturating_sub(due) >= SECOND { tick } else { due };
+    *next = Some(base.saturating_add(SECOND));
+    true
+}
+
 /// Sound in the file: 48 kHz stereo, AAC at 128 kbit/s.
 const RATE: u32 = 48_000;
 /// The sound written trails the clock by this much, so late packets still land in place.
 const LAG: f64 = 0.15;
 /// Pictures kept for the encoder, which may still be reading earlier ones.
 const RING: usize = 8;
+
+fn queue_capacity(fps: u32) -> usize {
+    fps.div_ceil(4) as usize + 1
+}
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -236,7 +276,8 @@ pub fn record(source: Source, path: &Path, opts: Options) -> Result<Finished, St
 
 fn media_session<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     unsafe {
-        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+        RoInitialize(RO_INIT_MULTITHREADED).map_err(fail("录制线程"))?;
         let result = match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
             Ok(()) => {
                 let result = run();
@@ -245,7 +286,7 @@ fn media_session<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String
             }
             Err(_) => Err("Windows 缺少媒体功能，请先安装媒体功能包。".into()),
         };
-        if initialized { CoUninitialize(); }
+        RoUninitialize();
         result
     }
 }
@@ -336,6 +377,46 @@ fn source_rect(area: Option<RECT>, width: i32, height: i32) -> Option<RECT> {
     (crop.right.saturating_sub(crop.left) >= 16 && crop.bottom.saturating_sub(crop.top) >= 16).then_some(crop)
 }
 
+/// WGC clips large content, but smaller content can be read directly from
+/// the existing allocation. Keep that capacity through a shrink/restore.
+/// Allow a little growth room for a live drag, bounded for large displays.
+fn grow_pool(old: SizeInt32, size: SizeInt32) -> Option<SizeInt32> {
+    if size.Width <= old.Width && size.Height <= old.Height { return None; }
+    let expand = |prev: i32, new: i32| {
+        if new <= prev { prev } else { new.saturating_add((prev / 4).min(256)).min(16_384).max(new) }
+    };
+    let grown = SizeInt32 { Width: expand(old.Width, size.Width), Height: expand(old.Height, size.Height) };
+    let pixels = |s: SizeInt32| s.Width as i64 * s.Height as i64;
+    // Rotation should not reserve a square the size of the longer side.
+    Some(if pixels(grown) - pixels(size) > 4 * 1024 * 1024 { size } else { grown })
+}
+
+// Windows can deliver desktop updates outside the selected area, or
+// several updates for a single refresh. Never read screen pixels back to
+// the CPU. No change metadata (older Windows) means normal FIFO delivery.
+fn damage(frame: &windows::Graphics::Capture::Direct3D11CaptureFrame, crop: RECT) -> Option<u64> {
+    let regions = frame.DirtyRegions().ok()?;
+    let count = regions.Size().ok()?;
+    if !(1..=64).contains(&count) { return None; }
+    let mut pixels = 0u64;
+    for i in 0..count {
+        let r = regions.GetAt(i).ok()?;
+        let w = r.X.saturating_add(r.Width).min(crop.right).saturating_sub(r.X.max(crop.left));
+        let h = r.Y.saturating_add(r.Height).min(crop.bottom).saturating_sub(r.Y.max(crop.top));
+        if w > 0 && h > 0 { pixels = pixels.saturating_add(w as u64 * h as u64); }
+    }
+    Some(pixels)
+}
+
+// A small change (e.g. a clock or cursor) can also be a real frame. Only
+// fold it into a much larger, still-pending repaint within one tick. Two
+// equally significant repaints may share a timestamp on WebView2.
+fn minor_update(previous: Option<(i64, u64)>, next: Option<(i64, u64)>, fps: u32) -> bool {
+    let Some(((start, before), (end, after))) = previous.zip(next) else { return false };
+    let elapsed = end.saturating_sub(start);
+    elapsed >= 0 && elapsed <= 10_500_000 / fps as i64 && before > after.saturating_mul(16)
+}
+
 unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
     let soft = software_only();
     let quality = effective_quality(opts.quality, soft);
@@ -363,10 +444,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     };
     // 120 frames a second only on a screen that shows that many.
     // (59 or 119 Hz screens count as 60 and 120.)
-    let fps = match monitor.and_then(|m| refresh_rate(m)) {
-        Some(hz) if hz + 2 < preset.fps => hz,
-        _ => preset.fps,
-    };
+    let (fps, in_order) = capture_rate(monitor.and_then(|m| refresh_rate(m)), preset.fps);
     let size = item.Size().map_err(fail("屏幕"))?;
     let crop = source_rect(area, size.Width, size.Height).ok_or("选区太小，没法录屏。")?;
     let (cw, ch) = ((crop.right - crop.left) as u32, (crop.bottom - crop.top) as u32);
@@ -375,34 +453,35 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let bps = (bitrate(ow, oh, preset) as f64 * (fps as f64 / preset.fps as f64).sqrt()) as u32;
 
     let Some((device, context)) = device_for(monitor) else { return Err("录屏失败：没有找到能用的显卡。".into()) };
-    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+    if let Ok(mt) = context.cast::<ID3D11Multithread>().or_else(|_| device.cast()) {
         let _ = mt.SetMultithreadProtected(true);
     }
 
-    // The screen, as textures on our device.
-    let dxgi: IDXGIDevice = device.cast().map_err(fail("显卡"))?;
-    let rt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).and_then(|d| d.cast()).map_err(fail("显卡"))?;
+    let wrap = |dev: &ID3D11Device| -> windows::core::Result<IDirect3DDevice> {
+        let dxgi: IDXGIDevice = dev.cast()?;
+        CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()
+    };
+    let rt = wrap(&device).map_err(fail("显卡"))?;
     // No yellow border around the area (Windows 11; ignored where unsupported).
     if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
         let _ = op.join();
     }
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, format, 2, size).map_err(fail("屏幕"))?;
+    let buffers = capture_buffers(size.Width, size.Height, fps);
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, format, buffers, size)
+        .map_err(fail("屏幕"))?;
     let session = pool.CreateCaptureSession(&item).map_err(fail("屏幕"))?;
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(opts.cursor);
-    // Leave 10% slack for WGC jitter. The writer still clocks the requested frame rate.
-    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 9_000_000 / fps as i64 });
+    // A second clock in WGC filters out early presents, including a 60 fps
+    // window on a 120 Hz display. Sample at the requested rate in one place.
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
     // Crop → scale → NV12 on the GPU, into a ring of pictures for the encoder.
     let vdev: ID3D11VideoDevice = device.cast().map_err(fail("显卡"))?;
     let vctx: ID3D11VideoContext = context.cast().map_err(fail("显卡"))?;
-    let mut ring = Vec::with_capacity(RING);
-    for _ in 0..RING {
-        ring.push(texture(&device, ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32)?);
-    }
-    let make_stage = |rect| Stage::new(&device, &vdev, &vctx, rect, (ow, oh), fps, &ring);
-    let mut st = make_stage(crop)?;
+    let encoding_device = device.clone();
+    let mut st = Stage::new(&device, &vdev, &vctx, crop, (ow, oh), fps)?;
 
     // The sound, opened before the file so the file knows whether it has any.
     let mut sound: Vec<AudioIn> = Vec::new();
@@ -416,12 +495,347 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         }
     }
 
+    let mut last_change = None;
+    let mut pool_size = size;
+    let mut next = None;
+    let convert = move |pool: &Direct3D11CaptureFramePool, paused: bool| -> Result<Option<Captured>, String> {
+        let Ok(frame) = pool.TryGetNextFrame() else { return Ok(None) };
+        if paused {
+            next = None;
+            last_change = None;
+            let _ = frame.Close();
+            return Ok(None);
+        }
+        // Keep the last complete picture while minimised or resizing. Never mix pixels
+        // from the old allocation with a partial frame from the new one.
+        let time = frame.SystemRelativeTime().ok().map(|t| t.Duration);
+        let Ok(c) = frame.ContentSize() else { return Ok(None) };
+        let Some(crop) = source_rect(area, c.Width, c.Height) else {
+            let _ = frame.Close();
+            return Ok(None);
+        };
+        if let Some(cap) = grow_pool(pool_size, c) {
+            // This frame is clipped. Return it before replacing any WGC
+            // buffers. Only grow the video processor if its input grows.
+            frame.Close().map_err(fail("释放画面"))?;
+            drop(frame);
+            let larger = source_rect(area, cap.Width, cap.Height).ok_or("选区太小，没法录屏。")?;
+            let buffers = capture_buffers(cap.Width, cap.Height, fps);
+            let rt = wrap(&device).map_err(fail("显卡"))?;
+            context.Flush();
+            pool.Recreate(&rt, format, buffers, cap).map_err(fail("调整录屏尺寸"))?;
+            if larger.right > st.capacity.right || larger.bottom > st.capacity.bottom {
+                st = Stage::new(&device, &vdev, &vctx, larger, (ow, oh), fps)?;
+            }
+            next = None;
+            last_change = None;
+            pool_size = cap;
+            return Ok(None);
+        }
+        let resizing = crop != st.crop;
+        if resizing {
+            next = None;
+            last_change = None;
+        }
+        let changed = if area.is_some() { damage(&frame, crop) } else { None };
+        let change = time.zip(changed);
+        let revision = in_order && minor_update(last_change, change, fps);
+        let outside = changed == Some(0) && last_change.is_some() && !opts.cursor;
+        if outside || (!in_order && !sample_due(&mut next, time, fps)) {
+            let _ = frame.Close();
+            return Ok(None);
+        }
+        let tex: Option<ID3D11Texture2D> = frame.Surface().ok().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>().ok()).and_then(|a| a.GetInterface().ok());
+        let Some(tex) = tex else { return Ok(None) };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        let (right, bottom) = (crop.right as u32, crop.bottom as u32);
+        if right > desc.Width || bottom > desc.Height {
+            return Ok(None);
+        }
+        if resizing {
+            st.resize(&context, &vctx, crop, ow, oh);
+        }
+        let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right, bottom, back: 1 };
+        context.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, &tex, 0, Some(&bx));
+        let _ = frame.Close();
+        let Some((picture, view)) = st.output(&device, &vdev, ow, oh, fps)? else { return Ok(None) };
+        let streams = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(Some(st.input.clone())), ..Default::default() }];
+        let result = vctx.VideoProcessorBlt(&st.vp, &view, 0, &streams);
+        let [mut s] = streams;
+        std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
+        result.map_err(fail("转换录屏画面"))?;
+        if !revision { last_change = change; }
+        Ok(Some(Captured { picture, time, revision }))
+    };
+    let mut frames = subscribe(pool, session, fps, convert)?;
+    let with_audio = !sound.is_empty();
+    let prefer_hevc = opts.hevc && !soft && hardware_encoder(MFVideoFormat_HEVC);
+    let result = frame_pipe(fps, move |tx| {
+        frames.session.StartCapture().map_err(fail("屏幕"))?;
+        // Give a desktop surface up to one refresh to collect cursor and
+        // compositor updates. Start both media clocks after this short preroll.
+        let mut prime = window.is_none() && in_order;
+        let mut waited = Instant::now();
+        let first = loop {
+            if STOP.load(Ordering::Relaxed) || window.is_some_and(|h| !IsWindow(Some(h)).as_bool()) {
+                return Err("已取消录屏".into());
+            }
+            // Pausing during startup suppresses WGC delivery, not a capture timeout.
+            if PAUSED.load(Ordering::Relaxed) {
+                frames.take(0)?;
+                waited = Instant::now();
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+            if prime && !frames.pending().pending.is_empty() {
+                prime = false;
+                std::thread::sleep(frame_due(1, fps));
+                continue;
+            }
+            if let Some(frame) = frames.take(BURST)? { break frame; }
+            if waited.elapsed() > Duration::from_secs(3) {
+                return Err(if window.is_some() { "录屏失败：没有拿到这个窗口的画面（有些程序不允许录制）。".into() } else { "录屏失败：没有拿到屏幕画面。".into() });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        for s in &sound { let _ = s.client.Start(); }
+        let result = capture_clock(fps, window, first, &mut frames, &mut sound, &tx);
+        for s in &sound { let _ = s.client.Stop(); }
+        // Stop WGC before dropping the sender, while the encoder is still alive.
+        drop(frames);
+        result
+    }, |rx, ready| {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(fail("编码线程"))?;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        let encoded = encode_frames(&encoding_device, path, (ow, oh), fps, bps, soft, with_audio, prefer_hevc, rx, ready);
+        CoUninitialize();
+        encoded
+    });
+    let ((index, dropped), hevc) = result?;
+    if index < 3 {
+        return Err("录制时间太短，没有保存。".into());
+    }
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing, lowered, hevc, dropped })
+}
+
+type Picture = Arc<ID3D11Texture2D>;
+
+struct Captured {
+    picture: Picture,
+    time: Option<i64>,
+    revision: bool,
+}
+
+/// Additional pictures WGC can deliver together, without building up drift.
+const BURST: usize = 3;
+
+/// Keep up to 150 ms of early or delayed pictures at the target frame rate.
+fn capture_backlog(fps: u32) -> u64 {
+    (fps * 3).div_ceil(20) as u64
+}
+
+struct Inbox<T> {
+    pending: VecDeque<T>,
+    error: Option<String>,
+}
+
+impl<T> Inbox<T> {
+    fn push(&mut self, value: Result<T, String>, limit: usize) {
+        match value {
+            Ok(v) => {
+                if self.pending.len() == limit { self.pending.pop_front(); }
+                self.pending.push_back(v);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn take(&mut self, keep: usize) -> Result<Option<T>, String> {
+        if let Some(error) = self.error.take() { return Err(error); }
+        // Keep a small delivery burst, not accumulating latency when the
+        // display runs slightly faster than its nominal refresh rate.
+        self.pending.drain(..self.pending.len().saturating_sub(keep));
+        Ok(self.pending.pop_front())
+    }
+
+    /// WGC can give two distinct pictures the same timestamp, then jump two
+    /// ticks. Reserve one slot per queued picture before holding a still.
+    /// Count them under the same lock as the pop so a burst cannot race it.
+    fn take_due(&mut self, overdue: u64) -> Result<Option<(T, u64)>, String> {
+        let picture = self.take(overdue as usize + BURST)?;
+        let vacant = overdue.saturating_sub(self.pending.len() as u64);
+        Ok(picture.map(|p| (p, vacant)))
+    }
+}
+
+type Converter = dyn FnMut(&Direct3D11CaptureFramePool, bool) -> Result<Option<Captured>, String> + Send;
+
+struct Frames {
+    resume_at: Option<i64>,
+    conversion: Arc<Mutex<Option<Box<Converter>>>>,
+    pool: Direct3D11CaptureFramePool,
+    session: windows::Graphics::Capture::GraphicsCaptureSession,
+    token: i64,
+    inbox: Arc<Mutex<Inbox<Captured>>>,
+}
+
+impl Frames {
+    fn pending(&self) -> std::sync::MutexGuard<'_, Inbox<Captured>> {
+        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        discard_before(&mut inbox.pending, self.resume_at, |frame| frame.time);
+        inbox
+    }
+
+    fn take(&self, keep: usize) -> Result<Option<Captured>, String> {
+        self.pending().take(keep)
+    }
+
+    unsafe fn resume(&mut self, timer: Option<HANDLE>, fps: u32) -> Result<(), String> {
+        self.take(0)?;
+        self.resume_at = capture_timestamp();
+        // As on startup, let the first new picture anchor the video and sound
+        // clocks. A static or minimised source must not delay resume indefinitely.
+        let until = Instant::now() + frame_due(1, fps) + Duration::from_millis(5);
+        while Instant::now() < until && !PAUSED.load(Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
+            {
+                let inbox = self.pending();
+                if !inbox.pending.is_empty() || inbox.error.is_some() { break; }
+            }
+            wait(timer, Duration::from_millis(1));
+        }
+        Ok(())
+    }
+}
+
+// WGC uses QPC time in units of 100 ns. A frame captured during a pause
+// can still be in transit when the callback observes the new state.
+unsafe fn capture_timestamp() -> Option<i64> {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut ticks, mut hz) = (0, 0);
+    QueryPerformanceFrequency(&mut hz).ok()?;
+    QueryPerformanceCounter(&mut ticks).ok()?;
+    (hz > 0).then(|| (ticks as i128 * 10_000_000 / hz as i128) as i64)
+}
+
+fn discard_before<T>(queue: &mut VecDeque<T>, cutoff: Option<i64>, time: impl Fn(&T) -> Option<i64>) {
+    let Some(start) = cutoff else { return };
+    while queue.front().and_then(&time).is_some_and(|t| t < start) {
+        queue.pop_front();
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        // An event already dispatched may run after revocation. Wait for an
+        // active conversion and disarm queued callbacks before closing WGC.
+        let stage = self.conversion.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self.pool.RemoveFrameArrived(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+        drop(stage);
+    }
+}
+
+/// WGC delivers bursts on its own thread. Release desktop-sized BGRA frames
+/// promptly. A brief backlog uses only the NV12 slots we need, at output size.
+fn subscribe(
+    pool: Direct3D11CaptureFramePool, session: windows::Graphics::Capture::GraphicsCaptureSession, fps: u32,
+    convert: impl FnMut(&Direct3D11CaptureFramePool, bool) -> Result<Option<Captured>, String> + Send + 'static,
+) -> Result<Frames, String> {
+    use windows::Foundation::TypedEventHandler;
+    let limit = capture_backlog(fps) as usize + BURST;
+    let inbox = Arc::new(Mutex::new(Inbox::<Captured> { pending: VecDeque::with_capacity(limit), error: None }));
+    let queue = inbox.clone();
+    let conversion = Arc::new(Mutex::new(Some(Box::new(convert) as Box<Converter>)));
+    let active = conversion.clone();
+    let handler = TypedEventHandler::<Direct3D11CaptureFramePool, windows_core::IInspectable>::new(move |sender, _| {
+        let Some(sender) = sender.as_ref() else { return Ok(()) };
+        let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(convert) = guard.as_mut() else { return Ok(()) };
+        let suspended = || PAUSED.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed);
+        let skip = suspended();
+        if let Some(frame) = convert(sender, skip).transpose() {
+            if !skip && !suspended() {
+                let mut inbox = queue.lock().unwrap_or_else(|e| e.into_inner());
+                match (frame, inbox.pending.back_mut()) {
+                    // Preserve the timestamp of the main repaint. When it
+                    // was already sent, keep even the small update on its own.
+                    (Ok(f), Some(last)) if f.revision => last.picture = f.picture,
+                    (other, _) => inbox.push(other, limit),
+                }
+            }
+        }
+        Ok(())
+    });
+    let token = pool.FrameArrived(&handler).map_err(fail("屏幕"))?;
+    Ok(Frames { pool, session, token, inbox, conversion, resume_at: None })
+}
+
+/// Preserve true stills, but don't insert duplicates before pictures WGC
+/// delivered late. Source timestamps and the media clock both use 100 ns.
+fn vacant_slots(start: Option<i64>, sample: Option<i64>, distance: u64, fps: u32, overdue: u64) -> u64 {
+    let Some((start, sample)) = start.zip(sample) else { return 0 };
+    let elapsed = sample.saturating_sub(start).max(0) as u64;
+    let position = (elapsed.saturating_mul(fps as u64).saturating_add(5_000_000)) / 10_000_000;
+    position.saturating_sub(distance).min(overdue)
+}
+
+/// The next slot can be partially elapsed when the user presses Stop.
+/// Finish only whole overdue slots, without appending a duplicate at the end.
+fn held_slots(elapsed: Duration, fps: u32, index: u64) -> u64 {
+    let complete = (elapsed.as_nanos() * fps as u128 / 1_000_000_000) as u64;
+    complete.saturating_sub(index).min(capture_backlog(fps))
+}
+
+// A writer can retain a buffer even after WriteSample returns. Attach an
+// owner to each DXGI buffer so the GPU cannot paint over queued encoder input.
+#[windows_core::implement(windows::Win32::System::Com::IAgileObject)]
+struct PictureLease {
+    _picture: Picture,
+}
+
+impl windows::Win32::System::Com::IAgileObject_Impl for PictureLease_Impl {}
+
+struct Frame {
+    video: Option<(u64, Picture)>,
+    audio: Option<AudioPacket>,
+}
+
+/// WriteSample may wait for hardware or disk. Keep it off both the capture
+/// callback and audio clock. A quarter second of pictures plus a handoff slot
+/// absorbs short stalls. Longer overload applies backpressure, never disk spill.
+fn frame_pipe<T: Send, R, W: Send>(
+    fps: u32,
+    capture: impl FnOnce(mpsc::SyncSender<T>) -> Result<R, String>,
+    encode: impl FnOnce(mpsc::Receiver<T>, mpsc::Sender<()>) -> Result<W, String> + Send,
+) -> Result<(R, W), String> {
+    let (tx, rx) = mpsc::sync_channel(queue_capacity(fps));
+    let (ready, started) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().name("encode".into())
+            .spawn_scoped(scope, move || encode(rx, ready)).map_err(|_| "无法启动编码线程。")?;
+        // Start only after the encoder (including any fallback) is ready.
+        // Drop the sender before joining, even if capture never starts.
+        let recorded = started.recv().map_err(|_| "编码器未启动。".to_string())
+            .and_then(move |_| capture(tx));
+        let encoded = worker.join().map_err(|_| "编码线程意外退出。")??;
+        Ok((recorded?, encoded))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_frames(
+    device: &ID3D11Device, path: &Path, (ow, oh): (u32, u32), fps: u32, bps: u32, soft: bool,
+    with_audio: bool, prefer_hevc: bool, rx: mpsc::Receiver<Frame>, ready: mpsc::Sender<()>,
+) -> Result<bool, String> {
     // Share the capture device with the encoder and the MP4 sink.
     let mut token = 0u32;
     let mut manager = None;
     MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(fail("编码器"))?;
     let manager = manager.ok_or("录屏失败：编码器")?;
-    manager.ResetDevice(&device, token).map_err(fail("编码器"))?;
+    manager.ResetDevice(device, token).map_err(fail("编码器"))?;
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 3).map_err(fail("编码器"))?;
     let attrs = attrs.ok_or("录屏失败：编码器")?;
@@ -430,181 +844,202 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(fail("编码器"))?;
     // Some drivers advertise HEVC but reject the requested size or frame rate.
     // Retry only before capture starts, with a fresh writer and the H.264 bitrate.
-    let open = |hevc| open_writer(path, &attrs, (ow, oh), fps, bps, soft, !sound.is_empty(), hevc);
-    let prefer_hevc = opts.hevc && !soft && hardware_encoder(MFVideoFormat_HEVC);
+    let open = |hevc| open_writer(path, &attrs, (ow, oh), fps, bps, soft, with_audio, hevc);
     let (writer, video, audio, hevc) = match open(prefer_hevc) {
         Err(_) if prefer_hevc => open(false)?,
         result => result?,
     };
 
-    session.StartCapture().map_err(fail("屏幕"))?;
-    // Copies the newest screen (if any came) into the next picture of the ring.
-    let mut current = 0usize;
-    let mut pool_size = size;
-    let mut take_newest = |current: &mut usize| -> bool {
-        let mut newest = None;
-        while let Ok(f) = pool.TryGetNextFrame() {
-            newest = Some(f);
+    ready.send(()).map_err(|_| "录屏已停止。")?;
+    // Besides queued pictures, keep the encoder's recent surfaces alive.
+    let mut submitted = VecDeque::with_capacity(RING);
+    let encoded = rx.into_iter().try_for_each(|frame| -> Result<(), String> {
+        if let Some((index, picture)) = frame.video {
+            write_video(&writer, video, fps, index, &picture).map_err(fail("视频编码"))?;
+            submitted.push_back(picture);
+            if submitted.len() == RING { submitted.pop_front(); }
         }
-        let Some(frame) = newest else { return false };
-        // Keep the last complete picture while minimised or resizing. Never mix pixels
-        // from the old allocation with a partial frame from the new one.
-        let Ok(c) = frame.ContentSize() else { return false };
-        if c.Width != pool_size.Width || c.Height != pool_size.Height {
-            let _ = frame.Close();
-            let Some(rect) = source_rect(area, c.Width, c.Height) else { return false };
-            let Ok(next) = make_stage(rect) else { return false };
-            if pool.Recreate(&rt, format, 2, c).is_ok() {
-                st = next;
-                pool_size = c;
-            }
-            return false;
+        if let (Some(stream), Some(packet)) = (audio, frame.audio) {
+            write_sound(&writer, stream, packet).map_err(fail("声音编码"))?;
         }
-        let tex: Option<ID3D11Texture2D> = frame.Surface().ok().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>().ok()).and_then(|a| a.GetInterface().ok());
-        let Some(tex) = tex else { return false };
-        let crop = st.crop;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        tex.GetDesc(&mut desc);
-        let (right, bottom) = (crop.right as u32, crop.bottom as u32);
-        if right > desc.Width || bottom > desc.Height {
-            return false;
-        }
-        let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right, bottom, back: 1 };
-        context.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, &tex, 0, Some(&bx));
-        let _ = frame.Close();
-        let next = (*current + 1) % RING;
-        let streams = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(Some(st.input.clone())), ..Default::default() }];
-        let ok = vctx.VideoProcessorBlt(&st.vp, &st.outs[next], 0, &streams).is_ok();
-        let [mut s] = streams;
-        std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
-        if ok {
-            *current = next;
-        }
-        ok
-    };
-    // The clock starts with the first picture.
-    let waited = Instant::now();
-    while !take_newest(&mut current) {
-        if waited.elapsed() > Duration::from_secs(3) || STOP.load(Ordering::Relaxed) {
-            let _ = session.Close();
-            return Err(if window.is_some() { "录屏失败：没有拿到这个窗口的画面（有些程序不允许录制）。".into() } else { "录屏失败：没有拿到屏幕画面。".into() });
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    for s in &sound {
-        let _ = s.client.Start();
-    }
+        Ok(())
+    });
+    let saved = writer.Finalize();
+    encoded?;
+    if !submitted.is_empty() { saved.map_err(fail("保存文件"))?; }
+    Ok(hevc)
+}
+
+fn frame_ticks(index: u64, fps: u32) -> i64 {
+    (index * 10_000_000 / fps as u64) as i64
+}
+
+fn frame_due(index: u64, fps: u32) -> Duration {
+    Duration::from_nanos(frame_ticks(index, fps) as u64 * 100)
+}
+
+/// Bound the first retry to the first half of this slot.
+fn frame_grace(fps: u32, late: Duration) -> Duration {
+    Duration::from_nanos(500_000_000 / fps as u64).saturating_sub(late)
+}
+
+unsafe fn write_video(writer: &IMFSinkWriter, video: u32, fps: u32, index: u64, picture: &Picture) -> windows::core::Result<()> {
+    const LEASE: windows_core::GUID = windows_core::GUID::from_u128(0x68ea0ec0_2320_48c1_8831_a76f73cb54bf);
+    let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, picture.as_ref(), 0, false)?;
+    let lease: windows::Win32::System::Com::IAgileObject = PictureLease { _picture: picture.clone() }.into();
+    buffer.cast::<IMFDXGIBuffer>()?.SetUnknown(&LEASE, &lease)?;
+    let len = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+    buffer.SetCurrentLength(len)?;
+    let s = MFCreateSample()?;
+    s.AddBuffer(&buffer)?;
+    let pts = frame_ticks(index, fps);
+    s.SetSampleTime(pts)?;
+    s.SetSampleDuration(frame_ticks(index + 1, fps) - pts)?;
+    writer.WriteSample(video, &s)
+}
+
+unsafe fn capture_clock(
+    fps: u32, window: Option<HWND>, first: Captured,
+    frames: &mut Frames, sound: &mut [AudioIn], tx: &mpsc::SyncSender<Frame>,
+) -> Result<(u64, u64), String> {
+    use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
+    // Prioritise time-sensitive work only while capturing. Keep the ordinary
+    // thread priority fallback if the multimedia scheduler is unavailable.
+    let task = AvSetMmThreadCharacteristicsW(w!("Capture"), &mut 0).ok();
+    let mut written = 0;
     let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
     let start = Instant::now();
     let mut paused_total = Duration::ZERO;
-    let mut paused_at: Option<Instant> = None;
-    let frame_ticks = |i: u64| (i * 10_000_000 / fps as u64) as i64;
+    let mut paused = false;
     let mut index = 0u64;
-    let mut written = 0u64; // sound frames
     let mut dropped = 0u64;
+    let mut last_time = first.time;
+    let mut last_index = 0;
+    let mut current = first.picture;
+    let limit = capture_backlog(fps);
     let mut moving = false;
-    let mut error = None;
-    loop {
+    let fill = |index: &mut u64, picture: &Picture, count: u64| -> Result<(), String> {
+        for _ in 0..count {
+            tx.send(Frame { video: Some((*index, picture.clone())), audio: None })
+                .map_err(|_| "视频编码已停止。")?;
+            *index += 1;
+        }
+        Ok(())
+    };
+    let mut run = || loop {
         // The recorded window was closed: the recording ends with it.
         if window.is_some_and(|h| !IsWindow(Some(h)).as_bool()) {
             STOP.store(true, Ordering::Relaxed);
         }
         let stopping = STOP.load(Ordering::Relaxed);
-        // Pauses: nothing is written; the sound read meanwhile is dropped.
-        if PAUSED.load(Ordering::Relaxed) && !stopping {
-            moving = false;
-            let at = *paused_at.get_or_insert_with(Instant::now);
-            take_newest(&mut current);
-            for s in &mut sound {
-                s.pump(false);
+        let pausing = PAUSED.load(Ordering::Relaxed);
+        let now = Instant::now();
+        if (stopping || pausing) && !paused && index != 0 {
+            // A stop can arrive during a stall. Use pictures already captured
+            // before the boundary, then hold only a genuinely static tail.
+            let end = index + held_slots(now - start - paused_total, fps, index);
+            while index < end {
+                let left = end - index;
+                let Some((sample, vacant)) = frames.pending().take_due(left - 1)? else {
+                    fill(&mut index, &current, left)?;
+                    break;
+                };
+                let gap = vacant_slots(last_time, sample.time, index - last_index, fps, vacant);
+                fill(&mut index, &current, gap)?;
+                last_time = sample.time;
+                last_index = index;
+                current = sample.picture;
+                fill(&mut index, &current, 1)?;
             }
-            ELAPSED_MS.store((at - start - paused_total).as_millis() as u64, Ordering::Relaxed);
+            // Close each active span at the same media position for both tracks.
+            // Never carry leftover samples from before the break into the next span.
+            let target = index * RATE as u64 / fps as u64;
+            if let Some(audio) = mix_sound(sound, &mut written, target, true) {
+                tx.send(Frame { video: None, audio: Some(audio) }).map_err(|_| "视频编码已停止。")?;
+            }
+            for s in &mut *sound { s.fifo.clear(); }
+        }
+        if stopping { return Ok((index, dropped)); }
+        if pausing {
+            paused = true;
+            // Discard paused frames. Never use a private, paused picture on resume.
+            frames.take(0)?;
+            for s in &mut *sound { s.pump(false); }
+            // Detect a failed encoder even if the user stays paused.
+            if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(Frame { video: None, audio: None }) {
+                return Err("视频编码已停止。".into());
+            }
+            ELAPSED_MS.store(frame_due(index, fps).as_millis() as u64, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(30));
             continue;
         }
-        if let Some(at) = paused_at.take() {
-            paused_total += at.elapsed();
+        if paused {
+            frames.resume(timer, fps)?;
+            for s in &mut *sound { s.pump(false); }
+            if PAUSED.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) { continue; }
+            // Resume at the next output slot. The button may have been pressed
+            // between ticks and a partly elapsed slot was never written.
+            paused_total = start.elapsed().saturating_sub(frame_due(index, fps));
+            paused = false;
+            last_time = None;
+            // Give the first post-pause picture the same delivery grace as
+            // motion. Never immediately repeat the pre-pause picture here.
+            moving = true;
         }
         let now = start.elapsed() - paused_total;
         ELAPSED_MS.store(now.as_millis() as u64, Ordering::Relaxed);
-        if stopping {
-            if let Some(stream) = audio {
-                let target = (now.as_secs_f64() * RATE as f64) as u64;
-                for s in &mut sound {
-                    s.pump(true);
-                }
-                if let Err(e) = write_sound(&writer, stream, &mut sound, &mut written, target, true) {
-                    error = Some(e);
-                }
-            }
-            break;
-        }
-        let due = Duration::from_nanos(frame_ticks(index) as u64 * 100);
+        let due = frame_due(index, fps);
         if now < due {
             wait(timer, due - now);
             continue;
         }
-        // Fell behind (a busy machine): skip ahead rather than queue up.
-        let behind = ((now - due).as_secs_f64() * fps as f64) as u64;
-        if behind > 3 {
-            index += behind;
-            dropped += behind;
+        // If the machine stalled longer than the inbox can cover, keep
+        // every recoverable picture. Account only for the excess as lost.
+        let late = ((now - due).as_secs_f64() * fps as f64) as u64;
+        let behind = late.min(limit);
+        if late > behind {
+            last_time = None;
+            moving = false;
+            index += late - behind;
+            dropped += late - behind;
         }
-        // During motion a frame may arrive just after the sample clock. Give it up
-        // to half a 120 Hz interval once, then stop polling on a static desktop.
-        let mut fresh = take_newest(&mut current);
-        if !fresh && moving && behind == 0 {
-            let retry = Duration::from_micros(4200).saturating_sub(start.elapsed() - paused_total - due);
+        // One bounded retry during motion. A static desktop does not need extra wakeups.
+        let mut fresh = if index == 0 { None } else { frames.pending().take_due(behind)? };
+        if fresh.is_none() && moving && behind == 0 {
+            let retry = frame_grace(fps, start.elapsed() - paused_total - due);
             if !retry.is_zero() {
                 wait(timer, retry);
-                fresh = take_newest(&mut current);
+                fresh = frames.pending().take_due(behind)?;
             }
         }
-        moving = fresh;
-        let sample = (|| -> windows::core::Result<()> {
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &ring[current], 0, false)?;
-            let len = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
-            buffer.SetCurrentLength(len)?;
-            let s = MFCreateSample()?;
-            s.AddBuffer(&buffer)?;
-            s.SetSampleTime(frame_ticks(index))?;
-            s.SetSampleDuration(frame_ticks(index + 1) - frame_ticks(index))?;
-            writer.WriteSample(video, &s)
-        })();
-        if let Err(e) = sample {
-            error = Some(fail("视频编码")(e));
-            break;
+        if PAUSED.load(Ordering::Relaxed) { continue; }
+        if moving && fresh.is_none() && behind < limit {
+            // Hold the empty slot for a bounded time. Keep servicing audio
+            // and controls while the compositor catches up.
+            for s in &mut *sound { s.pump(true); }
+            wait(timer, Duration::from_nanos(500_000_000 / fps as u64));
+            continue;
         }
+        moving = index == 0 || fresh.is_some();
+        if let Some((sample, vacant)) = fresh {
+            if vacant > 0 {
+                let gap = vacant_slots(last_time, sample.time, index - last_index, fps, vacant);
+                fill(&mut index, &current, gap)?;
+            }
+            last_time = sample.time;
+            last_index = index;
+            current = sample.picture;
+        }
+        let target = ((now.as_secs_f64() - LAG).max(0.0) * RATE as f64) as u64;
+        let audio = mix_sound(sound, &mut written, target, false);
+        tx.send(Frame { video: Some((index, current.clone())), audio })
+            .map_err(|_| "视频编码已停止。")?;
         index += 1;
-        if let Some(stream) = audio {
-            for s in &mut sound {
-                s.pump(true);
-            }
-            let target = ((now.as_secs_f64() - LAG).max(0.0) * RATE as f64) as u64;
-            if let Err(e) = write_sound(&writer, stream, &mut sound, &mut written, target, false) {
-                error = Some(e);
-                break;
-            }
-        }
-    }
-    let _ = session.Close();
-    let _ = pool.Close();
-    for s in &sound {
-        let _ = s.client.Stop();
-    }
-    if let Some(t) = timer {
-        let _ = CloseHandle(t);
-    }
-    if index < 3 {
-        let _ = writer.Finalize();
-        return Err(error.unwrap_or_else(|| "录制时间太短，没有保存。".into()));
-    }
-    writer.Finalize().map_err(fail("保存文件"))?;
-    if let Some(e) = error {
-        return Err(e);
-    }
-    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    Ok(Finished { path: path.to_path_buf(), seconds: index as f64 / fps as f64, bytes, size: (ow, oh), fps, missing, lowered, hevc, dropped })
+    };
+    let result = run();
+    if let Some(t) = timer { let _ = CloseHandle(t); }
+    if let Some(task) = task { let _ = AvRevertMmThreadCharacteristics(task); }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,17 +1124,29 @@ unsafe fn hardware_encoder(format: windows::core::GUID) -> bool {
 /// The GPU steps for one input size: the area copied out of the captured texture, then scaled
 /// (fitted, with black bars when the shape differs) and turned into NV12 by the video processor.
 struct Stage {
-    /// The part of the captured texture used.
+    capacity: RECT,
     crop: RECT,
+    clear: ID3D11RenderTargetView,
     tex: ID3D11Texture2D,
     input: ID3D11VideoProcessorInputView,
     vp: ID3D11VideoProcessor,
-    /// One output view per picture of the ring.
-    outs: Vec<ID3D11VideoProcessorOutputView>,
+    venum: ID3D11VideoProcessorEnumerator,
+    outs: Vec<(Picture, ID3D11VideoProcessorOutputView)>,
+    trim_wait: u32,
+}
+
+/// Only the pool owns an idle surface. Trim at most one per turn so a
+/// burst of deferred 2K releases never blocks a single capture tick.
+fn reusable_slot<T, V>(slots: &mut Vec<(Arc<T>, V)>, trim: bool) -> Option<usize> {
+    let slot = slots.iter().position(|(t, _)| Arc::strong_count(t) == 1)?;
+    if trim && slot < RING && slots.len() > RING && slots.last().is_some_and(|(t, _)| Arc::strong_count(t) == 1) {
+        slots.pop();
+    }
+    Some(slot)
 }
 
 impl Stage {
-    unsafe fn new(device: &ID3D11Device, vdev: &ID3D11VideoDevice, vctx: &ID3D11VideoContext, crop: RECT, (ow, oh): (u32, u32), fps: u32, ring: &[ID3D11Texture2D]) -> Result<Stage, String> {
+    unsafe fn new(device: &ID3D11Device, vdev: &ID3D11VideoDevice, vctx: &ID3D11VideoContext, crop: RECT, (ow, oh): (u32, u32), fps: u32) -> Result<Stage, String> {
         let (cw, ch) = ((crop.right - crop.left) as u32, (crop.bottom - crop.top) as u32);
         let tex = texture(device, cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32)?;
         let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
@@ -723,16 +1170,6 @@ impl Stage {
         let mut input = None;
         vdev.CreateVideoProcessorInputView(&tex, &venum, &in_desc, Some(&mut input)).map_err(fail("显卡视频处理"))?;
         let input = input.ok_or("录屏失败：显卡视频处理")?;
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-        };
-        let mut outs = Vec::with_capacity(ring.len());
-        for t in ring {
-            let mut view = None;
-            vdev.CreateVideoProcessorOutputView(t, &venum, &out_desc, Some(&mut view)).map_err(fail("显卡视频处理"))?;
-            outs.push(view.ok_or("录屏失败：显卡视频处理")?);
-        }
         // Full-range RGB in, BT.709 limited range out (what players assume for HD video).
         vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
         vctx.VideoProcessorSetOutputColorSpace(&vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) });
@@ -740,13 +1177,62 @@ impl Stage {
         vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { YCbCr: D3D11_VIDEO_COLOR_YCbCrA { Y: 16.0 / 255.0, Cb: 0.5, Cr: 0.5, A: 1.0 } } };
         vctx.VideoProcessorSetOutputBackgroundColor(&vp, true, &black);
-        let src = RECT { left: 0, top: 0, right: cw as i32, bottom: ch as i32 };
+        let mut clear = None;
+        device.CreateRenderTargetView(&tex, None, Some(&mut clear)).map_err(fail("显卡视频处理"))?;
+        let clear = clear.ok_or("录屏失败：显卡视频处理")?;
         let target = RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
-        let dst = letterbox(cw, ch, ow, oh);
-        vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
-        vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
         vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&target));
-        Ok(Stage { crop, tex, input, vp, outs })
+        let stage = Stage { crop, capacity: crop, clear, tex, input, vp, venum, outs: Vec::with_capacity(RING), trim_wait: 0 };
+        stage.viewport(vctx, ow, oh);
+        Ok(stage)
+    }
+
+    // Changing geometry must not tear down resources still feeding an
+    // asynchronous encoder. Clear the old margins only when they shrink.
+    unsafe fn resize(&mut self, ctx: &ID3D11DeviceContext, vctx: &ID3D11VideoContext, crop: RECT, ow: u32, oh: u32) {
+        debug_assert!(crop.right <= self.capacity.right && crop.bottom <= self.capacity.bottom);
+        if crop.right < self.crop.right || crop.bottom < self.crop.bottom {
+            ctx.ClearRenderTargetView(&self.clear, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        self.crop = crop;
+        self.viewport(vctx, ow, oh);
+    }
+
+    unsafe fn viewport(&self, vctx: &ID3D11VideoContext, ow: u32, oh: u32) {
+        let (w, h) = (self.crop.right - self.crop.left, self.crop.bottom - self.crop.top);
+        let src = RECT { left: 0, top: 0, right: w, bottom: h };
+        let dst = letterbox(w as u32, h as u32, ow, oh);
+        vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&src));
+        vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dst));
+    }
+
+    unsafe fn output(&mut self, device: &ID3D11Device, vdev: &ID3D11VideoDevice, ow: u32, oh: u32, fps: u32)
+        -> Result<Option<(Picture, ID3D11VideoProcessorOutputView)>, String>
+    {
+        if let Some(slot) = reusable_slot(&mut self.outs, self.trim_wait == 0) {
+            self.trim_wait = self.trim_wait.saturating_sub(1);
+            return Ok(Some(self.outs[slot].clone()));
+        }
+        // Keep spare surfaces across adjacent bursts instead of repeatedly
+        // allocating and freeing them while the encoder catches up.
+        self.trim_wait = fps.div_ceil(4);
+        // A driver may retain more samples than the writer queue holds.
+        // Bound that case too. On VRAM pressure keep the last complete frame.
+        if self.outs.len() >= queue_capacity(fps) + 2 * RING { return Ok(None); }
+        let picture = match texture(device, ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32) {
+            Ok(t) => Arc::new(t),
+            Err(_) if self.outs.len() >= RING => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        };
+        let mut view = None;
+        vdev.CreateVideoProcessorOutputView(&*picture, &self.venum, &out_desc, Some(&mut view)).map_err(fail("显卡视频处理"))?;
+        let pair = (picture, view.ok_or("录屏失败：显卡视频处理")?);
+        self.outs.push(pair.clone());
+        Ok(Some(pair))
     }
 }
 
@@ -758,6 +1244,8 @@ fn letterbox(w: u32, h: u32, ow: u32, oh: u32) -> RECT {
     if ow - dw <= 2 && oh - dh <= 2 {
         return RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
     }
+    // Align all four edges to the NV12 chroma grid, even for odd window sizes.
+    let (dw, dh) = ((dw & !1).max(2), (dh & !1).max(2));
     let (x, y) = (((ow - dw) / 2) & !1, ((oh - dh) / 2) & !1);
     RECT { left: x as i32, top: y as i32, right: (x + dw) as i32, bottom: (y + dh) as i32 }
 }
@@ -776,12 +1264,16 @@ unsafe fn wait(timer: Option<HANDLE>, d: Duration) {
     }
 }
 
-/// Mixes the sources up to `target` frames and writes them. A source that has nothing yet
-/// (nothing playing) adds silence; one that ran far ahead (clock drift) drops its oldest sound.
-unsafe fn write_sound(writer: &IMFSinkWriter, stream: u32, sound: &mut [AudioIn], written: &mut u64, target: u64, last: bool) -> Result<(), String> {
-    if target <= *written {
-        return Ok(());
-    }
+struct AudioPacket {
+    start: u64,
+    samples: Vec<f32>,
+}
+
+/// Pump on the capture clock, including while the encoder is blocked. Silence
+/// fills missing input. Discard only surplus samples from device clock drift.
+unsafe fn mix_sound(sound: &mut [AudioIn], written: &mut u64, target: u64, last: bool) -> Option<AudioPacket> {
+    for s in &mut *sound { s.pump(true); }
+    if sound.is_empty() || target <= *written { return None; }
     let n = (target - *written) as usize;
     let mut mix = vec![0f32; n * 2];
     for s in sound.iter_mut() {
@@ -795,25 +1287,28 @@ unsafe fn write_sound(writer: &IMFSinkWriter, stream: u32, sound: &mut [AudioIn]
             s.fifo.drain(..extra & !1);
         }
     }
-    let bytes = (n * 4) as u32;
-    let r = (|| -> windows::core::Result<()> {
-        let buffer = MFCreateMemoryBuffer(bytes)?;
-        let mut p = std::ptr::null_mut();
-        buffer.Lock(&mut p, None, None)?;
-        let out = std::slice::from_raw_parts_mut(p as *mut i16, n * 2);
-        for (o, v) in out.iter_mut().zip(&mix) {
-            *o = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
-        }
-        buffer.Unlock()?;
-        buffer.SetCurrentLength(bytes)?;
-        let s = MFCreateSample()?;
-        s.AddBuffer(&buffer)?;
-        s.SetSampleTime((*written as i128 * 10_000_000 / RATE as i128) as i64)?;
-        s.SetSampleDuration((n as i128 * 10_000_000 / RATE as i128) as i64)?;
-        writer.WriteSample(stream, &s)
-    })();
+    let start = *written;
     *written = target;
-    r.map_err(fail("声音编码"))
+    Some(AudioPacket { start, samples: mix })
+}
+
+unsafe fn write_sound(writer: &IMFSinkWriter, stream: u32, packet: AudioPacket) -> windows::core::Result<()> {
+    let n = packet.samples.len() / 2;
+    let bytes = (n * 4) as u32;
+    let buffer = MFCreateMemoryBuffer(bytes)?;
+    let mut p = std::ptr::null_mut();
+    buffer.Lock(&mut p, None, None)?;
+    let out = std::slice::from_raw_parts_mut(p as *mut i16, n * 2);
+    for (o, v) in out.iter_mut().zip(&packet.samples) {
+        *o = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+    }
+    buffer.Unlock()?;
+    buffer.SetCurrentLength(bytes)?;
+    let s = MFCreateSample()?;
+    s.AddBuffer(&buffer)?;
+    s.SetSampleTime((packet.start as i128 * 10_000_000 / RATE as i128) as i64)?;
+    s.SetSampleDuration((n as i128 * 10_000_000 / RATE as i128) as i64)?;
+    writer.WriteSample(stream, &s)
 }
 
 #[derive(Clone, Copy)]
@@ -983,6 +1478,7 @@ struct BarState {
     pad: i32,
     scale: f32,
     frame: Vec<HWND>,
+    backdrop: Option<crate::bar::Backdrop>,
     /// The frame's width, and the area it is around now.
     t: i32,
     area: RECT,
@@ -1101,7 +1597,10 @@ unsafe fn run_bar(area: RECT, opts: BarOptions, tx: std::sync::mpsc::Sender<()>)
         lpszClassName: w!("CatHideRecordFrame"),
         ..Default::default()
     };
-    RegisterClassExW(&edge_class);
+    if RegisterClassExW(&edge_class) == 0 {
+        // On later recordings this class already owns its first brush.
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(edge_class.hbrBackground.into());
+    }
     let follow = opts.follow.map(|h| HWND(h as *mut _));
     // A window that moved since it was picked: its place now.
     let area = follow.and_then(|h| window_rect(h)).unwrap_or(area);
@@ -1135,7 +1634,7 @@ unsafe fn run_bar(area: RECT, opts: BarOptions, tx: std::sync::mpsc::Sender<()>)
     }
     let (bw, bh, pad) = ((250.0 * s) as i32, (40.0 * s) as i32, (12.0 * s) as i32);
     let (x, y) = bar_spot(area, bw, bh, t, s);
-    STATE.with(|st| *st.borrow_mut() = Some(BarState { w: bw, h: bh, pad, scale: s, frame, t, area, follow, hidden: false, done: None }));
+    STATE.with(|st| *st.borrow_mut() = Some(BarState { w: bw, h: bh, pad, scale: s, frame, backdrop: None, t, area, follow, hidden: false, done: None }));
     let Ok(hwnd) = crate::bar::create(w!("CatHideRecordBar"), w!("录屏"), Some(bar_proc),
         POINT { x: x - pad, y: y - pad }, SIZE { cx: bw + pad * 2, cy: bh + pad * 2 }) else {
         let _ = tx.send(());
@@ -1364,9 +1863,11 @@ pub fn test_bar(area: RECT) {
 }
 
 unsafe fn render(hwnd: HWND) {
-    let Some((bw, bh, pad, s, done)) = STATE.with(|st| st.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale, b.done.clone()))) else { return };
+    let Some((bw, bh, pad, s, done, mut backdrop)) = STATE.with(|st| {
+        st.borrow_mut().as_mut().map(|b| (b.w, b.h, b.pad, b.scale, b.done.clone(), b.backdrop.take()))
+    }) else { return };
     let dump = TEST_DUMP.lock().unwrap().take().map(|name| format!("{TEST_OUT}-{name}.png"));
-    crate::bar::paint(hwnd, bw, bh, pad, s, dump.as_deref(), |g, r, dark| {
+    crate::bar::paint(hwnd, bw, bh, pad, s, &mut backdrop, dump.as_deref(), |g, r, dark| {
         let ink = if dark { 0xF5FF_FFFF } else { 0xF01C_1C1E };
         let w = (r.right - r.left) as f32;
         let h = (r.bottom - r.top) as f32;
@@ -1408,6 +1909,9 @@ unsafe fn render(hwnd: HWND) {
             crate::bar::bar_text(g, label, rf, rf.Height * 0.5, color, true);
         }
     });
+    STATE.with(|st| {
+        if let Some(b) = st.borrow_mut().as_mut() { b.backdrop = backdrop; }
+    });
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1418,7 +1922,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = DestroyWindow(hwnd);
                 }
                 3 => follow_window(hwnd),
-                // Only when what it says changed (the glass costs a screen grab and a blur).
+                // Only repaint the text when the displayed time or state changes.
                 _ => {
                     let shown = (ELAPSED_MS.load(Ordering::Relaxed) / 1000) << 8 | (PAUSED.load(Ordering::Relaxed) as u64) << 7 | COUNTDOWN.load(Ordering::Relaxed) as u64;
                     if BAR_SHOWN.swap(shown, Ordering::Relaxed) != shown || TEST_DUMP.lock().unwrap().is_some() {
@@ -1485,6 +1989,193 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_buffers_scale_with_frame_rate_and_source_size() {
+        assert_eq!(capture_buffers(1280, 720, 30), 3);
+        assert_eq!(capture_buffers(1920, 1080, 60), 4);
+        assert_eq!(capture_buffers(2560, 1440, 120), 6);
+        assert_eq!(capture_buffers(3840, 2160, 120), 4);
+        assert_eq!(capture_buffers(4320, 7680, 120), 2);
+        assert_eq!(capture_buffers(i32::MAX, i32::MAX, 120), 2);
+    }
+
+    #[test]
+    fn follow_refresh_in_order_but_decimate_a_faster_source() {
+        for (hz, wanted, rate, ordered) in [
+            (119, 120, 120, true), (120, 120, 120, true), (144, 120, 120, false),
+            (120, 60, 60, false), (120, 30, 30, false), (75, 120, 75, true),
+            (60, 120, 60, true), (59, 60, 60, true), (60, 30, 30, false),
+        ] {
+            assert_eq!(capture_rate(Some(hz), wanted), (rate, ordered));
+        }
+        for (hz, fps) in [(120, 60), (120, 30), (144, 120), (165, 60), (240, 120), (240, 30), (360, 120)] {
+            let mut next = None;
+            let kept: Vec<_> = (0..hz * 10).filter(|i| {
+                sample_due(&mut next, Some(i * 10_000_000 / hz), fps)
+            }).collect();
+            assert_eq!(kept.len(), fps as usize * 10);
+            let period = hz / fps as i64;
+            let ceil = (hz + fps as i64 - 1) / fps as i64;
+            assert!(kept.windows(2).all(|w| (period..=ceil).contains(&(w[1] - w[0]))));
+        }
+        let mut next = None;
+        for (time, expected) in [(0, true), (80_000, false), (166_000, true),
+            (30_000_000, true), (30_083_333, false), (30_166_667, true)] {
+            assert_eq!(sample_due(&mut next, Some(time), 60), expected);
+        }
+        assert!(sample_due(&mut next, None, 60));
+        assert!(sample_due(&mut next, Some(0), 60));
+    }
+
+    #[test]
+    fn delayed_pause_pictures_cannot_cross_the_resume_boundary() {
+        let mut q = VecDeque::from([120, 133, 141, 150]);
+        discard_before(&mut q, None, |x| Some(*x));
+        assert_eq!(q.len(), 4);
+        discard_before(&mut q, Some(141), |x| Some(*x));
+        assert_eq!(q, [141, 150]);
+        discard_before(&mut q, Some(151), |x| Some(*x));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn capture_queue_is_bounded_and_forgets_paused_frames() {
+        let mut queue = Inbox { pending: VecDeque::new(), error: None };
+        for i in 0..9 { queue.push(Ok(i), 5); }
+        assert_eq!(queue.pending.len(), 5);
+        assert_eq!(queue.take(5), Ok(Some(4)));
+        assert_eq!(queue.take(3), Ok(Some(6)));
+        assert_eq!(queue.take(3), Ok(Some(7)));
+        assert_eq!(queue.take(0), Ok(None));
+        assert_eq!(queue.take(3), Ok(None));
+        queue.push(Err("capture failed".into()), 5);
+        assert_eq!(queue.take(0), Err("capture failed".into()));
+    }
+
+    #[test]
+    fn desktop_repaints_respect_real_presents_and_idle_updates() {
+        let first = Some((100_000, 3_000_000));
+        assert!(minor_update(first, Some((100_000, 400)), 120));
+        assert!(minor_update(first, Some((183_334, 400)), 120));
+        assert!(!minor_update(first, Some((100_000, 2_800_000)), 120));
+        assert!(!minor_update(first, Some((200_000, 400)), 120));
+        assert!(!minor_update(None, first, 60));
+        assert!(!minor_update(first, None, 60));
+    }
+
+    #[test]
+    fn coalesced_timestamps_never_displace_queued_pictures() {
+        // Twelve distinct frames after a 100 ms scheduling stall. A pair
+        // shares each timestamp. Even the first jump must not insert a hold.
+        let mut q = Inbox { pending: VecDeque::new(), error: None };
+        for i in 1u64..=12 { q.push(Ok((i, frame_ticks(i.next_multiple_of(2), 120))), 16); }
+        let mut last = 0;
+        for i in 1..=12 {
+            let ((id, time), vacant) = q.take_due(12 - i).unwrap().unwrap();
+            assert_eq!(id, i);
+            assert_eq!(vacant_slots(Some(last), Some(time), 1, 120, vacant), 0);
+            last = time;
+        }
+        // Two delivered updates at 30 fps still leave six holds at 120 fps.
+        q.push(Ok((13, frame_ticks(16, 120))), 16);
+        q.push(Ok((14, frame_ticks(20, 120))), 16);
+        for overdue in [7, 3] {
+            let ((_, time), vacant) = q.take_due(overdue).unwrap().unwrap();
+            assert_eq!(vacant_slots(Some(last), Some(time), 1, 120, vacant), 3);
+            last = time;
+        }
+        assert_eq!(q.take_due(0), Ok(None));
+    }
+
+    #[test]
+    fn distinguish_late_delivery_from_stills_and_lower_source_rates() {
+        let slots = |t, distance, overdue| vacant_slots(Some(0), Some(t), distance, 120, overdue);
+        assert_eq!(slots(83_300, 1, 15), 0);
+        assert_eq!(slots(166_666, 1, 2), 1);
+        assert_eq!(slots(333_333, 1, 3), 3);
+        assert_eq!(slots(333_333, 4, 3), 0);
+        assert_eq!(slots(20_000_000, 1, 16), 16);
+        assert_eq!(slots(-1, 1, 15), 0);
+        assert_eq!(vacant_slots(None, Some(360_000), 1, 120, 5), 0);
+        for fps in [30, 60, 120] {
+            assert_eq!(held_slots(Duration::from_millis(1007), fps, fps as u64), 0);
+            assert_eq!(held_slots(Duration::from_secs(1), fps, fps as u64 - 2), 2);
+            assert_eq!(held_slots(Duration::from_secs(2), fps, 0), capture_backlog(fps));
+        }
+    }
+
+    #[test]
+    fn capture_grace_never_pushes_back_the_next_slot() {
+        for fps in [24, 30, 59, 60, 75, 90, 119, 120] {
+            let slot = Duration::from_nanos(1_000_000_000 / fps as u64);
+            assert_eq!(frame_grace(fps, Duration::ZERO), slot / 2);
+            assert_eq!(frame_grace(fps, slot / 4), slot / 2 - slot / 4);
+            assert_eq!(frame_grace(fps, slot), Duration::ZERO);
+            assert_eq!(frame_ticks(fps as u64, fps), 10_000_000);
+            let resume = frame_due(fps as u64 + 1, fps);
+            assert_eq!(resume - Duration::from_secs(1), frame_due(1, fps));
+        }
+    }
+
+    #[test]
+    fn blocked_writer_keeps_distinct_frames_in_order_and_limits_backlog() {
+        let (full, resume) = mpsc::channel();
+        let (_, received) = frame_pipe(120, |tx| {
+            for id in 0..31 {
+                tx.try_send(id).unwrap();
+            }
+            assert!(matches!(tx.try_send(31), Err(mpsc::TrySendError::Full(31))));
+            full.send(()).unwrap();
+            tx.send(31).unwrap();
+            Ok(())
+        }, move |rx, ready| {
+            ready.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(rx.into_iter().collect::<Vec<_>>())
+        }).unwrap();
+        assert_eq!(received, (0..32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn surfaces_stay_reserved_until_both_owners_release_them() {
+        let mut slots = (0..RING + 3).map(|n| (Arc::new(n), ())).collect::<Vec<_>>();
+        let mut pending: Vec<_> = slots.iter().map(|(t, _)| t.clone()).collect();
+        let held_by_encoder = pending[0].clone();
+        pending.remove(0);
+        assert_eq!(reusable_slot(&mut slots, true), None);
+        drop(held_by_encoder);
+        assert_eq!(reusable_slot(&mut slots, true), Some(0));
+        assert_eq!(slots.len(), RING + 3);
+        drop(pending);
+        assert_eq!(reusable_slot(&mut slots, false), Some(0));
+        assert_eq!(slots.len(), RING + 3);
+        for count in [RING + 2, RING + 1, RING, RING] {
+            assert_eq!(reusable_slot(&mut slots, true), Some(0));
+            assert_eq!(slots.len(), count);
+        }
+    }
+
+    #[test]
+    fn recording_errors_stop_both_threads_and_keep_the_cause() {
+        let failed = frame_pipe(30, |tx| {
+            while tx.send(1).is_ok() {}
+            Ok(())
+        }, |rx, ready| {
+            ready.send(()).unwrap();
+            rx.recv().unwrap();
+            Err::<(), _>("write failed".into())
+        });
+        assert_eq!(failed, Err("write failed".into()));
+        let failed = frame_pipe::<(), (), ()>(60, |_| Err("capture failed".into()), |rx, ready| {
+            ready.send(()).unwrap();
+            assert!(rx.recv().is_err());
+            Ok::<(), String>(())
+        });
+        assert_eq!(failed, Err("capture failed".into()));
+        let failed = frame_pipe::<(), (), ()>(120, |_| panic!("not ready"), |_, _| Err("open failed".into()));
+        assert_eq!(failed, Err("open failed".into()));
+    }
+
+    #[test]
     fn same_second_recordings_do_not_replace_earlier_files() {
         let dir = std::env::temp_dir().join(format!("cathide-reserve-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -1524,6 +2215,30 @@ mod tests {
             }
         }
         assert_eq!(quality_index(255), 1);
+    }
+
+    #[test]
+    fn resize_retains_capacity_until_the_frame_would_be_clipped() {
+        let size = |w, h| SizeInt32 { Width: w, Height: h };
+        let old = size(2560, 1440);
+        assert!(grow_pool(old, size(1536, 1440)).is_none());
+        assert!(grow_pool(old, old).is_none());
+        let bigger = grow_pool(old, size(2561, 1439)).unwrap();
+        assert!(grow_pool(bigger, size(2700, 1440)).is_none());
+        assert_eq!(grow_pool(size(7680, 4320), size(4320, 7680)), Some(size(4320, 7680)));
+        assert_eq!(grow_pool(size(16000, 1200), size(16380, 1200)).unwrap().Width, 16384);
+    }
+
+    #[test]
+    fn resized_nv12_viewports_have_even_edges_and_stay_in_bounds() {
+        for (ow, oh) in [(2560, 1440), (854, 480), (16, 1024)] {
+            for (w, h) in [(1535, 1437), (345, 1800), (5100, 16), (16, 8000), (1983, 870)] {
+                let r = letterbox(w, h, ow, oh);
+                assert_eq!((r.left | r.right | r.top | r.bottom) & 1, 0);
+                assert!(0 <= r.left && r.left < r.right && r.right <= ow as i32);
+                assert!(0 <= r.top && r.top < r.bottom && r.bottom <= oh as i32);
+            }
+        }
     }
 
     #[test]

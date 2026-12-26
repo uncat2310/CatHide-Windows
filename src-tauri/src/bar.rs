@@ -32,17 +32,33 @@ pub(crate) unsafe fn default_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// Save pixels only on explicit test requests. Normal paints go straight to the DIB.
-pub(crate) unsafe fn paint(hwnd: HWND, w: i32, h: i32, pad: i32, scale: f32, dump: Option<&str>, draw: impl FnOnce(*mut gp::GpGraphics, RECT, bool)) {
+/// Only the blurred glass, never the unfiltered pixels from behind the bar.
+pub(crate) struct Backdrop {
+    rect: RECT,
+    pad: i32,
+    scale: f32,
+    dark: bool,
+    pixels: Vec<u8>,
+}
+
+/// Repainting a counter must not synchronously read the desktop on every tick.
+/// A caller that needs a live backdrop (scroll capture) passes an empty cache.
+pub(crate) unsafe fn paint(hwnd: HWND, w: i32, h: i32, pad: i32, scale: f32, cache: &mut Option<Backdrop>, dump: Option<&str>, draw: impl FnOnce(*mut gp::GpGraphics, RECT, bool)) {
     let mut wr = RECT::default();
     if GetWindowRect(hwnd, &mut wr).is_err() { return; }
     let (left, top) = (wr.left + pad, wr.top + pad);
     let rect = RECT { left, top, right: left + w, bottom: top + h };
     let dark = crate::glass::dark();
-    let Some(base) = crate::glass::panel(rect, pad, h as f32 / 2.0, scale, dark) else { return };
+    let base = match cache {
+        Some(bg) if bg.rect == rect && bg.pad == pad && bg.scale == scale && bg.dark == dark => bg,
+        _ => {
+            let Some(pixels) = crate::glass::panel(rect, pad, h as f32 / 2.0, scale, dark) else { return };
+            cache.insert(Backdrop { rect, pad, scale, dark, pixels })
+        }
+    };
     let (ww, wh) = (w + 2 * pad, h + 2 * pad);
     let Some(mut surface) = crate::snip::Surface::new(ww, wh) else { return };
-    surface.pixels_mut().copy_from_slice(&base);
+    surface.pixels_mut().copy_from_slice(&base.pixels);
     surface.draw(|g| draw(g, RECT { left: pad, top: pad, right: pad + w, bottom: pad + h }, dark));
     surface.present(hwnd, POINT { x: wr.left, y: wr.top }, 255);
     if let Some(path) = dump {
