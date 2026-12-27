@@ -3,7 +3,7 @@
 //! - Windows.Graphics.Capture hands over the screen as GPU textures (our own bar and frame are
 //!   left out with WDA_EXCLUDEFROMCAPTURE);
 //! - D3D11 normally crops, scales and converts to NV12. On affected adapters, window
-//!   recording uses a CPU path without a video processor or hardware encoder;
+//!   recording uses two shader passes, with a software fallback before capture;
 //! - Media Foundation's sink writer encodes H.264 or hardware HEVC
 //!   and AAC into the MP4;
 //! - WASAPI records what the speakers play (loopback) and / or the microphone; both are mixed.
@@ -12,6 +12,7 @@
 //! for the encoder), so every player handles the file; a still screen costs next to nothing.
 
 mod compat;
+mod window;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,7 @@ pub struct Options {
     pub cursor: bool,
 }
 
+#[derive(Clone, Copy)]
 pub enum Source {
     /// Virtual-screen pixels; recorded on the monitor holding most of it.
     Area(RECT),
@@ -332,7 +334,7 @@ unsafe fn device_for(monitor: Option<HMONITOR>, window: bool) -> Option<(ID3D11D
     adapters.sort_by_key(|a| !shows(a));
     for a in adapters {
         let (mut device, mut context) = (None, None);
-        let compat = a.GetDesc1().is_ok_and(|d| compat::required(window, d.VendorId, d.DeviceId));
+        let compat = a.GetDesc1().is_ok_and(|d| compat::avoid_video_processor(window, d.VendorId, d.DeviceId));
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         if !compat { flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT; }
         if D3D11CreateDevice(&a, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).is_ok() {
@@ -423,6 +425,17 @@ fn minor_update(previous: Option<(i64, u64)>, next: Option<(i64, u64)>, fps: u32
 }
 
 unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished, String> {
+    // A failed shader or encoder setup can fall back before the first frame.
+    // Drop all resources before retrying. Never restart a recording in progress.
+    let mut retry = false;
+    let result = capture_once(source, path, opts, false, &mut retry);
+    if retry && result.is_err() && !STOP.load(Ordering::Relaxed) {
+        return capture_once(source, path, opts, true, &mut retry);
+    }
+    result
+}
+
+unsafe fn capture_once(source: Source, path: &Path, opts: Options, cpu_retry: bool, retry: &mut bool) -> Result<Finished, String> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|_| "这个版本的 Windows 不支持录屏（需要 Windows 10 1903 或更新）。".to_string())?;
     // What to record and which part of it.
     let window = match source {
@@ -446,7 +459,9 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     let Some((device, context, compat)) = device_for(monitor, window.is_some()) else {
         return Err("录屏失败：没有找到能用的显卡。".into());
     };
-    let soft = compat || software_only();
+    let soft = cpu_retry || software_only();
+    let cpu = cpu_retry || (compat && soft);
+    let shader = compat && !cpu;
     let quality = effective_quality(opts.quality, soft);
     let lowered = quality != quality_index(opts.quality);
     let preset = &PRESETS[quality as usize];
@@ -460,8 +475,10 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     // Fewer frames than the preset (a slower screen): fewer bits, though not in proportion.
     let bps = (bitrate(ow, oh, preset) as f64 * (fps as f64 / preset.fps as f64).sqrt()) as u32;
 
-    if let Ok(mt) = context.cast::<ID3D11Multithread>().or_else(|_| device.cast()) {
-        let _ = mt.SetMultithreadProtected(true);
+    if !shader {
+        if let Ok(mt) = context.cast::<ID3D11Multithread>().or_else(|_| device.cast()) {
+            let _ = mt.SetMultithreadProtected(true);
+        }
     }
 
     let wrap = |dev: &ID3D11Device| -> windows::core::Result<IDirect3DDevice> {
@@ -487,8 +504,13 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
     // window on a 120 Hz display. Sample at the requested rate in one place.
     let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
-    let encoding_device = (!compat).then(|| device.clone());
-    let mut pipeline = if compat {
+    let encoding_device = (!cpu).then(|| device.clone());
+    let mut pipeline = if shader {
+        *retry = true;
+        let renderer = window::Renderer::new(&device, &context, pool_size, (ow, oh), fps)?;
+        *retry = false;
+        Pipeline::Shader(renderer)
+    } else if cpu {
         Pipeline::Cpu(compat::Readback::new(&device, pool_size)?)
     } else {
         let vdev = device.cast().map_err(fail("显卡"))?;
@@ -539,6 +561,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
             context.Flush();
             pool.Recreate(&rt, format, buffers, cap).map_err(fail("调整录屏尺寸"))?;
             match &mut pipeline {
+                Pipeline::Shader(renderer) => renderer.grow(&device, cap)?,
                 Pipeline::Cpu(reader) => *reader = compat::Readback::new(&device, cap)?,
                 Pipeline::Gpu { vdev, vctx, stage } => {
                     if larger.right > stage.capacity.right || larger.bottom > stage.capacity.bottom {
@@ -554,7 +577,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         if crop != previous_crop {
             previous_crop = crop;
             // A live drag can change the crop on every 120 Hz refresh.
-            // Keep the software sampler at the selected output rate.
+            // Keep sampling at the selected output rate during a resize.
             if !compat { next = None; }
             last_change = None;
         }
@@ -576,13 +599,20 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         }
         let (vdev, vctx, st) = match &mut pipeline {
             Pipeline::Gpu { vdev, vctx, stage } => (vdev, vctx, stage),
+            Pipeline::Shader(renderer) => {
+                let region = D3D11_BOX { left: 0, top: 0, front: 0, right, bottom, back: 1 };
+                context.CopySubresourceRegion(&renderer.input, 0, 0, 0, 0, &tex, 0, Some(&region));
+                let _ = frame.Close();
+                drop(tex);
+                return renderer.capture(&device, &context, crop, fps, time);
+            }
             Pipeline::Cpu(reader) => {
                 // Map only our private staging texture, after returning the WGC frame.
                 reader.copy(&context, &tex, crop);
                 let _ = frame.Close();
                 drop(tex);
                 let picture = reader.read(&context, crop, (ow, oh))?;
-                return Ok(Some(Captured { picture: Picture::Cpu(picture), time, revision: false }));
+                return Ok(Some(Captured { picture: Picture::Cpu(picture), time, revision: false, idle: None }));
             }
         };
         if crop != st.crop { st.resize(&context, vctx, crop, ow, oh); }
@@ -596,12 +626,14 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
         std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
         result.map_err(fail("转换录屏画面"))?;
         if !revision { last_change = change; }
-        Ok(Some(Captured { picture: Picture::Gpu(picture), time, revision }))
+        Ok(Some(Captured { picture: Picture::Gpu(picture), time, revision, idle: None }))
     };
     let mut frames = subscribe(pool, session, fps, convert)?;
     let with_audio = !sound.is_empty();
     let prefer_hevc = opts.hevc && !soft && hardware_encoder(MFVideoFormat_HEVC);
+    *retry = shader;
     let result = frame_pipe(fps, move |tx| {
+        *retry = false;
         frames.session.StartCapture().map_err(fail("屏幕"))?;
         // Give a desktop surface up to one refresh to collect cursor and
         // compositor updates. Start both media clocks after this short preroll.
@@ -653,6 +685,7 @@ unsafe fn capture(source: Source, path: &Path, opts: Options) -> Result<Finished
 type Surface = Arc<ID3D11Texture2D>;
 
 enum Pipeline {
+    Shader(window::Renderer),
     Gpu { vdev: ID3D11VideoDevice, vctx: ID3D11VideoContext, stage: Stage },
     Cpu(compat::Readback),
 }
@@ -667,6 +700,7 @@ struct Captured {
     picture: Picture,
     time: Option<i64>,
     revision: bool,
+    idle: Option<Surface>,
 }
 
 /// Additional pictures WGC can deliver together, without building up drift.
@@ -968,6 +1002,7 @@ unsafe fn capture_clock(
     let mut last_time = first.time;
     let mut last_index = 0;
     let mut current = first.picture;
+    let mut idle = first.idle;
     let limit = capture_backlog(fps);
     let mut moving = false;
     let fill = |index: &mut u64, picture: &Picture, count: u64| -> Result<(), String> {
@@ -1014,6 +1049,7 @@ unsafe fn capture_clock(
         if stopping { return Ok((index, dropped)); }
         if pausing {
             paused = true;
+            idle = None;
             // Discard paused frames. Never use a private, paused picture on resume.
             frames.take(0)?;
             for s in &mut *sound { s.pump(false); }
@@ -1081,6 +1117,11 @@ unsafe fn capture_clock(
             last_time = sample.time;
             last_index = index;
             current = sample.picture;
+            idle = sample.idle;
+        } else if !moving {
+            // No redraw arrived during the bounded wait. A still window
+            // must not stay cropped until the next mouse movement.
+            if let Some(full) = idle.take() { current = Picture::Gpu(full); }
         }
         let target = ((now.as_secs_f64() - LAG).max(0.0) * RATE as f64) as u64;
         let audio = mix_sound(sound, &mut written, target, false);
@@ -1183,7 +1224,12 @@ struct Stage {
     input: ID3D11VideoProcessorInputView,
     vp: ID3D11VideoProcessor,
     venum: ID3D11VideoProcessorEnumerator,
-    outs: Vec<(Surface, ID3D11VideoProcessorOutputView)>,
+    output: SurfacePool<ID3D11VideoProcessorOutputView>,
+}
+
+// Both hardware paths obey the same encoder leases and memory bounds.
+struct SurfacePool<V> {
+    outs: Vec<(Surface, V)>,
     trim_wait: u32,
 }
 
@@ -1234,7 +1280,7 @@ impl Stage {
         let clear = clear.ok_or("录屏失败：显卡视频处理")?;
         let target = RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
         vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&target));
-        let stage = Stage { crop, capacity: crop, clear, tex, input, vp, venum, outs: Vec::with_capacity(RING), trim_wait: 0 };
+        let stage = Stage { crop, capacity: crop, clear, tex, input, vp, venum, output: SurfacePool::new() };
         stage.viewport(vctx, ow, oh);
         Ok(stage)
     }
@@ -1261,6 +1307,26 @@ impl Stage {
     unsafe fn output(&mut self, device: &ID3D11Device, vdev: &ID3D11VideoDevice, ow: u32, oh: u32, fps: u32)
         -> Result<Option<(Surface, ID3D11VideoProcessorOutputView)>, String>
     {
+        self.output.acquire(device, (ow, oh), fps, |picture| {
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+            };
+            let mut view = None;
+            vdev.CreateVideoProcessorOutputView(picture, &self.venum, &out_desc, Some(&mut view)).map_err(fail("显卡视频处理"))?;
+            view.ok_or_else(|| "录屏失败：显卡视频处理".to_string())
+        })
+    }
+}
+
+impl<V: Clone> SurfacePool<V> {
+    fn new() -> Self {
+        Self { outs: Vec::with_capacity(RING), trim_wait: 0 }
+    }
+
+    unsafe fn acquire(&mut self, device: &ID3D11Device, (ow, oh): (u32, u32), fps: u32,
+        views: impl FnOnce(&ID3D11Texture2D) -> Result<V, String>) -> Result<Option<(Surface, V)>, String>
+    {
         if let Some(slot) = reusable_slot(&mut self.outs, self.trim_wait == 0) {
             self.trim_wait = self.trim_wait.saturating_sub(1);
             return Ok(Some(self.outs[slot].clone()));
@@ -1276,13 +1342,8 @@ impl Stage {
             Err(_) if self.outs.len() >= RING => return Ok(None),
             Err(e) => return Err(e),
         };
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-        };
-        let mut view = None;
-        vdev.CreateVideoProcessorOutputView(&*picture, &self.venum, &out_desc, Some(&mut view)).map_err(fail("显卡视频处理"))?;
-        let pair = (picture, view.ok_or("录屏失败：显卡视频处理")?);
+        let view = views(&picture)?;
+        let pair = (picture, view);
         self.outs.push(pair.clone());
         Ok(Some(pair))
     }
@@ -1919,7 +1980,7 @@ unsafe fn render(hwnd: HWND) {
         st.borrow_mut().as_mut().map(|b| (b.w, b.h, b.pad, b.scale, b.done.clone(), b.backdrop.take()))
     }) else { return };
     let dump = TEST_DUMP.lock().unwrap().take().map(|name| format!("{TEST_OUT}-{name}.png"));
-    crate::bar::paint(hwnd, bw, bh, pad, s, &mut backdrop, dump.as_deref(), |g, r, dark| {
+    crate::bar::paint(hwnd, (bw, bh), pad, s, &mut backdrop, dump.as_deref(), |g, r, dark| {
         let ink = if dark { 0xF5FF_FFFF } else { 0xF01C_1C1E };
         let w = (r.right - r.left) as f32;
         let h = (r.bottom - r.top) as f32;
@@ -1982,7 +2043,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
             }
-            return LRESULT(0);
+            LRESULT(0)
         }
         WM_APP_DONE => {
             let outcome = OUTCOME.lock().unwrap().take();
@@ -2005,7 +2066,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = KillTimer(Some(hwnd), 3);
             render(hwnd);
             SetTimer(Some(hwnd), 2, 4000, None);
-            return LRESULT(0);
+            LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
@@ -2030,7 +2091,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             } else if inside(&finish) {
                 stop();
             }
-            return LRESULT(0);
+            LRESULT(0)
         }
         _ => crate::bar::default_proc(hwnd, msg, wp, lp),
     }

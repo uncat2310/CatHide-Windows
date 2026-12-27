@@ -242,7 +242,7 @@ pub fn test_bar(area: RECT) {
 unsafe fn render_bar(hwnd: HWND) {
     let Some((bw, bh, pad, s)) = BAR.with(|b| b.borrow().as_ref().map(|b| (b.w, b.h, b.pad, b.scale))) else { return };
     let dump = TEST_DUMP.swap(false, Ordering::Relaxed);
-    crate::bar::paint(hwnd, bw, bh, pad, s, &mut None, dump.then_some(TEST_OUT), |g, r, dark| {
+    crate::bar::paint(hwnd, (bw, bh), pad, s, &mut None, dump.then_some(TEST_OUT), |g, r, dark| {
         let n = TAKEN.load(Ordering::Relaxed);
         let layout = gp::RectF { X: r.left as f32, Y: r.top as f32, Width: (r.right - r.left) as f32, Height: (r.bottom - r.top) as f32 };
         crate::bar::bar_text(g, &format!("长截图 · 已截 {n} 屏　点这里或按 Esc 结束"), layout, layout.Height * 0.36, if dark { 0xF5FFFFFF } else { 0xF01C1C1E }, true);
@@ -258,11 +258,11 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             } else {
                 render_bar(hwnd);
             }
-            return LRESULT(0);
+            LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             STOP.store(true, Ordering::Relaxed);
-            return LRESULT(0);
+            LRESULT(0)
         }
         _ => crate::bar::default_proc(hwnd, msg, wp, lp),
     }

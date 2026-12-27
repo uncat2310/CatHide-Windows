@@ -43,7 +43,7 @@ pub(crate) struct Backdrop {
 
 /// Repainting a counter must not synchronously read the desktop on every tick.
 /// A caller that needs a live backdrop (scroll capture) passes an empty cache.
-pub(crate) unsafe fn paint(hwnd: HWND, w: i32, h: i32, pad: i32, scale: f32, cache: &mut Option<Backdrop>, dump: Option<&str>, draw: impl FnOnce(*mut gp::GpGraphics, RECT, bool)) {
+pub(crate) unsafe fn paint(hwnd: HWND, (w, h): (i32, i32), pad: i32, scale: f32, cache: &mut Option<Backdrop>, dump: Option<&str>, draw: impl FnOnce(*mut gp::GpGraphics, RECT, bool)) {
     let mut wr = RECT::default();
     if GetWindowRect(hwnd, &mut wr).is_err() { return; }
     let (left, top) = (wr.left + pad, wr.top + pad);

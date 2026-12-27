@@ -1,9 +1,8 @@
-//! Window capture on Intel Arc B370. Keep Windows Graphics Capture for occluded
-//! windows, but never pass changing window geometry through the driver's video
-//! processor or hardware encoder. The system-memory output is always the same size.
+//! Window capture on Intel Arc B370 must avoid the video processor. Keep a
+//! software fallback if the shader or encoder cannot be opened before capture.
 use super::*;
 
-pub(super) fn required(window: bool, vendor: u32, device: u32) -> bool {
+pub(super) fn avoid_video_processor(window: bool, vendor: u32, device: u32) -> bool {
     window && (vendor, device) == (0x8086, 0xb081)
 }
 
@@ -137,15 +136,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limits_apply_only_to_window_capture_on_the_affected_adapter() {
-        assert!(required(true, 0x8086, 0xb081));
-        assert!(!required(false, 0x8086, 0xb081));
-        assert!(!required(true, 0x10de, 0xb081));
-        assert!(!required(true, 0x8086, 0x1234));
-        for p in 0..PRESETS.len() {
-            let q = &PRESETS[effective_quality(p as u8, true) as usize];
-            assert_eq!((q.short, q.fps), (PRESETS[p].short.min(1080), 30));
+    fn bypass_only_for_window_capture_on_the_affected_adapter() {
+        assert!(avoid_video_processor(true, 0x8086, 0xb081));
+        assert!(!avoid_video_processor(false, 0x8086, 0xb081));
+        assert!(!avoid_video_processor(true, 0x10de, 0xb081));
+        assert!(!avoid_video_processor(true, 0x8086, 0x1234));
+    }
+
+    // No screen, window or display swap chain. WARP runs the shipping shaders
+    // against the software reference, including padding beyond a shrunken source.
+    #[test]
+    fn window_shader_matches_cpu_across_resizes() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        unsafe {
+            let (mut device, mut ctx) = (None, None);
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)).unwrap();
+            compare_planes(&device.unwrap(), &ctx.unwrap());
         }
+    }
+
+    unsafe fn compare_planes(device: &ID3D11Device, ctx: &ID3D11DeviceContext) {
+        const W: usize = 128;
+        const H: usize = 72;
+        let cap = SizeInt32 { Width: 160, Height: 128 };
+        let mut renderer = window::Renderer::new(device, ctx, cap, (W as u32, H as u32), 120).unwrap();
+        let mut staging = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: W as u32, Height: H as u32, Format: DXGI_FORMAT_NV12, MipLevels: 1, ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default()
+        };
+        device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+        let staging = staging.unwrap();
+        let mut expected = vec![0; W * H * 3 / 2];
+        let mut actual = expected.clone();
+        let mut retained = None;
+        for (n, (w, h)) in [(160, 128), (128, 72), (49, 95), (153, 27), (17, 17), (211, 99), (128, 72)].into_iter().enumerate() {
+            if w > cap.Width as usize {
+                renderer.grow(device, SizeInt32 { Width: w as i32, Height: cap.Height }).unwrap();
+            }
+            let image: Vec<u8> = (0..w*h).flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x + n) as u8, (y + n * 12) as u8, (223 - x / 2 - y / 2) as u8, 255]
+            }).collect();
+            let area = D3D11_BOX { right: w as u32, bottom: h as u32, back: 1, ..Default::default() };
+            ctx.UpdateSubresource(&renderer.input, 0, Some(&area), image.as_ptr().cast(), 4 * w as u32, 0);
+            let rect = RECT { right: w as i32, bottom: h as i32, ..Default::default() };
+            let frame = renderer.draw(device, ctx, rect, 120).unwrap().unwrap();
+            if let Some(last) = &retained { assert!(!Arc::ptr_eq(last, &frame)); }
+            ctx.CopyResource(&staging, frame.as_ref());
+            retained = Some(frame);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            for (y, row) in actual.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+                let src = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                row.copy_from_slice(std::slice::from_raw_parts(src, W));
+            }
+            ctx.Unmap(&staging, 0);
+            convert(w, h, (W as u32, H as u32), &mut expected, |y| &image[y*w*4..(y+1)*w*4]);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert!(a.abs_diff(*b) <= 2, "frame {n}, byte {i}: shader {a}, reference {b}");
+            }
+        }
+
+        // At the first larger presentation the new strip may be incomplete.
+        // The live picture must keep its bars, while a separate full-width
+        // sample must still be available if no subsequent frame arrives.
+        let full = RECT { right: W as i32, bottom: H as i32, ..Default::default() };
+        let narrow = RECT { right: 64, ..full };
+        let first = renderer.capture(device, ctx, narrow, 120, None).unwrap().unwrap();
+        assert!(first.idle.is_none());
+        let transition = renderer.capture(device, ctx, full, 120, None).unwrap().unwrap();
+        let Picture::Gpu(live) = transition.picture else { panic!("missing window surface") };
+        let idle = transition.idle.unwrap();
+        assert!(!Arc::ptr_eq(&live, &idle));
+        let left = |frame: &Surface| {
+            ctx.CopyResource(&staging, frame.as_ref());
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+            let y = *map.pData.cast::<u8>().add((H / 2) * map.RowPitch as usize + 2);
+            ctx.Unmap(&staging, 0);
+            y
+        };
+        assert_eq!(left(&live), 16);
+        assert!(left(&idle).abs_diff(expected[W * (H / 2) + 2]) <= 2);
     }
 
     #[test]
@@ -170,7 +245,7 @@ mod tests {
             let row = [b, g, r, 255].repeat(16);
             convert(16, 16, (16, 16), &mut out, |_| &row);
             assert!(out[..256].iter().all(|&v| v == yuv[0]));
-            assert!(out[256..].chunks_exact(2).all(|v| v == &yuv[1..]));
+            assert!(out[256..].as_chunks::<2>().0.iter().all(|v| v == &yuv[1..]));
         }
     }
 }

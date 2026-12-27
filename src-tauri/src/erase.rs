@@ -471,7 +471,7 @@ mod tests {
             assert_eq!(cell.bg, paper);
             assert_eq!(cell.fg, ink);
             let p = cell.patch.unwrap();
-            for (i, pix) in p.rgba.chunks_exact(4).enumerate() {
+            for (i, pix) in p.rgba.as_chunks::<4>().0.iter().enumerate() {
                 let x = (p.x + i as i32 % p.w) as u32;
                 let y = (p.y + i as i32 / p.w) as u32;
                 if border(x, y) {
