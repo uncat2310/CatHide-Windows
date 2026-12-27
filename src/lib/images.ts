@@ -1,4 +1,5 @@
 import { imageBlob } from "./imageEncoder";
+import { acquireBitmap } from "./bitmap";
 import { invoke } from "@tauri-apps/api/core";
 import type { GlassRenderer } from "../engine/renderer";
 import { inTauri } from "./platform";
@@ -105,15 +106,34 @@ export async function pageThumb(item: ImageItem): Promise<string> {
 
 /** Decode an image (or render a PDF page) into a new texture; the caller owns it. */
 export async function itemTexture(renderer: GlassRenderer, item: ImageItem, signal?: AbortSignal): Promise<WebGLTexture> {
-  const bmp = item.doc
-    ? await renderPage(item.doc.pdf, item.doc.page, item.texWidth, item.texHeight)
-    : shrinkToFit(await createImageBitmap(item.source!, { imageOrientation: "from-image" }), renderer.maxTextureSize);
+  signal?.throwIfAborted();
+  if (item.doc) {
+    const page = await renderPage(item.doc.pdf, item.doc.page, item.texWidth, item.texHeight);
+    try {
+      signal?.throwIfAborted();
+      return renderer.createImageTexture(page);
+    } finally { page.close(); }
+  }
+  const { bitmap, release } = await acquireBitmap(item.source!);
+  let overview: OffscreenCanvas | undefined;
+  let handoff = false;
   try {
     signal?.throwIfAborted();
-    return renderer.createImageTexture(bmp);
+    if (item.texWidth !== bitmap.width || item.texHeight !== bitmap.height) {
+      overview = new OffscreenCanvas(item.texWidth, item.texHeight);
+      overview.getContext("2d")!.drawImage(bitmap, 0, 0, item.texWidth, item.texHeight);
+    }
+    const texture = renderer.createImageTexture(overview ?? bitmap);
+    handoff = !!signal && hasLongDetail(item, renderer.maxTextureSize);
+    return texture;
   } finally {
-    if ("close" in bmp) bmp.close();
+    if (overview) overview.width = 0;
+    release(handoff);
   }
+}
+
+export function hasLongDetail(item: ImageItem, max: number) {
+  return item.height > item.width * 2.5 && item.height !== item.texHeight && item.width <= max;
 }
 
 let seq = 0;
@@ -124,15 +144,15 @@ function splitName(file: string) {
 }
 
 /** Decoded once for its size and thumbnail; the pixels go to the GPU only when shown. */
-async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, path?: string): Promise<ImageItem> {
-  const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
+async function toItem(renderer: GlassRenderer, blob: Blob, fileName: string, path?: string, single = true): Promise<ImageItem> {
+  const { bitmap: bmp, release } = await acquireBitmap(blob);
   const { width, height } = bmp;
   const s = fitScale(width, height, renderer.maxTextureSize);
-  let thumb: string;
+  let thumb = "";
   try {
     thumb = await thumbnail(bmp);
   } finally {
-    bmp.close();
+    release(single && !!thumb);
   }
   return {
     id: `img-${++seq}`,
@@ -167,7 +187,7 @@ export async function loadPaths(renderer: GlassRenderer, paths: string[]): Promi
         if (isPdf(files[i])) results[i] = await loadPdf(renderer, files[i]);
         else {
           const bytes = await invoke<ArrayBuffer>("read_image", { path: files[i] });
-          results[i] = [await toItem(renderer, new Blob([bytes]), baseName(files[i]), files[i])];
+          results[i] = [await toItem(renderer, new Blob([bytes]), baseName(files[i]), files[i], files.length === 1)];
         }
       } catch (err) {
         results[i] = err instanceof PdfPasswordError ? "locked" : null;
@@ -198,7 +218,8 @@ export async function loadFiles(renderer: GlassRenderer, files: File[]): Promise
       continue;
     }
     try {
-      items.push(await toItem(renderer, f, f.name && f.name !== "image.png" ? f.name : stampedName("粘贴的图片")));
+      const name = f.name && f.name !== "image.png" ? f.name : stampedName("粘贴的图片");
+      items.push(await toItem(renderer, f, name, undefined, files.length === 1));
     } catch {
       failed.push(f.name);
     }
@@ -248,15 +269,6 @@ export function stampedName(prefix: string) {
 const MAX_PIXELS = 8192 * 8192;
 export function fitScale(width: number, height: number, max: number) {
   return Math.min(1, max / Math.max(width, height), Math.sqrt(MAX_PIXELS / Math.max(1, width * height)));
-}
-
-function shrinkToFit(bmp: ImageBitmap, max: number): ImageBitmap | OffscreenCanvas {
-  const s = fitScale(bmp.width, bmp.height, max);
-  if (s === 1) return bmp;
-  const c = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * s)), Math.max(1, Math.round(bmp.height * s)));
-  c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
-  bmp.close();
-  return c;
 }
 
 /** Square thumbnail at 2× the 54pt tile, centre-cropped (pages: their top, where the heading is). */

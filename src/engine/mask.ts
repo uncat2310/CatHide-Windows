@@ -20,13 +20,23 @@ vec2 UV(){ return gl_FragCoord.xy / uOut; }
 
 const FS_COPY = FS_HEAD + `uniform sampler2D uSrc; void main(){ o = texture(uSrc, UV()); }`;
 
-// CIPixellate: every block takes the colour at its centre.
+// Cache just one RGBA8 texel per block. Keep the grid aligned to the full
+// image even when the first block in a strip is only partially visible.
 const FS_PIXELATE = FS_HEAD + `
 uniform sampler2D uSrc; uniform float uBlock, uTop;
 void main(){
   vec2 origin = vec2(0.0, uTop);
-  vec2 c = (floor((gl_FragCoord.xy + origin) / uBlock) + 0.5) * uBlock - origin;
+  vec2 c = (gl_FragCoord.xy + floor(origin / uBlock)) * uBlock - origin;
   o = textureLod(uSrc, clamp(c, vec2(0.5), uOut - 0.5) / uOut, 0.0);
+}`;
+
+const FS_BLEND_BLOCKS = FS_HEAD + `
+uniform sampler2D uBase, uSrc, uMask; uniform float uBlock, uTop;
+void main(){
+  vec2 uv = UV();
+  vec2 origin = vec2(0.0, uTop);
+  vec2 block = floor((gl_FragCoord.xy + origin) / uBlock) - floor(origin / uBlock);
+  o = mix(texture(uBase, uv), texelFetch(uSrc, ivec2(block), 0), texture(uMask, uv).r);
 }`;
 
 // Separable Gaussian (CIGaussianBlur radius ≈ sigma), edges clamped like clampedToExtent().
@@ -121,7 +131,7 @@ const WORK_PIXELS = 16_000_000;
 const LONG_WORK_PIXELS = 32_000_000;
 
 export class MaskCompositor {
-  private progs: Record<"copy" | "pixelate" | "blur" | "solid" | "blend" | "ink" | "stroke", Program>;
+  private progs: Record<"copy" | "pixelate" | "blocks" | "blur" | "solid" | "blend" | "ink" | "stroke", Program>;
   private vao: WebGLVertexArrayObject;
   private buf: WebGLBuffer;
   private vertices = new StrokeVertices();
@@ -143,6 +153,7 @@ export class MaskCompositor {
   private live: Target | null = null;
   private mask: Target | null = null;
   private effects = new Map<string, Target>();
+  private trimTimer?: ReturnType<typeof setTimeout>;
   private hasLive = false;
   strokes: Stroke[] = [];
   drawing: Stroke | null = null;
@@ -154,6 +165,7 @@ export class MaskCompositor {
     this.progs = {
       copy: linkProgram(gl, vs, FS_COPY),
       pixelate: linkProgram(gl, vs, FS_PIXELATE),
+      blocks: linkProgram(gl, vs, FS_BLEND_BLOCKS),
       blur: linkProgram(gl, vs, FS_BLUR),
       solid: linkProgram(gl, vs, FS_SOLID),
       blend: linkProgram(gl, vs, FS_BLEND),
@@ -178,7 +190,12 @@ export class MaskCompositor {
   setSource(tex: WebGLTexture | null, texW: number, texH: number, origW: number, origH: number, sourceRows = origH, top = 0) {
     this.disposeImage();
     this.src = tex;
-    if (!tex) return;
+    if (!tex) {
+      // A hidden WebView may never draw another frame. Submit deletions after
+      // the source and strip have both been released, without waiting on the GPU.
+      queueMicrotask(() => this.gl.flush());
+      return;
+    }
     this.origW = origW;
     this.origH = origH;
     // A long screenshot gets a pixel budget instead of a long side: 2560 px down a 20 000 px page
@@ -202,41 +219,47 @@ export class MaskCompositor {
   /** Re-render all committed strokes (after undo / redo / clear / switching image). */
   renderAll(strokes: Stroke[], layers = strokeLayers(strokes)) {
     if (!this.src) return;
-    this.dropLive();
-    this.free(this.under);
-    this.under = null;
-    this.strokes = strokes;
     if (!layers.masks.length && !layers.ink.length) {
-      this.free(this.base);
-      this.base = null;
-      this.ink = [];
-      for (const target of this.effects.values()) this.free(target);
-      this.effects.clear();
+      this.disposeImage();
+      this.strokes = strokes;
       return;
     }
-    this.base ??= this.target(this.w, this.h);
+    this.dropLive();
+    this.strokes = strokes;
+    this.trimAfterUndo();
     this.ink = layers.ink;
-    const scratch = this.target(this.w, this.h);
     const mask = this.target(this.w, this.h, true);
-    let out = this.composite(layers.masks, this.w, this.h, this.src, this.origW, this.origH, this.effects, this.base, scratch, mask);
-    this.free(out === this.base ? scratch : this.base);
-    if (this.ink.length) {
-      this.under = out;
-      out = this.applyInk(this.ink, out, this.target(this.w, this.h), mask, this.w / this.origW);
+    let extra = this.under;
+    this.under = null;
+    const spare = () => extra ??= this.target(this.w, this.h);
+    try {
+      const base = this.base ??= this.target(this.w, this.h);
+      this.composite(layers.masks, this.src, this.origW, this.origH, this.effects, base, spare, mask);
+      if (this.ink.length) {
+        this.base = this.applyInk(this.ink, base, spare(), mask, this.w / this.origW);
+        this.under = base;
+      }
+      this.mip(this.base);
+    } finally {
+      if (extra !== this.base) this.free(extra);
+      this.free(mask);
     }
-    this.free(mask);
-    this.base = out;
-    this.mip(this.base);
   }
 
   /** Preview one in-progress stroke on top of the committed result (ink stays above masking). */
   renderLive(stroke: Stroke | null) {
     if (!this.src) return;
     if (!stroke) {
-      this.dropLive();
+      if (!this.strokes.length) this.disposeImage();
+      else {
+        this.dropLive();
+        this.trimAfterUndo();
+      }
       return;
     }
-    if (!this.base) {
+    // At native scale the first stroke can sample the original directly.
+    // Only a scaled preview needs a resampled base before blending.
+    if (!this.base && (this.w !== this.origW || this.scaleY !== 1)) {
       this.base = this.target(this.w, this.h);
       const src = this.src;
       this.pass(this.base, this.progs.copy, (u) => this.bind(0, src, u.uSrc));
@@ -245,22 +268,21 @@ export class MaskCompositor {
     this.mask ??= this.target(this.w, this.h, true);
     this.live ??= this.target(this.w, this.h);
     const scale = this.w / this.origW;
+    const base = this.base ?? { t: this.src };
     if (isInk(stroke)) {
-      this.applyInk([[stroke]], this.base, this.live, this.mask, scale);
+      this.applyInk([[stroke]], base, this.live, this.mask, scale);
     } else {
       this.strokeRunInto(this.mask, [stroke], scale);
-      const from = this.under ?? this.base;
+      const from = this.under ?? base;
+      const out = this.ink.length ? (this.scratch ??= this.target(this.w, this.h)) : this.live;
+      this.blendMask(from.t, stroke, this.src, this.origW, this.origH, this.effects, this.mask, out);
       if (this.ink.length) {
-        this.scratch ??= this.target(this.w, this.h);
-        this.blend(from.t, this.sourceFor(stroke, this.w, this.h, this.src, this.origW, this.origH, this.effects), this.mask, this.scratch);
         let runs = this.ink;
         if (stroke.tool === "eraser") {
           const last = runs[runs.length - 1];
           runs = last[0].tool === "eraser" ? [...runs.slice(0, -1), [...last, stroke]] : [...runs, [stroke]];
         }
-        this.applyInk(runs, this.scratch, this.live, this.mask, scale);
-      } else {
-        this.blend(from.t, this.sourceFor(stroke, this.w, this.h, this.src, this.origW, this.origH, this.effects), this.mask, this.live);
+        this.applyInk(runs, out, this.live, this.mask, scale);
       }
     }
     this.mip(this.live);
@@ -344,9 +366,10 @@ export class MaskCompositor {
       if (!masks.length && scale === 1 && scaleY === 1) {
         out = this.applyInk(ink, { t: img.tex }, a, m, scale, scaleY, top);
       } else {
-        const b = target();
-        out = this.composite(masks, texW, texH, img.tex, img.width, img.height, effects, a, b, m, scaleY, top);
-        if (ink.length) out = this.applyInk(ink, out, out === a ? b : a, m, scale, scaleY, top);
+        let b: Target | undefined;
+        const spare = () => b ??= target();
+        this.composite(masks, img.tex, img.width, img.height, effects, a, spare, m, scaleY, top);
+        out = ink.length ? this.applyInk(ink, a, spare(), m, scale, scaleY, top) : a;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, out.f);
       return read();
@@ -367,48 +390,55 @@ export class MaskCompositor {
 
   // ---------------------------------------------------------------------------------------------
 
-  private composite(runs: Stroke[][], w: number, h: number, src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>, a: Target, b: Target, m: Target, scaleY = this.scaleY, top = this.sourceTop): Target {
-    const scale = w / origW;
-    let cur = a;
-    let other = b;
-    // A full-resolution first pass can read the original texture directly.
+  // Alternate targets so the last pass always lands in out. One native-scale
+  // mask can blend straight from the source without a second full-size target.
+  private composite(runs: Stroke[][], src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>,
+                    out: Target, spare: () => Target, m: Target, scaleY = this.scaleY, top = this.sourceTop) {
+    const scale = out.w / origW;
     let input = src;
     if (!runs.length || scale !== 1 || scaleY !== 1) {
-      this.pass(a, this.progs.copy, (u) => this.bind(0, src, u.uSrc));
-      input = a.t;
+      const first = runs.length % 2 ? spare() : out;
+      this.pass(first, this.progs.copy, (u) => this.bind(0, src, u.uSrc));
+      input = first.t;
     }
-    for (const run of runs) {
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      const dst = (runs.length - i) % 2 ? out : spare();
       this.strokeRunInto(m, run, scale, scaleY, top);
-      this.blend(input, this.sourceFor(run[0], w, h, src, origW, origH, effects, top), m, other);
-      [cur, other] = [other, cur];
-      input = cur.t;
+      this.blendMask(input, run[0], src, origW, origH, effects, m, dst, top);
+      input = dst.t;
     }
-    return cur;
   }
 
-  private sourceFor(s: Stroke, w: number, h: number, src: WebGLTexture, origW: number, origH: number, effects: Map<string, Target>, top = this.sourceTop): WebGLTexture {
-    if (s.tool === "eraser") return src;
-    const spec: EffectSpec = { effect: s.effect, granularity: s.granularity };
-    const key = specKey(spec);
+  private blendMask(base: WebGLTexture, s: Stroke, src: WebGLTexture, origW: number, origH: number,
+                    effects: Map<string, Target>, mask: Target, out: Target, top = this.sourceTop) {
+    if (s.tool === "eraser") return this.blend(base, src, mask, out);
+    const scale = out.w / origW;
+    const block = s.effect === "mosaic" ? Math.max(2, blockSize(s.granularity, origW, origH) * scale) : 0;
+    const key = specKey(s);
     let t = effects.get(key);
     if (!t) {
-      t = this.makeEffect(spec, w, h, src, origW, origH, top);
+      if (block) {
+        // A nonzero strip offset can straddle one extra block.
+        t = this.target(Math.ceil(out.w / block), Math.ceil(out.h / block) + (top ? 1 : 0));
+        this.pass(t, this.progs.pixelate, (u) => {
+          this.bind(0, src, u.uSrc);
+          this.gl.uniform2f(u.uOut, out.w, out.h);
+          this.gl.uniform1f(u.uBlock, block);
+          this.gl.uniform1f(u.uTop, top * scale);
+        });
+      } else {
+        t = this.makeEffect(s, out.w, out.h, src, origW, origH);
+      }
       effects.set(key, t);
     }
-    return t.t;
+    this.blend(base, t.t, mask, out, block, top * scale);
   }
 
-  private makeEffect(spec: EffectSpec, w: number, h: number, src: WebGLTexture, origW: number, origH: number, top: number): Target {
+  private makeEffect(spec: EffectSpec, w: number, h: number, src: WebGLTexture, origW: number, origH: number): Target {
     const out = spec.effect === "solid" ? this.target(1, 1) : this.target(w, h);
     const scale = w / origW;
-    if (spec.effect === "mosaic") {
-      const b = Math.max(2, blockSize(spec.granularity, origW, origH) * scale);
-      this.pass(out, this.progs.pixelate, (u) => {
-        this.bind(0, src, u.uSrc);
-        this.gl.uniform1f(u.uBlock, b);
-        this.gl.uniform1f(u.uTop, top * scale);
-      });
-    } else if (spec.effect === "blur") {
+    if (spec.effect === "blur") {
       const sigma = Math.max(1.5, blurRadius(spec.granularity, origW, origH) * scale);
       const tmp = this.target(w, h);
       this.pass(tmp, this.progs.blur, (u) => {
@@ -480,11 +510,15 @@ export class MaskCompositor {
     gl.bindVertexArray(this.empty);
   }
 
-  private blend(base: WebGLTexture, src: WebGLTexture, m: Target, out: Target) {
-    this.pass(out, this.progs.blend, (u) => {
+  private blend(base: WebGLTexture, src: WebGLTexture, m: Target, out: Target, block = 0, top = 0) {
+    this.pass(out, block ? this.progs.blocks : this.progs.blend, (u) => {
       this.bind(0, base, u.uBase);
       this.bind(1, src, u.uSrc);
       this.bind(2, m.t, u.uMask);
+      if (block) {
+        this.gl.uniform1f(u.uBlock, block);
+        this.gl.uniform1f(u.uTop, top);
+      }
     });
   }
 
@@ -511,7 +545,28 @@ export class MaskCompositor {
     freeTarget(this.gl, t);
   }
 
+  // A blur is expensive to regenerate. Let a burst of undo/redo finish before
+  // dropping unused effects. Recheck the current strokes, including a live drag.
+  private trimAfterUndo() {
+    if (!this.effects.size) return;
+    clearTimeout(this.trimTimer);
+    this.trimTimer = setTimeout(() => {
+      const unused = new Set(this.effects.keys());
+      for (const s of this.strokes) {
+        if (!isInk(s) && s.tool !== "eraser") unused.delete(specKey(s));
+        if (!unused.size) return;
+      }
+      if (this.drawing) unused.delete(specKey(this.drawing));
+      for (const key of unused) {
+        this.free(this.effects.get(key)!);
+        this.effects.delete(key);
+      }
+      if (unused.size) this.gl.flush();
+    }, 10_000);
+  }
+
   private disposeImage() {
+    clearTimeout(this.trimTimer);
     [this.base, this.under, this.live, this.mask, this.scratch, ...this.effects.values()].forEach((t) => this.free(t));
     this.effects.clear();
     this.ink = [];

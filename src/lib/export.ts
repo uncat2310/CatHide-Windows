@@ -1,4 +1,5 @@
 import { imageBlob } from "./imageEncoder";
+import { acquireBitmap } from "./bitmap";
 import { renderPage } from "./pdf";
 import { invoke } from "@tauri-apps/api/core";
 import type { MaskCompositor } from "../engine/mask";
@@ -218,7 +219,7 @@ async function withSource<T>(
   renderer: GlassRenderer, compositor: MaskCompositor, item: ImageItem, source: Blob,
   consume: (draw: (white: boolean, tile?: Tile) => Promise<OffscreenCanvas>) => Promise<T>,
 ) {
-  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
+  const { bitmap, release } = await acquireBitmap(source);
   let strips: ReturnType<typeof stripRenderer> | undefined;
   try {
     if (bitmap.width !== item.width || bitmap.height !== item.height) throw new Error("原图尺寸已变更");
@@ -236,7 +237,7 @@ async function withSource<T>(
     });
   } finally {
     strips?.close();
-    bitmap.close();
+    release();
   }
 }
 
