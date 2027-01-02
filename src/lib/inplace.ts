@@ -57,6 +57,8 @@ export interface Block {
   /** The original was bold / centred: the translation is too. */
   bold?: boolean;
   align?: "left" | "center";
+  /** Tight ink bounds on a uniform background, in output pixels. */
+  paper?: { area: Pick<Block, "x" | "y" | "w" | "h">; underline: { y: number; h: number } | null }[];
   /** The picture there with the text taken out (PNG), drawn instead of a card. */
   patch?: { x: number; y: number; w: number; h: number; png: string } | null;
   /** The patch, decoded (for drawing into the exported picture). */
@@ -159,6 +161,52 @@ const fontOf = (b: Block, size: number) => `${b.bold ? "bold " : ""}${size}px ${
 
 /** Where each line goes at `size`: on the original's rows, or evenly in the box; left, or
  * centred as the original was. */
+let wordBreaks: Intl.Segmenter | undefined;
+/** Same row weighting and punctuation preferences as the native F1 renderer. */
+function balanced(b: Block, text: string, size: number, c: OffscreenCanvasRenderingContext2D) {
+  if (!b.lines || b.rows < 2 || b.rows > 8 || text.length > 2048 ||
+      !(b.align === "center" || (b.paper?.length && b.paper.every(r => r.underline)))) return;
+  const words = text.match(TOKENS) ?? [];
+  if (words.length < 2 * b.rows || words.length > 512) return;
+  const starts = new Set<number>();
+  if (/[\u4e00-\u9fff]/u.test(text) && typeof Intl.Segmenter === "function") {
+    wordBreaks ??= new Intl.Segmenter("zh", { granularity: "word" });
+    for (const word of wordBreaks.segment(text)) starts.add(word.index);
+  }
+  let offset = 0;
+  const offsets = words.map(word => offset += word.length);
+  let rest = b.lines.reduce((sum, r) => sum + r[2], 0);
+  const result: string[] = [];
+  let start = 0;
+  for (const [i, row] of b.lines.entries()) {
+    const remaining = words.slice(start).join("").trim();
+    const total = c.measureText(remaining).width;
+    if (total > rest + 1) return;
+    if (i + 1 === b.rows) {
+      if (!remaining || total > row[2] + 0.5) return;
+      return [...result, remaining];
+    }
+    const target = total * row[2] / rest;
+    let prefix = "", best = Infinity, split = -1;
+    for (let j = start; j <= words.length - (b.rows - i); j++) {
+      prefix += words[j];
+      const next = words[j + 1][0], line = prefix.trim();
+      if (!line || !next.trim() || NO_START.includes(next) || /[（“‘《「【(]$/.test(line)) continue;
+      const advance = c.measureText(line).width;
+      if (advance > row[2] + 0.5) break;
+      if (advance < target * 0.55 || total - advance > rest - row[2] + size * 0.4) continue;
+      const bonus = /[，。、！？：；,;:!?]$/.test(line) ? 2.75 : starts.has(offsets[j]) ? 1.25 : 0;
+      const score = Math.abs(advance - target) - size * bonus;
+      if (score < best) { best = score; split = j + 1; }
+      if (advance > target + size * 3) break;
+    }
+    if (split < 0) return;
+    result.push(words.slice(start, split).join("").trim());
+    start = split;
+    rest -= row[2];
+  }
+}
+
 function place(b: Block, f: Omit<Fit, "lineX" | "lineY">): Fit {
   const c = ctx();
   c.font = fontOf(b, f.size);
@@ -169,7 +217,11 @@ function place(b: Block, f: Omit<Fit, "lineX" | "lineY">): Fit {
     return {
       ...f,
       lineX: f.lines.map((_, k) => (centre ? b.x + (b.w - widths[k]) / 2 : rows[k][0])),
-      lineY: f.lines.map((_, k) => rows[k][1] + rows[k][3] / 2),
+      lineY: f.lines.map((_, k) => {
+        const row = b.paper?.[k], u = row?.underline;
+        if (u) return u.y - Math.max(1, u.h * 0.55) - f.size / 2;
+        return row && !(centre && b.rows === 1) ? row.area.y + row.area.h / 2 : rows[k][1] + rows[k][3] / 2;
+      }),
     };
   }
   const pad = Math.max(2, b.rowH * 0.3);
@@ -196,15 +248,24 @@ export function fitBlock(b: Block, raw: string, right = Infinity): Fit {
   const box = { x: b.x - padX, y: b.y - padY, w: b.w + 2 * padX, h: b.h + 2 * padY };
   const room = Math.max(b.w, right - b.x - padX);
   const widest = (lines: string[]) => Math.max(0, ...lines.map((l) => c.measureText(l).width));
-  const max = Math.max(6, Math.min(b.rowH * 0.8, box.h / LINE));
-  const min = Math.max(7, b.rowH * 0.55);
+  let max = Math.max(6, Math.min(b.rowH * 0.8, box.h / LINE));
+  for (const [i, row] of (b.lines ?? []).entries()) {
+    const prior = b.lines![i - 1];
+    if (!prior) continue;
+    const step = row[1] + row[3] / 2 - prior[1] - prior[3] / 2;
+    if (step > 0) max = Math.min(max, Math.max(6, step / LINE));
+  }
+  for (const { area, underline } of b.paper ?? []) {
+    max = Math.min(max, Math.max(6, underline ? (underline.y - area.y) * 0.92 : area.h * 1.1));
+  }
+  const min = Math.max(6, max * 0.68);
   const rows = b.lines && b.lines.length === b.rows ? b.lines : null;
   if (rows) {
     // Left-aligned rows may not run past the paragraph's right edge; centred ones use its width.
     const maxW = b.align === "center" ? b.w : Math.min(...rows.map((r) => b.x + b.w - r[0])) + b.rowH * 0.15;
     for (let size = Math.min(max, b.rowH * 0.8); size >= min; size *= 0.94) {
       c.font = fontOf(b, size);
-      const lines = wrap(c, text, maxW, false);
+      const lines = balanced(b, text, size, c) ?? wrap(c, text, maxW, false);
       if (lines.length <= rows.length && widest(lines) <= maxW + 0.5) return place(b, { ...box, size, lineH: size * LINE, lines, mode: "rows" });
     }
   }
@@ -367,6 +428,7 @@ function evenSizes(blocks: Block[], fits: (Fit | null)[], rights: number[]): (Fi
   return fits.map((f, i) => {
     if (!f) return f;
     const b = blocks[i];
+    if (b.rows > 1 || b.paper?.some(r => r.underline)) return f;
     const median = sizes[i];
     if (median < f.size - 0.25) return place(b, { ...f, size: median, lineH: median * LINE });
     if (median > f.size + 0.25 && f.mode === "rows" && b.lines) {
@@ -407,7 +469,9 @@ export function requireTranslation(id: string, expected: InPlace | undefined) {
 }
 
 export function backgrounds(b: Block, f: Fit): { b: Block; f: Pick<Fit, "x" | "y" | "w" | "h"> }[] {
-  return b.backgrounds?.map(row => ({ b: row, f: row })) ?? [{ b, f }];
+  if (b.backgrounds) return b.backgrounds.flatMap(row => row.paper?.length
+    ? row.paper.map(r => ({ b: row, f: r.area })) : [{ b: row, f: row }]);
+  return b.paper?.length ? b.paper.map(r => ({ b, f: r.area })) : [{ b, f }];
 }
 
 /** Paints the image's translations onto its exported picture (output pixels, no transform). */
@@ -483,6 +547,11 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
       g.drawImage(b.bitmap, b.patch.x, b.patch.y);
       continue;
     }
+    if (b.paper?.length) {
+      g.fillStyle = rgb(b.bg);
+      g.fillRect(f.x, f.y, f.w, f.h);
+      continue;
+    }
     g.save();
     g.beginPath();
     g.roundRect(f.x, f.y, f.w, f.h, b.busy ? Math.min(f.h / 2, b.rowH * 0.18) : 2);
@@ -504,7 +573,11 @@ export function paintInPlace(out: OffscreenCanvas, v: InPlace) {
   for (const { f, b } of items) {
     g.fillStyle = rgb(b.fg);
     g.font = `${b.bold ? "bold " : ""}${f.size}px ${v.font ?? FONT}`;
-    f.lines.forEach((line, k) => g.fillText(line, f.lineX[k], f.lineY[k]));
+    f.lines.forEach((line, k) => {
+      g.fillText(line, f.lineX[k], f.lineY[k]);
+      const rule = f.mode === "rows" && b.paper?.[k]?.underline;
+      if (rule) g.fillRect(f.lineX[k], rule.y, g.measureText(line).width, rule.h);
+    });
   }
   g.restore();
 }

@@ -97,7 +97,7 @@ fn korean_installed(dir: &Path) -> bool {
 
 struct Engine {
     det: ort::session::Session,
-    last_detection: Option<(ImageKey, Vec<TextBox>)>,
+    last_detection: Option<Detection>,
     rec: ort::session::Session,
     /// CTC classes: blank, the model's characters, space.
     chars: Vec<String>,
@@ -111,8 +111,22 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static RUNTIME: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 
 fn load(dir: &Path) -> Result<Engine, String> {
-    let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
-    let (rec, chars) = reader(dir.join("rec.onnx"))?;
+    // Both sessions are needed on first use. Share the runtime, but let ORT
+    // prepare their graphs concurrently without keeping a warm-up worker.
+    let read = || reader(dir.join("rec.onnx"));
+    let (det, (rec, chars)) = std::thread::scope(|scope| {
+        let job = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+            std::thread::Builder::new().spawn_scoped(scope, read).ok()
+        } else {
+            None
+        };
+        let det = session(dir.join("det.onnx")).map_err(|e| format!("加载检测模型失败：{e}"))?;
+        let rec = match job {
+            Some(worker) => worker.join().map_err(|_| "加载识别模型失败")??,
+            None => read()?,
+        };
+        Ok::<_, String>((det, rec))
+    })?;
     Ok(Engine { det, last_detection: None, rec, chars, ko: None, last_use: std::time::Instant::now() })
 }
 
@@ -189,8 +203,14 @@ pub(crate) fn unload_idle() -> Option<std::time::Instant> {
     None
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Clone, Copy)]
 struct ImageKey(usize, usize, [u8; 32]);
+
+struct Detection {
+    key: ImageKey,
+    boxes: Vec<TextBox>,
+    rows: Option<Vec<Line>>,
+}
 
 impl ImageKey {
     fn from_image(img: &Image) -> Option<Self> {
@@ -201,17 +221,19 @@ impl ImageKey {
 }
 
 impl Engine {
-    /// The editor, quick masks and translation share just the last text
-    /// geometry. No screenshot, recognized strings or additional files.
+    /// The detector and reader share a single fingerprint. A change to
+    /// dimensions or any pixel drops both geometry and recognized rows.
     fn locate(&mut self, img: &Image) -> Result<Vec<TextBox>, String> {
         let key = ImageKey::from_image(img);
-        if let (Some(id), Some((last, boxes))) = (&key, &self.last_detection) {
-            if last == id { return Ok(boxes.clone()); }
+        if let (Some(id), Some(last)) = (&key, &self.last_detection) {
+            if &last.key == id {
+                return Ok(last.boxes.clone());
+            }
         }
         self.last_detection = None;
         let boxes = detect(&mut self.det, img).map_err(|e| format!("文字检测失败：{e}"))?;
         if boxes.len() <= 4096 {
-            self.last_detection = key.map(|id| (id, boxes.clone()));
+            self.last_detection = key.map(|key| Detection { key, boxes: boxes.clone(), rows: None });
         }
         Ok(boxes)
     }
@@ -232,10 +254,39 @@ fn read_detected(engine: &mut Engine, img: &Image, boxes: &[TextBox]) -> Result<
 
 /// Where text is (detection only), as upright rectangles: for finding the rows to read, so a row
 /// the main model can't read at all (Korean) still gets read by the model that can.
-pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<(Vec<Rect>, Vec<TextBox>), String> {
+pub struct RowScan {
+    pub rects: Vec<Rect>,
+    pub original: Vec<TextBox>,
+    pub cached: Option<Vec<Line>>,
+    key: Option<ImageKey>,
+}
+
+impl RowScan {
+    /// Only whole-row OCR is reusable here. Never reuse it as table-cell
+    /// or privacy detection. Bound it to one small in-memory result and let
+    /// the normal idle unload release it together with the model.
+    pub fn remember(&self, lines: &[Line]) {
+        let Some(key) = self.key else { return };
+        if lines.is_empty() || lines.len() > 512 || lines.iter().map(|l| l.words.len()).sum::<usize>() > 4096 {
+            return;
+        }
+        let Ok(mut guard) = ENGINE.lock() else { return };
+        if let Some(last) = guard.as_mut().and_then(|e| e.last_detection.as_mut()) {
+            if last.key == key {
+                last.rows = Some(lines.to_vec());
+            }
+        }
+    }
+}
+
+pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<RowScan, String> {
     let (mut guard, img) = prepare(dir, bgra, width, height)?;
     let engine = guard.as_mut().unwrap();
     let boxes = engine.locate(&img)?;
+    let key = engine.last_detection.as_ref().map(|d| d.key);
+    if let Some(rows) = engine.last_detection.as_ref().and_then(|d| d.rows.as_ref()) {
+        return Ok(RowScan { rects: Vec::new(), original: Vec::new(), cached: Some(rows.clone()), key });
+    }
     let rects = boxes
         .iter()
         .map(|b| {
@@ -246,7 +297,7 @@ pub fn detect_rects(dir: &Path, bgra: &[u8], width: u32, height: u32) -> Result<
             Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
         })
         .collect();
-    Ok((rects, boxes))
+    Ok(RowScan { rects, original: boxes, cached: None, key })
 }
 
 /// Row recognition sometimes fails on vertical or fragmented text. Keep the original

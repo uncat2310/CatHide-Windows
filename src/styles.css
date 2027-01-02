@@ -979,12 +979,12 @@ button:disabled { cursor: default; }
 
 /* 原位翻译: translations painted where the original text was */
 .tl-layer { position: absolute; z-index: 2; overflow: hidden; pointer-events: none; }
-.tl-card { position: absolute; animation: tl-in 0.22s ease-out; }
+/* Erasing and replacing a line is a single frame, including during streaming and comparison. */
+.tl-card { position: absolute; }
 /* The picture where the text was, with the text taken out (image-rendering kept smooth when zoomed). */
-.tl-patch { position: absolute; max-width: none; animation: tl-in 0.22s ease-out; user-select: none; }
+.tl-patch { position: absolute; max-width: none; user-select: none; }
 .tl-card.busy { backdrop-filter: blur(8px) saturate(1.2); -webkit-backdrop-filter: blur(8px) saturate(1.2); }
-.tl-text { position: absolute; white-space: pre; animation: tl-in 0.22s ease-out; }
-@keyframes tl-in { from { opacity: 0; } to { opacity: 1; } }
+.tl-text { position: absolute; white-space: pre; }
 .inplace-bar header { cursor: grab; touch-action: none; }
 .inplace-bar header:active { cursor: grabbing; }
 .inplace-bar { width: max-content; min-width: 280px; max-width: min(480px, calc(100% - 24px)); gap: 10px; padding: 12px 14px; }

@@ -331,6 +331,10 @@ mod tests {
         assert!(verify(100, 100, &"b".repeat(64), &hash).is_err());
         assert!(verify(0, 0, "", "").is_err());
         assert!(newer("3.4.10", "3.4.9"));
+        assert!(newer("v2027.1.2", "3.4.32"));
+        assert!(newer("2027.10.1", "v2027.9.30"));
+        assert!(newer("2028.1.1", "2027.12.31"));
+        assert!(!newer("2027.1.2", "v2027.1.2"));
         assert!(newer("3.4.12", "3.4.12-beta.1"));
         assert!(!newer("3.4.11", "3.4.12-beta.1"));
         assert!(!newer("3.4.9", "3.4.10"));

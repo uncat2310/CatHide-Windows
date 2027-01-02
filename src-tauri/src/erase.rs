@@ -35,6 +35,14 @@ pub struct Patch {
     pub rgba: Vec<u8>,
 }
 
+/// On uniform paper the exact ink bounds are enough to erase the row.
+/// No bitmap needs to be allocated, encoded, sent to the UI or decoded.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct PaperRow {
+    pub area: Rect,
+    pub underline: Option<Rect>,
+}
+
 pub struct Look {
     /// The background right under the text and the text's colour, measured there (a white label
     /// on a blue button: blue and white, whatever is further around it).
@@ -43,10 +51,122 @@ pub struct Look {
     pub bold: bool,
     pub align: Align,
     pub patch: Option<Patch>,
+    pub paper: Vec<PaperRow>,
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// The OCR rectangle often includes the descenders of the line above
+/// and the top of the next row. Follow the ink band at its own midpoint.
+/// A table border extends beyond the text. A link underline ends with it
+/// and may have small interruptions below letters such as g, p and y.
+fn paper_row(rgba: &[u8], iw: i32, ih: i32, r: &Rect, background: [u8; 3], foreground: [u8; 3]) -> Option<PaperRow> {
+    if r.w < r.h || r.h < 12. || r.h > 1024. {
+        return None;
+    }
+    let (x, y, w, h) = clamp_rect(r.x, r.y, r.w, r.h, iw, ih);
+    if w < 12 || h < 10 {
+        return None;
+    }
+    let pixels = rgba.as_chunks::<4>().0;
+    let at = |a: i32, b: i32| pixels[(b * iw + a) as usize];
+    let ink = |p: [u8; 4]| (0..3).any(|i| p[i].abs_diff(background[i]) > 10);
+    let col = (h / 4).max(2);
+    let mut counts = Vec::with_capacity(h as usize);
+    for j in y..y + h {
+        let offset = (j * iw + x) as usize;
+        let n = pixels[offset..offset + w as usize].iter().filter(|&&p| ink(p)).count();
+        counts.push(n as i32);
+    }
+    let marked = |j: i32| counts[j as usize] > 0;
+    if !marked(h / 2) {
+        return None;
+    }
+    let mut top = h / 2;
+    let mut end = top + 1;
+    while top > 0 && marked(top - 1) {
+        top -= 1;
+    }
+    while end < h && marked(end) {
+        end += 1;
+    }
+    // Include a detached underline, but not a neighbouring row.
+    let long = |j: i32| counts[j as usize] * 4 >= w * 3;
+    if let Some(a) = (end..(end + h / 9 + 1).min(h)).find(|&j| marked(j)) {
+        if long(a) {
+            end = a;
+            while end < h && marked(end) {
+                end += 1;
+            }
+        }
+    }
+    if end - top < h / 3 || top == 0 || end == h {
+        return None;
+    }
+    let rule = ((h / 2).max(top + 1)..end).find(|&j| long(j));
+    let mut underline = None;
+    if let Some(a) = rule {
+        let b = (a..end).find(|&j| !long(j)).unwrap_or(end);
+        if w < 3 * h || b - a > (h / 8).max(2) || end - b > h / 5 || a - top < h / 3 {
+            return None;
+        }
+        underline = Some(Rect { x: r.x, y: (y + a) as f32, w: r.w, h: (b - a) as f32 });
+    }
+    let (top, end) = (top + y, end + y);
+    let full = |a: i32| (top..end).any(|b| ink(at(a, b)));
+    let mut left = x;
+    let mut right = x + w;
+    while left > 0 && full(left) && full(left - 1) && x - left < col {
+        left -= 1;
+    }
+    while right < iw && full(right - 1) && full(right) && right - x - w < col {
+        right += 1;
+    }
+    if x - left >= col || right - x - w >= col {
+        return None;
+    }
+    // A border or a vertical rule belongs to the page, not to the text.
+    // Reject photos, gradients, adjacent icons and multi-colour content
+    // instead of painting over them with a solid rectangle.
+    let axis = [0, 1, 2].map(|i| foreground[i] as i32 - background[i] as i32);
+    let channel = (0..3).max_by_key(|&i| axis[i].abs())?;
+    let scale = axis[channel];
+    if scale.abs() < 60 {
+        return None;
+    }
+    let mut n = 0;
+    for j in top - 1..=end {
+        let offset = (j * iw + left) as usize;
+        for p in &pixels[offset..offset + (right - left) as usize] {
+            if p[3] != 255 {
+                return None;
+            }
+            let d = p[channel] as i32 - background[channel] as i32;
+            if (0..3).any(|i| {
+                let diff = p[i] as i32 - background[i] as i32;
+                (diff * scale - d * axis[i]).abs() > 22 * scale.abs()
+            }) {
+                return None;
+            }
+            if d.abs() <= 3 {
+                if (0..3).any(|i| p[i].abs_diff(background[i]) > 4) {
+                    return None;
+                }
+            } else {
+                if j == top - 1 || j == end || d * scale < 0 || d.abs() > scale.abs() + 32 {
+                    return None;
+                }
+                n += 1;
+            }
+        }
+    }
+    if n * 3 > 2 * (end - top) * (right - left) || n < h {
+        return None;
+    }
+    let area = Rect { x: left as f32, y: top as f32, w: (right - left) as f32, h: (end - top) as f32 };
+    Some(PaperRow { area, underline })
 }
 
 /// How a paragraph of `rgba` (`width`×`height`) looked, and the picture there without it.
@@ -72,7 +192,37 @@ pub fn look(rgba: &[u8], width: u32, height: u32, para: &Rect, lines: &[Rect], r
     let work = clamp_rect((out.0 - ctx) as f32, (out.1 - ctx) as f32, (out.2 + 2 * ctx) as f32, (out.3 + 2 * ctx) as f32, iw, ih);
     let (wx, wy, ww, wh) = work;
     if ww < 2 || wh < 2 || out.2 < 1 || out.3 < 1 {
-        return Look { bg: to_u8(bgf), fg: to_u8(fgf), bold: false, align: Align::Left, patch: None };
+        return Look { bg: to_u8(bgf), fg: to_u8(fgf), bold: false, align: Align::Left, patch: None, paper: vec![] };
+    }
+
+    if !lines.is_empty() && lines.len() <= 64 {
+        let (bg, fg) = (to_u8(bgf), to_u8(fgf));
+        if let Some(paper) = lines.iter().map(|r| paper_row(rgba, iw, ih, r, bg, fg)).collect::<Option<Vec<_>>>() {
+            let align = alignment(&px, para, lines, rh, bgf, iw);
+            // Sample stroke weight on the ink itself, away from the underline.
+            let mut runs = Vec::new();
+            for row in &paper {
+                let r = row.area;
+                let end = row.underline.map_or(r.y + r.h, |u| u.y);
+                for step in 1..10 {
+                    let y = (r.y + (end - r.y) * step as f32 / 10.) as i32;
+                    let mut run = 0;
+                    for x in r.x as i32..=(r.x + r.w) as i32 {
+                        if x < (r.x + r.w) as i32 && dist(px(x, y), fgf) < dist(bgf, fgf) * 0.4 {
+                            run += 1;
+                        } else if run > 0 {
+                            if (run as f32) < rh * 0.5 {
+                                runs.push(run);
+                            }
+                            run = 0;
+                        }
+                    }
+                }
+            }
+            let median = runs.len() / 2;
+            let bold = runs.len() > 12 && *runs.select_nth_unstable(median).1 as f32 >= (lines[0].h * 0.1).max(2.5);
+            return Look { bg, fg, bold, align, patch: None, paper };
+        }
     }
 
     // 1. The text's pixels: inside its rows (a little grown), leaning toward the text colour.
@@ -179,7 +329,14 @@ pub fn look(rgba: &[u8], width: u32, height: u32, para: &Rect, lines: &[Rect], r
             patch.extend_from_slice(&[c[0].round().clamp(0.0, 255.0) as u8, c[1].round().clamp(0.0, 255.0) as u8, c[2].round().clamp(0.0, 255.0) as u8, 255]);
         }
     }
-    Look { bg: to_u8(bgf), fg: to_u8(fgf), bold, align, patch: Some(Patch { x: ox, y: oy, w: ow, h: oh, rgba: patch }) }
+    Look {
+        bg: to_u8(bgf),
+        fg: to_u8(fgf),
+        bold,
+        align,
+        paper: vec![],
+        patch: Some(Patch { x: ox, y: oy, w: ow, h: oh, rgba: patch }),
+    }
 }
 
 /// OCR padding and dilation can reach into a separator. Only preserve a continuous
@@ -412,6 +569,28 @@ fn push_pull(colour: Vec<[f32; 3]>, known: Vec<f32>, w: usize, h: usize) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_underlines_leave_room_for_adjacent_rows_on_light_and_dark_paper() {
+        for (bg, ink) in [([255; 3], [18; 3]), ([20; 3], [240; 3])] {
+            let r = Rect { x: 10., y: 10., w: 180., h: 40. };
+            let pix = picture(210, 64, |x, y| {
+                if texty(x, y, (12, 17, 176, 22), 3)
+                    || ((41..44).contains(&y) && (8..192).contains(&x) && !(60..75).contains(&x))
+                    || y == 48
+                {
+                    ink
+                } else {
+                    bg
+                }
+            });
+            let paper = paper_row(&pix, 210, 64, &r, bg, ink).unwrap();
+            let rule = paper.underline.unwrap();
+            assert_eq!((rule.y, rule.h), (41., 3.));
+            assert!(paper.area.x <= 8. && paper.area.x + paper.area.w >= 192.);
+            assert!(paper.area.y + paper.area.h <= 48.);
+        }
+    }
 
     /// A picture `w`×`h` from a colour function (RGBA).
     fn picture(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {

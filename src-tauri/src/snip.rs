@@ -945,13 +945,39 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
     };
     for (_, b) in &items {
         if let Some(p) = &b.patch {
-            // RGBA → the DIB's BGRA, top row first.
-            let bgra: Vec<u8> = p.rgba.as_chunks::<4>().0.iter().flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+            // Converted to the DIB channel order once when the block was built.
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: p.w, biHeight: -p.h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
                 ..Default::default()
             };
-            let _ = SetDIBitsToDevice(dc, ox + p.x, oy + p.y, p.w as u32, p.h as u32, 0, 0, 0, p.h as u32, bgra.as_ptr() as *const _, &info, DIB_RGB_COLORS);
+            let _ = SetDIBitsToDevice(
+                dc,
+                ox + p.x,
+                oy + p.y,
+                p.w as u32,
+                p.h as u32,
+                0,
+                0,
+                0,
+                p.h as u32,
+                p.rgba.as_ptr() as *const _,
+                &info,
+                DIB_RGB_COLORS,
+            );
+        }
+        if !b.paper.is_empty() {
+            let brush = CreateSolidBrush(rgb(b.bg[0], b.bg[1], b.bg[2]));
+            for row in &b.paper {
+                let a = row.area;
+                let r = RECT {
+                    left: ox + a.x as i32,
+                    top: oy + a.y as i32,
+                    right: ox + (a.x + a.w) as i32,
+                    bottom: oy + (a.y + a.h) as i32,
+                };
+                FillRect(dc, &r, brush);
+            }
+            let _ = DeleteObject(brush.into());
         }
     }
     if let Some(blur) = blur {
@@ -965,7 +991,7 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
     {
         let g = Gfx::new(dc);
         for (f, b) in &items {
-            if b.patch.is_some() {
+            if b.patch.is_some() || !b.paper.is_empty() {
                 continue;
             }
             let [r0, g0, b0] = b.bg;
@@ -984,7 +1010,19 @@ unsafe fn draw_inplace(dc: HDC, ox: i32, oy: i32, ip: &InPlaceShot, face: &str, 
         SetTextColor(dc, rgb(b.fg[0], b.fg[1], b.fg[2]));
         for (k, line) in f.lines.iter().enumerate() {
             let y = oy as f32 + f.line_y[k] - tm.tmHeight as f32 / 2.0;
-            let _ = TextOutW(dc, ox + f.line_x[k].round() as i32, y.round() as i32, &wide(line));
+            let text = wide(line);
+            let left = ox + f.line_x[k].round() as i32;
+            let _ = TextOutW(dc, left, y.round() as i32, &text);
+            if f.rows {
+                if let Some(rule) = b.paper.get(k).and_then(|r| r.underline) {
+                    let mut size = SIZE::default();
+                    let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+                    let top = oy + rule.y as i32;
+                    let brush = CreateSolidBrush(rgb(b.fg[0], b.fg[1], b.fg[2]));
+                    FillRect(dc, &RECT { left, top, right: left + size.cx, bottom: top + rule.h as i32 }, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+            }
         }
         SelectObject(dc, old);
         let _ = DeleteObject(font.into());
@@ -998,9 +1036,28 @@ fn blocks_of(rgba: &[u8], w: u32, h: u32, paras: &[crate::translate::Paragraph])
         .iter()
         .map(|p| {
             let (bg, fg, busy) = crate::translate::colours_of(rgba, w, h, &p.rect, p.row_h);
-            let look = crate::erase::look(rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
+            let mut look = crate::erase::look(rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
+            if let Some(pt) = &mut look.patch {
+                crate::swap_rb(&mut pt.rgba);
+            }
+            let busy = busy && look.paper.is_empty();
             let lines = if p.vertical { Vec::new() } else { p.lines.iter().map(|l| [l.x, l.y, l.w, l.h]).collect() };
-            crate::inplace::Block { x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, rows: p.rows, row_h: p.row_h, bg: look.bg, fg: look.fg, busy, lines, bold: look.bold, center: look.align == crate::erase::Align::Center, patch: look.patch }
+            crate::inplace::Block {
+                x: p.rect.x,
+                y: p.rect.y,
+                w: p.rect.w,
+                h: p.rect.h,
+                rows: p.rows,
+                row_h: p.row_h,
+                bg: look.bg,
+                fg: look.fg,
+                busy,
+                lines,
+                bold: look.bold,
+                center: p.tab || look.align == crate::erase::Align::Center,
+                patch: look.patch,
+                paper: look.paper,
+            }
         })
         .collect()
 }
@@ -1032,19 +1089,22 @@ fn fits_for(dc: HDC, face: &str, blocks: &[crate::inplace::Block], translated: &
 /// Test builds: 原位翻译 of a picture as the screenshot overlay would draw it (reading, erasing,
 /// translating, laying out and painting with GDI), as a PNG. Nothing is shown.
 pub fn inplace_preview(rgba: &[u8], w: u32, h: u32, target: Option<&str>) -> Result<Vec<u8>, String> {
-    let mut bgra = rgba.to_vec();
-    crate::swap_rb(&mut bgra);
-    let lines = crate::detect::read_lines(&bgra, w, h, crate::paddle::dir());
-    let paras = crate::translate::paragraphs_of(&lines);
-    if paras.is_empty() {
-        return Err("没有识别到文字".into());
-    }
-    let blocks = blocks_of(rgba, w, h, &paras);
-    let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-    let (translated, name, _) = crate::translate::translate_paragraphs(&texts, target, None, &|_| true)?;
+    let mut blocks = Vec::new();
+    let (translated, name, _) = crate::translate::translate_overlay_image(
+        rgba.to_vec(),
+        w,
+        h,
+        target,
+        |pixels, paras| {
+            blocks = blocks_of(pixels, w, h, paras);
+            true
+        },
+        &|_| true,
+    )?;
     unsafe {
         let mut surface = Surface::new(w as i32, h as i32).ok_or("内存不足")?;
-        surface.pixels_mut().copy_from_slice(&bgra);
+        surface.pixels_mut().copy_from_slice(rgba);
+        crate::swap_rb(surface.pixels_mut());
         let face = face_for(name);
         let fits = fits_for(surface.dc, face, &blocks, &translated, w as f32);
         let shot = InPlaceShot { inbox: None, sel: RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, status: InPlaceStatus::Done { target: name }, blocks, translated, fits };
@@ -2153,18 +2213,14 @@ impl Overlay {
                 }
             };
             let (w, h) = (shot.width, shot.height);
-            let mut rgba = shot.rgba;
-            let paras = crate::translate::read_paragraphs(&mut rgba, w, h);
-            if paras.is_empty() {
-                post(InPlaceMsg::Done(Err("选区里没有识别到文字".into())));
-                return;
-            }
-            // Escape or a new selection during local recognition cancels the upload.
-            if !post(InPlaceMsg::Blocks(blocks_of(&rgba, w, h, &paras))) { return; }
-            let texts: Vec<String> = paras.into_iter().map(|p| p.text).collect();
-            let r = crate::translate::translate_paragraphs(&texts, target, Some((rgba, w, h)), &|so_far| {
-                post(InPlaceMsg::Partial(so_far.to_vec()))
-            });
+            let r = crate::translate::translate_overlay_image(
+                shot.rgba,
+                w,
+                h,
+                target,
+                |pixels, paras| post(InPlaceMsg::Blocks(blocks_of(pixels, w, h, paras))),
+                &|so_far| post(InPlaceMsg::Partial(so_far.to_vec())),
+            );
             post(InPlaceMsg::Done(r.map(|(done, target, _)| (done, target))));
         });
     }
@@ -2186,7 +2242,10 @@ impl Overlay {
                     ip.status = InPlaceStatus::Done { target };
                     self.inplace_face = face_for(target);
                 }
-                InPlaceMsg::Done(Err(e)) => ip.status = InPlaceStatus::Failed(e),
+                InPlaceMsg::Done(Err(e)) => {
+                    ip.translated.clear();
+                    ip.status = InPlaceStatus::Failed(e);
+                }
             }
             changed = true;
         }

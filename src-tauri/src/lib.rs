@@ -910,18 +910,25 @@ async fn translate_overlay(window: tauri::WebviewWindow, request: Request<'_>) -
     let (rgba, w, h) = rgba_of(&request)?;
     #[cfg(windows)]
     {
-        let mut rgba = rgba.clone();
+        let rgba = rgba.clone();
         on_own_thread(move || {
-            let paras = translate::read_paragraphs(&mut rgba, w, h);
-            if paras.is_empty() {
-                return Err("图里没有识别到文字".to_string());
-            }
-            let texts: Vec<String> = paras.iter().map(|p| p.text.clone()).collect();
-            let blocks: Vec<_> = paras.iter().map(|p| overlay_tiles::style(&rgba, w, h, p, (0, 0))).collect();
-            let _ = window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; texts.len()] }));
-            let (done, target, provider) = translate::translate_paragraphs(&texts, Some(target.as_str()).filter(|t| !t.is_empty()), Some((rgba, w, h)), &|so_far| {
-                window.emit("translate-overlay-partial", serde_json::json!({ "job": job, "translated": so_far })).is_ok()
-            })?;
+            let mut blocks = Vec::new();
+            let emit = |data: serde_json::Value| {
+                window.emit_to(window.label(), "translate-overlay-partial", data).is_ok()
+            };
+            let (done, target, provider) = translate::translate_overlay_image(
+                rgba,
+                w,
+                h,
+                Some(target.as_str()).filter(|t| !t.is_empty()),
+                |pixels, paras| {
+                    blocks = paras.iter().map(|p| overlay_tiles::style(pixels, w, h, p, (0, 0))).collect();
+                    emit(serde_json::json!({
+                        "job": job, "blocks": blocks, "translated": vec![serde_json::Value::Null; paras.len()]
+                    }))
+                },
+                &|so_far| emit(serde_json::json!({ "job": job, "translated": so_far })),
+            )?;
             Ok(serde_json::json!({ "blocks": blocks, "translated": done, "target": target, "provider": provider }))
         })
         .await

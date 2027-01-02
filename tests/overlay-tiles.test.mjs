@@ -1,8 +1,47 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { joinTiles, overlayTiles, pageBatches, sourceRows, combineRows } from "../src/lib/overlayTiles.ts";
+import { joinTiles, overlayTiles, pageBatches, runBatches, sourceRows, combineRows } from "../src/lib/overlayTiles.ts";
 import { bakeInPlace, requireTranslation, setLive, paintInPlace } from "../src/lib/inplace.ts";
 import { pixelCrop } from "../src/lib/crop.ts";
+
+test("a wide heading fits in one original-resolution strip", () => {
+  assert.equal(overlayTiles(2077, 468).length, 1);
+  assert.equal(overlayTiles(468, 2077).length, 1);
+});
+
+test("a slow first batch cannot block the other lane or duplicate indices", async () => {
+  let finish;
+  const wait = new Promise(resolve => { finish = resolve; });
+  const order = [];
+  let busy = 0, peak = 0;
+  await runBatches(4, true, async i => {
+    peak = Math.max(peak, ++busy);
+    if (i === 0) await wait;
+    order.push(i);
+    busy--;
+    if (i === 3) finish();
+  });
+  assert.deepEqual(order, [1,2,3,0]);
+  assert.equal(peak, 2);
+});
+
+test("paid batches are serial and a failure stops new requests", async () => {
+  const calls = [];
+  await assert.rejects(runBatches(6, false, async i => {
+    calls.push(i);
+    if (i === 1) throw Error("cancelled");
+    await Promise.resolve();
+  }), /cancelled/);
+  assert.deepEqual(calls, [0,1]);
+  const parallel = [];
+  await assert.rejects(runBatches(6, true, async i => {
+    parallel.push(i);
+    if (i === 1) throw Error("cancelled");
+    await new Promise(resolve => setImmediate(resolve));
+  }), /cancelled/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(parallel, [0,1]);
+});
 
 test("overlapping reads partition tall and rotated pages at source scale", () => {
   for (const [w, h] of [[2310, 17994], [640, 100000], [3801, 27919]]) {

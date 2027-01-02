@@ -15,6 +15,9 @@ export interface Group extends Region {
 export function overlayTiles(width: number, height: number): Tile[] {
   const horizontal = width > height;
   const [span, cross] = horizontal ? [width, height] : [height, width];
+  if (span <= 2560 && width * height <= 4_000_000) {
+    return [{ x: 0, y: 0, width, height, horizontal, start: 0, end: span }];
+  }
   const margin = 112;
   const limit = Math.max(256, Math.min(2048, Math.floor(4_000_000 / cross) - margin * 2));
   // Equal-size cores avoid a tiny, unreadable last tile.
@@ -82,10 +85,16 @@ export function combineRows(rows: Row[], groups: Group[]): Block[] {
     const parts = group.indices.map(i => rows[i]);
     const first = parts[0];
     const longest = parts.reduce((best, row) => row.w > best.w ? row : best);
+    const center = parts.length > 1 && parts.every(row =>
+      Math.abs(row.x + row.w / 2 - first.x - first.w / 2) < 0.35 * group.rowH)
+      && parts.some(row => Math.abs(row.x - first.x) > 0.38 * group.rowH);
     return {
       ...longest, x: group.x, y: group.y, w: group.width, h: group.height, text: group.text,
-      rows: group.vertical ? Math.max(2, parts.length) : parts.length, rowH: group.rowH,
+      rows: group.vertical ? Math.max(2, parts.length) : parts.length, rowH: !group.vertical && parts.length === 1 ? first.rowH : group.rowH,
       lines: group.vertical ? [] : parts.map(r => [r.x, r.y, r.w, r.h]),
+      align: center ? "center" : parts.length === 1 ? first.align : "left",
+      paper: !group.vertical && parts.every(row => row.paper?.length === 1)
+        ? parts.map(row => row.paper![0]) : undefined,
       patch: parts.length === 1 ? first.patch : null,
       backgrounds: parts.length === 1 ? undefined : parts,
     };
@@ -117,4 +126,21 @@ export function pageBatches(groups: Group[], rows: Row[], todo: number[], vision
     if (!vision) unique.set(group.text, ids);
   }
   return batches;
+}
+
+/** Overlap two text batches at most. Keep paid requests and vision serial.
+ * A failed batch releases the listeners immediately and stops new work. */
+export async function runBatches(count: number, parallel: boolean, send: (index: number) => Promise<void>) {
+  let next = 0, failed = false;
+  const worker = async () => {
+    while (!failed && next < count) {
+      try {
+        await send(next++);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: parallel && count > 1 ? 2 : 1 }, worker));
 }

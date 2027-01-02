@@ -101,7 +101,11 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
         .and_then(|dir| {
             // Rows from where text was detected (not from what was read: a row the main model
             // can't read at all still gets read by the Korean model), each read whole.
-            let (found, original) = crate::paddle::detect_rects(dir, bgra, width, height).ok()?;
+            let mut scan = crate::paddle::detect_rects(dir, bgra, width, height).ok()?;
+            if scan.cached.is_some() {
+                return scan.cached;
+            }
+            let found = std::mem::take(&mut scan.rects);
             if found.is_empty() { return None; }
             // Vertical text (tall boxes) is read column by column; the rest row by row.
             let (tall, flat): (Vec<Rect>, Vec<Rect>) = found.into_iter().partition(|r| r.h >= 1.5 * r.w);
@@ -109,7 +113,11 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
             let mut rows = crate::translate::row_rects(&boxes);
             rows.extend(tall);
             let again = crate::paddle::recognize_rects(dir, bgra, width, height, &rows).ok();
-            again.filter(|l| !l.is_empty()).or_else(|| crate::paddle::retry_boxes(dir, bgra, width, height, &original).ok())
+            let lines = again
+                .filter(|l| !l.is_empty())
+                .or_else(|| crate::paddle::retry_boxes(dir, bgra, width, height, &scan.original).ok())?;
+            scan.remember(&lines);
+            Some(lines)
         })
         .filter(|l| !l.is_empty());
     let paddle = read_by_paddle.is_some();
@@ -149,6 +157,9 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
             lines.push(line);
         }
     }
+    for line in &mut lines {
+        strip_badge(line, bgra, width, height);
+    }
     // A pairwise "close enough in y" comparator is not transitive on tilted text.
     // Sort by height first, then order each band relative to a fixed first line.
     lines.sort_by(|a, b| line_rect(a).y.total_cmp(&line_rect(b).y));
@@ -165,6 +176,95 @@ pub fn read_lines(bgra: &[u8], width: u32, height: u32, enhanced: Option<&std::p
         start = end;
     }
     lines
+}
+
+/// An OCR engine can attach the status dot of a live label to its first
+/// word. Require rim, gap, dot, gap, rim on *both* axes so a genuine initial
+/// O (or a zero in a number) is preserved. Inspect only a small leading box.
+#[cfg(windows)]
+fn strip_badge(line: &mut Line, pixels: &[u8], width: u32, height: u32) {
+    if line.words.first().is_none_or(|w| w.text.is_empty()) {
+        return;
+    }
+    let mut chars = line.words.iter().flat_map(|w| w.text.chars());
+    if !matches!(chars.next(), Some('O' | '0' | '◉' | '◎')) || !chars.find(|c| !c.is_whitespace()).is_some_and(char::is_alphabetic)
+    {
+        return;
+    }
+    let r = line_rect(line);
+    if r.h < 12. || r.w <= r.h || r.h > 512. {
+        return;
+    }
+    let x0 = (r.x - r.h * 0.35).max(0.).floor() as usize;
+    let y0 = r.y.max(0.).floor() as usize;
+    let x1 = ((r.x + r.h * 1.6).ceil() as usize).min(width as usize);
+    let y1 = ((r.y + r.h).ceil() as usize).min(height as usize);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let at = |x: usize, y: usize| (y * width as usize + x) * 4;
+    let bg = at(x0, y0);
+    let ink = |x, y| (0usize..3).any(|c| pixels[at(x, y) + c].abs_diff(pixels[bg + c]) > 60);
+    let occupied = |&x: &usize| (y0..y1).any(|y| ink(x, y));
+    let Some(left) = (x0..x1).find(occupied) else { return };
+    let Some(end) = (left..x1).find(|x| !occupied(x)) else { return };
+    let Some(next) = (end..x1).find(occupied) else { return };
+    if end - left < (y1 - y0) / 2 || end - left > y1 - y0 || next - end > (y1 - y0) / 2 {
+        return;
+    }
+    let cx = (left + end) / 2;
+    let Some(top) = (y0..y1).find(|&y| ink(cx, y)) else { return };
+    let bottom = (top..y1).rfind(|&y| ink(cx, y)).unwrap_or(top);
+    if (bottom + 1 - top).abs_diff(end - left) > ((y1 - y0) / 10).max(2) {
+        return;
+    }
+    let cy = (top + bottom) / 2;
+    let dotted = |a: usize, b: usize, marked: &dyn Fn(usize) -> bool| {
+        let (mid, rad) = ((a + b) / 2, (b - a) / 8);
+        (mid - rad..=mid + rad).all(marked) && (a..b).filter(|&i| marked(i) && (i == a || !marked(i - 1))).count() == 3
+    };
+    if !dotted(left, end, &|x| ink(x, cy)) || !dotted(top, bottom + 1, &|y| ink(cx, y)) {
+        return;
+    }
+    let front = &mut line.words[0];
+    front.text.remove(0);
+    front.text = front.text.trim_start().to_owned();
+    if front.text.is_empty() {
+        line.words.remove(0);
+    }
+    if let Some(first) = line.words.first_mut() {
+        let x = ((end + next) / 2) as f32;
+        first.rect.w = (first.rect.x + first.rect.w - x).max(1.);
+        first.rect.x = x;
+        first.space_before = Some(false);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn dotted_badge_is_distinct_from_the_letter_o() {
+    for dotted in [false, true] {
+        let mut line = Line {
+            words: vec![Word {
+                text: "OLIVE".to_string(),
+                rect: Rect { x: 4., y: 0., w: 90., h: 36. },
+                space_before: None,
+                confidence: None,
+            }],
+        };
+        let mut data = vec![255; 100 * 36 * 4];
+        for y in 0..36_i32 {
+            for x in 0..100_i32 {
+                let d = (x - 18).pow(2) + (y - 18).pow(2);
+                if (144..=196).contains(&d) || (dotted && d <= 49) || (x == 38 && y == 18) {
+                    data[(y * 100 + x) as usize * 4] = 0;
+                }
+            }
+        }
+        strip_badge(&mut line, &data, 100, 36);
+        assert_eq!(line.words[0].text, if dotted { "LIVE" } else { "OLIVE" });
+        assert_eq!(line.words[0].rect.x > 32., dotted);
+    }
 }
 
 #[cfg(windows)]

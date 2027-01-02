@@ -8,7 +8,16 @@ use serde_json::{json, Value};
 pub fn style(rgba: &[u8], w: u32, h: u32, p: &Paragraph, origin: (u32, u32)) -> Value {
     let (dx, dy) = (origin.0 as f32, origin.1 as f32);
     let (bg, fg, busy) = translate::colours_of(rgba, w, h, &p.rect, p.row_h);
-    let look = crate::erase::look(rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
+    let mut look = crate::erase::look(rgba, w, h, &p.rect, &p.lines, p.row_h, bg, fg);
+    for row in &mut look.paper {
+        row.area.x += dx;
+        row.area.y += dy;
+        if let Some(line) = &mut row.underline {
+            line.x += dx;
+            line.y += dy;
+        }
+    }
+    let busy = busy && look.paper.is_empty();
     let patch = look.patch.as_ref().and_then(|pt| {
         crate::encode_png(pt.w as u32, pt.h as u32, &pt.rgba).ok().map(|png| json!({
             "x": pt.x as f32 + dx, "y": pt.y as f32 + dy, "w": pt.w, "h": pt.h, "png": translate::base64(&png)
@@ -19,7 +28,7 @@ pub fn style(rgba: &[u8], w: u32, h: u32, p: &Paragraph, origin: (u32, u32)) -> 
     json!({
         "x": p.rect.x + dx, "y": p.rect.y + dy, "w": p.rect.w, "h": p.rect.h, "rows": p.rows,
         "rowH": p.row_h, "text": p.text, "bg": look.bg, "fg": look.fg, "busy": busy, "lines": lines,
-        "bold": look.bold, "align": look.align.name(), "patch": patch
+        "bold": look.bold, "align": if p.tab { "center" } else { look.align.name() }, "patch": patch, "paper":look.paper
     })
 }
 
@@ -33,9 +42,9 @@ pub fn read(mut rgba: Vec<u8>, w: u32, h: u32, origin: (u32, u32)) -> Result<Val
         Some(translate::ai_image(&rgba, w, h)?)
     } else { None };
     crate::swap_rb(&mut rgba);
-    let rows = translate::isolated_rows(&lines);
+    let rows = translate::separate_labels(translate::isolated_rows(&lines), &rgba, w, h);
     let blocks = rows.iter().map(|row| style(&rgba, w, h, row, origin)).collect::<Vec<_>>();
-    Ok(json!({ "blocks": blocks, "image": image, "revision": revision }))
+    Ok(json!({ "blocks": blocks, "image": image, "revision": revision, "parallel": cfg.provider == "bilibili" }))
 }
 
 type BoxText = ([f32; 4], String, bool);
@@ -49,7 +58,7 @@ pub fn plan(rows: Vec<BoxText>, requested: Option<&str>) -> Result<Value, String
     for (i, ([x, y, w, h], text, column)) in rows.into_iter().enumerate() {
         let r = Rect { x, y, w, h };
         if column {
-            vertical.push((Paragraph { rect: r, text, rows: 2, row_h: w, lines: vec![r], vertical: true }, vec![i]));
+            vertical.push((Paragraph { rect: r, text, rows: 2, row_h: w, lines: vec![r], vertical: true, tab: false }, vec![i]));
         } else {
             indices.push(i);
             items.push((r, text));
@@ -105,7 +114,7 @@ mod tests {
     #[test]
     fn absolute_coordinates_apply_to_patch_and_baseline() {
         let r = Rect { x: 18., y: 18., w: 68., h: 20. };
-        let p = Paragraph { rect: r, text: "Test".into(), rows: 1, row_h: 21., lines: vec![r], vertical: false };
+        let p = Paragraph { rect: r, text: "Test".into(), rows: 1, row_h: 21., lines: vec![r], vertical: false, tab: false };
         let mut pixels = vec![255; 128 * 64 * 4];
         for y in 19..36 {
             for x in (20..85).step_by(4) { let offset = (128*y+x)*4; pixels[offset..offset+3].fill(15); }
@@ -118,5 +127,15 @@ mod tests {
             assert_eq!(placed["patch"]["x"], x + 19_200.);
             assert_eq!(placed["patch"]["png"], local["patch"]["png"]);
         }
+        for y in 37..39 {
+            for x in 18..86 {
+                pixels[(128 * y + x) * 4..(128 * y + x) * 4 + 3].fill(15);
+            }
+        }
+        let larger = Rect { h: 22., ..r };
+        let p = Paragraph { rect: larger, lines: vec![larger], ..p };
+        let placed = style(&pixels, 128, 64, &p, (19_200, 92_300));
+        assert_eq!(placed["paper"][0]["area"]["x"], 19_218.);
+        assert_eq!(placed["paper"][0]["underline"]["y"], 92_337.);
     }
 }

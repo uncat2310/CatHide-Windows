@@ -750,7 +750,7 @@ export default function App() {
       const font = fontFor(r.target);
       put((v) => ({ ...v, ...r, status: "done", font, fits: fitAll(r.blocks, r.translated, v, outW, font), lang: codeOfTarget(r.target) }));
     } catch (err) {
-      put((v) => ({ ...v, status: "error", message: err instanceof Error ? err.message : String(err) }));
+      put((v) => ({ ...v, blocks: [], translated: [], fits: [], status: "error", message: err instanceof Error ? err.message : String(err) }));
     } finally {
       off?.();
     }

@@ -15,6 +15,9 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
   useEffect(() => engine.onView((v) => setView({ ...v })), [engine]);
   const [ow, oh] = outputSize(item);
   const z = view.zoom * ow / (state.width || ow), zy = view.zoom * oh / (state.height || oh);
+  // The GPU samples across fractional row boundaries. paper_row checked a blank
+  // source pixel above and below. Cover that fringe only in the scaled preview.
+  const fringe = Math.min(zy, 1 / window.devicePixelRatio);
   const { top, bottom } = engine.pageBounds;
   const clipPath = `inset(${Math.max(0, top - view.y)}px 0 ${Math.max(0, view.y + oh * view.zoom - bottom)}px 0)`;
   const items = state.fits.flatMap((f, i) => {
@@ -43,11 +46,11 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
             className={b.busy ? "tl-card busy" : "tl-card"}
             style={{
               left: f.x * z,
-              top: f.y * zy,
+              top: f.y * zy - (b.paper?.length ? fringe : 0),
               width: f.w * z,
-              height: f.h * zy,
+              height: f.h * zy + (b.paper?.length ? 2 * fringe : 0),
               background: b.busy ? css(b.bg, 0.72) : css(b.bg),
-              borderRadius: b.busy ? Math.min(f.h / 2, b.rowH * 0.18) * z : 2,
+              borderRadius: b.paper?.length ? 0 : b.busy ? Math.min(f.h / 2, b.rowH * 0.18) * z : 2,
             }}
           />
         ),
@@ -65,6 +68,13 @@ export function TranslationLayer({ state, item }: { state: InPlace; item: ImageI
             }}
           >
             {l}
+            {f.mode === "rows" && b.paper?.[k]?.underline && (
+              <span style={{
+                position: "absolute", left: 0, width: "100%", background: "currentColor",
+                top: (b.paper[k].underline!.y - f.lineY[k] + f.lineH / 2) * zy,
+                height: b.paper[k].underline!.h * zy,
+              }} />
+            )}
           </div>
         )),
       )}

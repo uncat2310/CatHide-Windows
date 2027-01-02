@@ -20,6 +20,7 @@ pub struct Block {
     /// The original was bold / centred: the translation is too.
     pub bold: bool,
     pub center: bool,
+    pub paper: Vec<crate::erase::PaperRow>,
     /// The picture there with the text taken out, drawn instead of a card.
     pub patch: Option<crate::erase::Patch>,
 }
@@ -50,7 +51,15 @@ fn place(b: &Block, mut f: Fit, measure: Measure) -> Fit {
     let widths: Vec<f32> = f.lines.iter().map(|l| measure(l, f.size, b.bold)).collect();
     if f.rows && b.lines.len() >= f.lines.len() {
         f.line_x = (0..f.lines.len()).map(|k| if b.center { b.x + (b.w - widths[k]) / 2.0 } else { b.lines[k][0] }).collect();
-        f.line_y = (0..f.lines.len()).map(|k| b.lines[k][1] + b.lines[k][3] / 2.0).collect();
+        f.line_y = (0..f.lines.len()).map(|k| {
+            if let Some(row) = b.paper.get(k) {
+                if let Some(rule) = row.underline {
+                    return rule.y - (rule.h * 0.55).max(1.) - f.size / 2.;
+                }
+                if !(b.center && b.rows == 1) { return row.area.y + row.area.h / 2.; }
+            }
+            b.lines[k][1] + b.lines[k][3] / 2.0
+        }).collect();
     } else {
         let pad = (b.row_h * 0.3).max(2.0);
         let top = (f.h - f.lines.len() as f32 * f.line_h) / 2.0;
@@ -79,6 +88,108 @@ fn tokens(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Prefer a system word boundary over a split in the middle of a Chinese
+/// word. WinRT reports offsets in UTF-16, not Rust byte indices.
+fn word_starts(text: &str) -> Vec<u32> {
+    #[cfg(windows)]
+    if text.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}')) {
+        use windows::{Data::Text::WordsSegmenter, core::HSTRING};
+        let segments =
+            WordsSegmenter::CreateWithLanguage(&HSTRING::from("zh-Hans")).and_then(|s| s.GetTokens(&HSTRING::from(text)));
+        if let Ok(list) = segments {
+            return list.into_iter().filter_map(|word| word.SourceTextSegment().ok().map(|s| s.StartPosition)).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Fit text in proportion to the original row widths, preferring a nearby
+/// pause. Keep Latin words intact and closing punctuation on its line.
+fn balanced(b: &Block, text: &str, size: f32, measure: Measure) -> Option<Vec<String>> {
+    if !(2..=8).contains(&b.rows)
+        || b.lines.len() != b.rows
+        || text.len() > 2048
+        || !(b.center || (!b.paper.is_empty() && b.paper.iter().all(|r| r.underline.is_some())))
+    {
+        return None;
+    }
+    let words = tokens(text);
+    if words.len() < 2 * b.rows || words.len() > 512 {
+        return None;
+    }
+    let mut rest = b.lines.iter().map(|r| r[2]).sum::<f32>();
+    let mut result = Vec::with_capacity(b.rows);
+    let starts = word_starts(text);
+    let mut offset = 0;
+    let offsets: Vec<_> = words
+        .iter()
+        .map(|w| {
+            offset += w.encode_utf16().count() as u32;
+            offset
+        })
+        .collect();
+    let mut start = 0;
+    let width = |s: &str| measure(s, size, b.bold);
+    for (i, r) in b.lines.iter().enumerate() {
+        let remaining = words[start..].concat();
+        let total = width(remaining.trim());
+        if total > rest + 1. {
+            return None;
+        }
+        if i + 1 == b.rows {
+            if remaining.trim().is_empty() || total > r[2] + 0.5 {
+                return None;
+            }
+            result.push(remaining.trim().to_string());
+            break;
+        }
+        let target = total * r[2] / rest;
+        let mut prefix = String::new();
+        let mut best = f32::INFINITY;
+        let mut split = None;
+        for j in start..=words.len() - (b.rows - i) {
+            prefix.push_str(&words[j]);
+            let next = words[j + 1].chars().next()?;
+            let line = prefix.trim();
+            if line.is_empty()
+                || next.is_whitespace()
+                || NO_START.contains(next)
+                || line.ends_with(['（', '“', '‘', '《', '「', '【', '('])
+            {
+                continue;
+            }
+            let advance = width(line);
+            if advance > r[2] + 0.5 {
+                break;
+            }
+            if advance < target * 0.55 || total - advance > rest - r[2] + size * 0.4 {
+                continue;
+            }
+            let pause = line.ends_with(['，', '。', '、', '！', '？', '：', '；', ',', ';', ':', '!', '?']);
+            let bonus = if pause {
+                2.75
+            } else if starts.binary_search(&offsets[j]).is_ok() {
+                1.25
+            } else {
+                0.
+            };
+            let score = (advance - target).abs() - size * bonus;
+            if score < best {
+                best = score;
+                split = Some(j + 1);
+            }
+            if advance > target + size * 3. {
+                break;
+            }
+        }
+        let end = split?;
+        result.push(words[start..end].concat().trim().to_string());
+        start = end;
+        rest -= r[2];
+    }
+    Some(result)
 }
 
 fn wrap(width: &dyn Fn(&str) -> f32, text: &str, max_w: f32, break_words: bool) -> Vec<String> {
@@ -122,15 +233,25 @@ pub fn fit_block(b: &Block, text: &str, right: f32, measure: Measure) -> Fit {
     let pad_y = (b.row_h * 0.1).max(1.0);
     let (bx, mut by, mut bw, mut bh) = (b.x - pad_x, b.y - pad_y, b.w + 2.0 * pad_x, b.h + 2.0 * pad_y);
     let room = b.w.max(right - b.x - pad_x);
-    let max = (b.row_h * 0.8).min(bh / LINE).max(6.0);
-    let min = (b.row_h * 0.55).max(7.0);
+    let mut max = (b.row_h * 0.8).min(bh / LINE).max(6.0);
+    for pair in b.lines.windows(2) {
+        let step = pair[1][1] + pair[1][3] / 2. - pair[0][1] - pair[0][3] / 2.;
+        if step > 0. {
+            max = max.min((step / LINE).max(6.));
+        }
+    }
+    for row in &b.paper {
+        let cap = row.underline.map_or(row.area.h * 1.1, |r| (r.y - row.area.y) * 0.92);
+        max = max.min(cap.max(6.));
+    }
+    let min = (max * 0.68).max(6.);
     if b.lines.len() == b.rows && b.rows > 0 {
         let max_w = if b.center { b.w } else { b.lines.iter().map(|r| b.x + b.w - r[0]).fold(f32::MAX, f32::min) + b.row_h * 0.15 };
         let mut size = max.min(b.row_h * 0.8);
         while size >= min {
             let s = size;
             let width = |t: &str| measure(t, s, b.bold);
-            let lines = wrap(&width, text, max_w, false);
+            let lines = balanced(b, text, s, measure).unwrap_or_else(|| wrap(&width, text, max_w, false));
             let widest = lines.iter().map(|l| width(l)).fold(0.0, f32::max);
             if lines.len() <= b.lines.len() && widest <= max_w + 0.5 {
                 let fit = Fit { x: bx, y: by, w: bw, h: bh, size, line_h: size * LINE, lines, rows: true, line_x: Vec::new(), line_y: Vec::new() };
@@ -239,7 +360,7 @@ pub fn fit_all(blocks: &[Block], translated: &[Option<String>], width: f32, meas
     let fits: Vec<Option<Fit>> = blocks
         .iter()
         .enumerate()
-        .map(|(i, b)| translated.get(i).cloned().flatten().map(|t| fit_block(b, &t, rights[i], measure)))
+        .map(|(i, b)| translated.get(i).and_then(Option::as_deref).map(|t| fit_block(b, t, rights[i], measure)))
         .collect();
     // Text that was the same size in the picture is the same size translated (as evenSizes in
     // src/lib/inplace.ts): the median of its group, larger only where it still fits.
@@ -249,6 +370,9 @@ pub fn fit_all(blocks: &[Block], translated: &[Option<String>], width: f32, meas
         .map(|(i, f)| {
             let f = f?;
             let b = &blocks[i];
+            if b.rows > 1 || b.paper.iter().any(|r| r.underline.is_some()) {
+                return Some(f);
+            }
             let h = b.row_h;
             let mut group: Vec<f32> = sizes
                 .iter()
