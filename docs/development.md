@@ -40,6 +40,14 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib -- --ig
 
 </details>
 
+## 发布版本
+
+当天首版使用 `v2027.1.3` 这样的日期标签。同日修订依次用 `v2027.1.3.1`、`v2027.1.3.2`，次日从 `v2027.1.4` 开始。各段不补零，修订号范围为 1 到 65535。
+
+用 `npm run version:set -- 2027.1.3.1` 同步清单和锁文件，再运行 `npm run tauri build -- --no-bundle`。内部版本 `2027.1.3+1` 的数字会写入 EXE 文件版本的第四段。设置、更新器、GitHub 标签和 ZIP 文件名统一用点分隔。
+
+先在 GitHub 草稿里上传 `CatHide.exe`、ZIP 和 `SHA256SUMS.txt`，再发布正式版。当天首版标为 Latest，同日修订取消 Latest，保留三段号供旧版升级。新版从最近 5 条发布中选择版本号最高的正式版，自动安装后会再检查一次。
+
 ## 致谢与许可
 
 - 桌面与界面使用 [Tauri](https://tauri.app/)、[React](https://react.dev/)、[Vite](https://vite.dev/)、[TypeScript](https://www.typescriptlang.org/)、[Lucide](https://lucide.dev/) 和 [glisse](https://glisse.kelvinzhang.com)。

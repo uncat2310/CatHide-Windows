@@ -198,6 +198,35 @@ fn transfer(
     Ok(())
 }
 
+// Check the PE resource before relaunch. A valid checksum for a mislabeled
+// build must not put the updater into a reinstall loop.
+fn file_version(path: &Path) -> Option<[u16; 4]> {
+    use windows::core::w;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    let path = HSTRING::from(path.as_os_str());
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if !(1..=1_048_576).contains(&size) {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    let mut ptr = std::ptr::null_mut();
+    let mut len = 0;
+    // The root value is a fixed-size record inside the buffer owned by data.
+    let info = unsafe {
+        GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()).ok()?;
+        if !VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut ptr, &mut len).as_bool()
+            || ptr.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned()
+    };
+    let (hi, lo) = (info.dwFileVersionMS, info.dwFileVersionLS);
+    (info.dwSignature == 0xfeef04bd).then_some([(hi >> 16) as u16, hi as u16, (lo >> 16) as u16, lo as u16])
+}
+
 // Re-read the complete file (including the cached prefix) on every install attempt.
 // Allow renaming but deny other writers until the new process has started.
 fn verified_file(part: &Path, total: u64, expected: &str) -> Result<File, String> {
@@ -239,11 +268,16 @@ pub fn prepare(release: &Release, progress: impl Fn(u64, u64) -> bool) -> Result
     if start > total {
         start = 0;
     }
-    let result = (|| {
+    let result: Result<File, String> = (|| {
         if start < total {
             transfer(&client()?, release, &part, start, &progress)?;
         }
-        verified_file(&part, total, expected)
+        let file = verified_file(&part, total, expected)?;
+        let target = super::release_number(&release.version).ok_or(INVALID)?;
+        if file_version(&part) != Some(target) {
+            return Err(INVALID.into());
+        }
+        Ok(file)
     })();
     if matches!(&result, Err(e) if e == INVALID) {
         let _ = fs::remove_file(&part);

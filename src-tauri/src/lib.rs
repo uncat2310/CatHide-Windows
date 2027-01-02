@@ -1126,7 +1126,7 @@ fn auto_check(app: &AppHandle) {
         let _ = UPDATE_WORKER.set(std::thread::current());
         let mut wait = 8;
         let mut retry = update::Backoff::default();
-        let mut resume = update::has_pending();
+        let mut resume = update::has_pending() || std::env::args().any(|arg| arg == update::AFTER_UPDATE);
         loop {
             update::sleep(wait, retry.waiting());
             let mut p = Prefs::load(&app);

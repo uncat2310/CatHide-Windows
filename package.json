@@ -2,11 +2,12 @@
   "name": "cathide-windows",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
-  "version": "2027.1.2",
+  "version": "2027.1.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "node scripts/version.mjs && tsc --noEmit && vite build",
+    "version:set": "node scripts/version.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri"

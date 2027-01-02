@@ -14,7 +14,9 @@ mod schedule;
 pub use schedule::CheckStamp;
 pub use download::{has_pending, prepare};
 
-const API: &str = "https://api.github.com/repos/uncat2310/CatHide-Windows/releases/latest";
+// Older clients read /latest and only understand three fields. A same-day
+// revision can be a public stable release without moving that pointer.
+const API: &str = "https://api.github.com/repos/uncat2310/CatHide-Windows/releases?per_page=5";
 /// Pages the app may open in the browser.
 pub const PAGE_PREFIX: &str = "https://github.com/uncat2310/CatHide-Windows/";
 const EXE_ASSET: &str = "CatHide.exe";
@@ -81,23 +83,38 @@ impl Release {
 
 /// This build's version; `CATHIDE_FAKE_VERSION` pretends to be another one (used to test updating).
 pub fn current() -> String {
-    std::env::var("CATHIDE_FAKE_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    std::env::var("CATHIDE_FAKE_VERSION").ok().filter(|v| !v.is_empty())
+        .unwrap_or_else(|| display_version(env!("CARGO_PKG_VERSION")))
 }
 
-/// True when `a` is a later version than `b` ("2.10.0" > "2.9.1").
-pub fn newer(a: &str, b: &str) -> bool {
-    // The update feed only serves stable releases. A stable build supersedes its local beta.
-    let parts = |v: &str| v.trim_start_matches('v').split(['-', '+']).next().unwrap_or_default()
-        .split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    let stable_over_beta = !a.contains('-') && b.contains('-');
-    let (a, b) = (parts(a), parts(b));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
-        if x != y {
-            return x > y;
-        }
+// Tauri puts numeric SemVer build metadata in the fourth Windows version word.
+fn display_version(package: &str) -> String {
+    match package.split_once('+') {
+        Some((date, revision)) if revision.parse::<u16>().is_ok_and(|n| n > 0) => format!("{date}.{revision}"),
+        _ => package.to_owned(),
     }
-    stable_over_beta
+}
+
+fn release_number(tag: &str) -> Option<[u16; 4]> {
+    let value = tag.strip_prefix('v').unwrap_or(tag);
+    let mut fields = [0; 4];
+    let mut parts = value.split('.');
+    for (i, number) in fields.iter_mut().enumerate() {
+        let Some(part) = parts.next() else { return (i == 3).then_some(fields) };
+        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    (parts.next().is_none() && fields[3] > 0).then_some(fields)
+}
+
+pub fn newer(a: &str, b: &str) -> bool {
+    let parts = |s: &str| {
+        let core = s.split('+').next()?.split('-').next()?;
+        Some((release_number(core)?, !s.contains('-')))
+    };
+    matches!((parts(a), parts(b)), (Some(next), Some(installed)) if next > installed)
 }
 
 fn net(e: windows::core::Error) -> String {
@@ -147,20 +164,23 @@ fn get_text(client: &windows::Web::Http::HttpClient, url: &str) -> Result<String
 pub fn latest() -> Result<Release, String> {
     let client = http_client(true)?;
     let json: serde_json::Value = serde_json::from_str(&get_text(&client, API)?).map_err(|_| "GitHub 返回的信息看不懂，请稍后再试".to_string())?;
+    parse_feed(&json)
+}
+
+fn parse_feed(feed: &serde_json::Value) -> Result<Release, String> {
+    let json = feed.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(feed))
+        .iter().filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .filter_map(|r| Some((release_number(r["tag_name"].as_str()?)?, r)))
+        .max_by_key(|(number, _)| *number).ok_or("未找到稳定版")?.1;
     let tag = json["tag_name"].as_str().ok_or("没有找到已发布的版本")?;
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    if json["draft"] == true || json["prerelease"] == true ||
-        version.split('.').count() != 3 || version.split('.').any(|n| n.parse::<u32>().is_err()) {
-        return Err("未找到稳定版".into());
-    }
-    let assets = json["assets"].as_array().cloned().unwrap_or_default();
-    let asset = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name)).cloned();
+    let assets = json["assets"].as_array().ok_or("这个版本没有附件")?;
+    let asset = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name));
     let exe = asset(EXE_ASSET).ok_or("这个版本没有 CatHide.exe")?;
     let sums = asset(SUMS_ASSET).ok_or("这个版本没有校验文件")?;
     let page = json["html_url"].as_str().unwrap_or_default().to_string();
     let url = |a: &serde_json::Value| a["browser_download_url"].as_str().unwrap_or_default().to_string();
     // Only this repository's own files.
-    let (exe_url, sums_url) = (url(&exe), url(&sums));
+    let (exe_url, sums_url) = (url(exe), url(sums));
     let prefix = format!("{PAGE_PREFIX}releases/download/{tag}/");
     if exe_url != format!("{prefix}{EXE_ASSET}") || sums_url != format!("{prefix}{SUMS_ASSET}")
         || page != format!("{PAGE_PREFIX}releases/tag/{tag}") {
@@ -305,6 +325,54 @@ pub fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn feed(tag: &str) -> serde_json::Value {
+        let asset = |name: &str| serde_json::json!({
+            "name": name, "size": 42, "id": 11,
+            "browser_download_url": format!("{PAGE_PREFIX}releases/download/{tag}/{name}"),
+        });
+        serde_json::json!({
+            "tag_name": tag, "html_url": format!("{PAGE_PREFIX}releases/tag/{tag}"),
+            "assets": [asset(EXE_ASSET), asset(SUMS_ASSET)],
+        })
+    }
+
+    #[test]
+    fn same_day_revisions_are_numeric_and_reset_on_each_date() {
+        let versions = ["3.4.32", "2027.1.2", "2027.1.2.1", "2027.1.2.9", "2027.1.2.10",
+            "2027.1.2.65535", "2027.1.3", "2027.9.30.8", "2027.10.1", "2027.12.31.2", "2028.1.1"];
+        for (i, installed) in versions.iter().enumerate() {
+            for (j, candidate) in versions.iter().enumerate() {
+                let release = parse_feed(&feed(&format!("v{candidate}"))).unwrap();
+                assert_eq!(newer(&release.version, installed), j > i, "{installed} -> {candidate}");
+            }
+        }
+        assert_eq!(display_version("2027.1.3+10"), "2027.1.3.10");
+        assert_eq!(display_version("2027.1.3"), "2027.1.3");
+        assert!(newer("2027.1.3.2", "2027.1.3.2-beta"));
+        assert!(!newer("2027.1.3.10", &display_version("2027.1.3+10")));
+    }
+
+    #[test]
+    fn recent_stable_revisions_are_independent_of_legacy_latest() {
+        let mut beta = feed("v2027.1.4");
+        beta["prerelease"] = true.into();
+        let mut draft = feed("v2027.2.1");
+        draft["draft"] = true.into();
+        let list = serde_json::json!([feed("v2027.1.3"), feed("v2027.1.3.10"), feed("v2027.1.3.9"),
+            beta, draft, feed("ocr-v1")]);
+        let best = parse_feed(&list).unwrap();
+        assert_eq!(best.version, "2027.1.3.10");
+        assert!(best.exe_url.ends_with("/v2027.1.3.10/CatHide.exe"));
+        assert!(!best.matches(&parse_feed(&feed("v2027.1.3.9")).unwrap()));
+        for tag in ["v1.2beta", "2..1", "v1.2.9.", "v1.3.0-rc1", "-2.2", "1.3.4.1.2", "3/4",
+                    "v2027.1.3.0", "v2027.1.3.01", "v2027.1.3.65536", "v2027.1.3+1", "v2027.1.3.1-beta"] {
+            assert!(parse_feed(&feed(tag)).is_err(), "{tag}");
+        }
+        let mut mismatched = feed("v2027.1.3.1");
+        mismatched["assets"] = feed("v2027.1.3")["assets"].take();
+        assert!(parse_feed(&mismatched).is_err());
+    }
 
     #[test]
     fn only_the_same_download_shares_readiness() {
